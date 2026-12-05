@@ -31,6 +31,7 @@ nav:
       - developer/runtime.md
       - GL backend: developer/gl.md
       - GL/Vulkan capabilities: developer/gl_vulkan_capabilities.md
+      - Vulkan improvements: developer/vulkan_improvements.md
       - AM Driver: developer/am.md
   - tinybox: tinybox.md
 #- tinygrad: reference/
