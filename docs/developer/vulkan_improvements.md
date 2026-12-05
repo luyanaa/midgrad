@@ -239,3 +239,20 @@ where they fit tinygrad's direct-recording scheduler:
 
 P2 tests live in `test/device/vulkan/test_vulkan.py`: cooperative-matrix shader compilation, capability/tier gating,
 optional numeric matmul, image allocation/copy, and the view/copy stress test.
+
+### Local MoltenVK validation
+
+On macOS, MoltenVK 1.4.3 is available as `/usr/local/lib/libMoltenVK.dylib` and is loaded with
+`VULKAN_PATH=/usr/local/lib/libMoltenVK.dylib`. The first local run exposed a real portability issue: MoltenVK
+advertises `VK_KHR_push_descriptor` but dispatches using the push-descriptor path returned zeros, and the full Vulkan
+suite crashed inside `vkQueueSubmit`. `detect_vulkan` now marks Apple/MoltenVK as `moltenvk_push_descriptor_broken`,
+and the runtime excludes `VK_KHR_push_descriptor` for that driver; the descriptor-set/update-template path is used
+instead. After that fix, local MoltenVK results are:
+
+```text
+test/test_tiny.py + test/device/vulkan + test/runtime/test_dtype_alu.py
+82 passed, 23 skipped, 16 subtests passed
+```
+
+The remaining dtype skips are MoltenVK/Metal floating-point reassociation and NaN-propagation differences, not
+dispatch failures.

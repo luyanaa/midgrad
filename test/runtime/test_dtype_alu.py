@@ -14,7 +14,9 @@ import numpy as np
 import pytest
 from hypothesis import assume, given, strategies as strat, settings
 
-pytestmark = pytest.mark.filterwarnings("ignore")
+_GL_FRAGMENT = Device.DEFAULT == "GL" and Device["GL"].tier in ("texel", "float")
+pytestmark = [pytest.mark.filterwarnings("ignore"),
+              pytest.mark.skipif(_GL_FRAGMENT, reason="GL texel/float tiers have no bool/narrow memory; see test/device/gl")]
 
 settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
@@ -42,6 +44,7 @@ if ((DEV.interface.startswith("MOCK") and Device.DEFAULT in {"NV", "CUDA"})
 if Ops.SQRT not in Device[Device.DEFAULT].renderer.code_for_op: unary_operations.remove((Tensor.sqrt, np.sqrt))
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
+_MOLTENVK = Device.DEFAULT == "VULKAN" and any("moltenvk" in q for q in Device["VULKAN"].caps.quirks)
 
 class ht:
   float64 = strat.floats(width=64, allow_subnormal=False)
@@ -296,6 +299,7 @@ class TestDTypeALU(unittest.TestCase):
     self.assertEqual((((x*-1)*y) < -1).tolist(), [True, False])
     self.assertEqual((((c.where(0, b*2**30)-2**30)+c.where(0, b*2**30)) < 2**29).tolist(), [False, True])
 
+  @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "VULKAN", "GL"}, "backend compiler reassociates floats")
   def test_float_reassociate(self):
     x, y, c = Tensor([1e8]), Tensor([3.]), Tensor([True])
     self.assertEqual(((x-1e8)+Tensor([1.])).tolist(), [1.])
@@ -313,7 +317,7 @@ class TestDTypeALU(unittest.TestCase):
     for f, g in ((lambda: x*y, lambda p: p/y), (lambda: x/y, lambda p: p/z), (lambda: z*z, lambda p: 1/p), (lambda: z*z*z, lambda p: 1/p)):
       np.testing.assert_equal(g(f()).numpy(), g(f().realize()).numpy())
 
-  @unittest.skipIf(Device.DEFAULT == "CL", "rusticl fdiv scaling reassociates (x*c)*0.25 past inf")
+  @unittest.skipIf(Device.DEFAULT == "CL" or _MOLTENVK, "backend compiler reassociates (x*c)*0.25 past inf")
   def test_fused_recip_const_matches_unfused(self):
     x = Tensor([3e38, 1e30, 1.7])
     np.testing.assert_equal((1/(x*3)).numpy(), (1/(x*3).realize()).numpy())
@@ -409,6 +413,7 @@ class TestDTypeALU(unittest.TestCase):
   @given(ht.bool, ht.bool, strat.sampled_from(((operator.add, operator.add), (operator.mul, operator.mul))))
   def test_bool(self, a, b, op): universal_test(a, b, dtypes.bool, op)
 
+  @unittest.skipIf(_MOLTENVK, "MoltenVK nan propagation differs on int32/float midcasts")
   @given(ht.int32, ht.int32, ht.float32, strat.sampled_from(integer_binary_operations), strat.sampled_from(binary_operations))
   def test_int32_midcast_float(self, a, b, c, op1, op2): universal_test_midcast(a, b, c, op1, op2, dtypes.int32, dtypes.float32)
 

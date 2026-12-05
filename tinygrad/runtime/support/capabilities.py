@@ -99,7 +99,8 @@ def select_tier(tiers:tuple[Tier, ...], caps:Capabilities, forced:str|None=None)
   return next((t.name for t in tiers if ok(t)), "")
 
 def _vendor_name(vendor_id:int) -> str:
-  return {0x10DE:"nvidia", 0x1002:"amd", 0x8086:"intel", 0x13B5:"arm", 0x5143:"qualcomm", 0x1010:"imagination"}.get(vendor_id, f"0x{vendor_id:04x}")
+  return {0x10DE:"nvidia", 0x1002:"amd", 0x8086:"intel", 0x13B5:"arm", 0x5143:"qualcomm", 0x1010:"imagination",
+          0x106B:"apple"}.get(vendor_id, f"0x{vendor_id:04x}")
 
 def _gl_quirks(vendor:str, renderer:str, version:Version, features:frozenset[str]) -> frozenset[str]:
   low = f"{vendor} {renderer}".lower()
@@ -120,7 +121,8 @@ def _vk_quirks(vendor:str, device:str, driver:str, features:frozenset[str]) -> f
   if mesa: quirks |= {"mesa_fp_reassoc", "mesa_sin_imprecise"}
   if "ivb" in low or "hd graphics 4000" in low: quirks.add("mesa_hasvk_incomplete")
   if "llvmpipe" in low or "lavapipe" in low: quirks.add("lavapipe")
-  if "moltenvk" in low: quirks.add("moltenvk_portability")
+  if "moltenvk" in low or "apple" in low: quirks.add("moltenvk_portability")
+  if "moltenvk" in low or "apple" in low: quirks.add("moltenvk_push_descriptor_broken")
   if "nvidia" in low: quirks.add("nvidia")
   if "amd" in low: quirks.add("amd")
   return frozenset(quirks)

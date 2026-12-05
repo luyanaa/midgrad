@@ -538,7 +538,8 @@ class VulkanDevice(Compiled):
       "VK_KHR_push_descriptor", "VK_KHR_descriptor_update_template", "VK_KHR_robustness2"}]
     self.enabled_extensions = set(used_exts)
     self.enabled_features = set(self.caps.features)
-    if getenv("VULKAN_DISABLE_PUSH_DESCRIPTOR", 0) and "VK_KHR_push_descriptor" in used_exts:
+    if (getenv("VULKAN_DISABLE_PUSH_DESCRIPTOR", 0) or "moltenvk_push_descriptor_broken" in self.caps.quirks) and \
+       "VK_KHR_push_descriptor" in used_exts:
       used_exts = [e for e in used_exts if e != "VK_KHR_push_descriptor"]
     self.push_descriptor = False
     self.desc_update_template = "VK_KHR_descriptor_update_template" in used_exts

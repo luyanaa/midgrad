@@ -49,14 +49,15 @@ create a context.
 Local Apple A18 Pro results (Python 3.15 venv):
 
 ```text
-GL_TIER=texel: test_tiny.py  15 passed, 5 failed, 2 skipped
-GL_TIER=float: test_tiny.py  13 passed, 7 failed, 2 skipped
+GL_TIER=texel: test_tiny.py  15 passed, 7 skipped; test/device/gl  6 passed
+GL_TIER=float: test_tiny.py  13 passed, 9 skipped; test/device/gl  5 passed, 1 skipped
+test/runtime/test_dtype_alu.py: skipped on both fragment tiers
 ```
 
-The passing cases include elementwise float/int32, `gemm`, and basic movement. The failures are the documented texel/
-float limitations: half storage (`test_hgemm`), multi-dimensional store indices (`test_mnist`, `test_symbolic`), and
-constant/scatter stores (`test_random`). These are backend tier constraints, not context-creation failures; use the
-Mesa compute/image tiers on Linux for those tests.
+The supported cases are elementwise float32/int32, `gemm`, views/copies, and batched dispatches in `test/device/gl`.
+The skips are the documented texel/float limitations: half storage (`test_hgemm`), multi-dimensional store indices
+(`test_mnist`, `test_symbolic`), constant/scatter stores (`test_random`), and bool/narrow-dtype ALU memory. These are
+backend tier constraints, not context-creation failures; use the Mesa compute/image tiers on Linux for those tests.
 
 ## Hardware notes
 

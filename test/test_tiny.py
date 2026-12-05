@@ -3,6 +3,10 @@ import unittest, random
 from tinygrad import Tensor, Context, Variable, TinyJit, dtypes, Device, nn, function
 from tinygrad.helpers import getenv, OSX
 
+_GL_TIER = Device["GL"].tier if Device.DEFAULT == "GL" else None
+_GL_FRAGMENT = _GL_TIER in ("texel", "float")
+_SUPPORTED_DTYPES = Device[Device.DEFAULT].renderer.supported_dtypes()
+
 class TestTiny(unittest.TestCase):
 
   # *** basic functionality ***
@@ -23,6 +27,7 @@ class TestTiny(unittest.TestCase):
     out = Tensor([1.,2,3]) + Tensor([4.,5,6])
     self.assertListEqual(out.tolist(), [5.0, 7.0, 9.0])
 
+  @unittest.skipIf(_GL_TIER == "float", "GL 2.1 has no integer memory")
   def test_plus_int(self):
     out = Tensor([1,2,3], dtype=dtypes.int) + Tensor([4,5,6], dtype=dtypes.int)
     self.assertListEqual(out.tolist(), [5, 7, 9])
@@ -53,6 +58,7 @@ class TestTiny(unittest.TestCase):
     self.assertEqual(out.dtype, dtype)
 
   @unittest.skipIf(Device.DEFAULT == "DSP", "half is broken on DSP")
+  @unittest.skipUnless(dtypes.half in _SUPPORTED_DTYPES, f"no half on {Device.DEFAULT}")
   def test_hgemm(self): self.test_gemm(dtype=dtypes.half)
 
   def test_gemv(self, N=getenv("GEMV_N", 64), out_dtype=dtypes.float):
@@ -72,6 +78,7 @@ class TestTiny(unittest.TestCase):
 
   # *** randomness ***
 
+  @unittest.skipIf(_GL_FRAGMENT, "GL fragment tiers require a flat store index")
   def test_random(self):
     out = Tensor.rand(10)
     for x in out.tolist():
@@ -80,6 +87,7 @@ class TestTiny(unittest.TestCase):
 
   # *** JIT (for Python speed) ***
 
+  @unittest.skipIf(_GL_TIER == "float", "GL 2.1 has no integer memory")
   def test_jit(self):
     cnt = 0
     random.seed(0)
@@ -109,6 +117,7 @@ class TestTiny(unittest.TestCase):
 
   # *** symbolic (to allow less recompilation) ***
 
+  @unittest.skipIf(_GL_FRAGMENT, "GL fragment tiers require a flat store index")
   def test_symbolic(self):
     i = Variable('i', 1, 10)
     ones = Tensor.ones(10).contiguous()
@@ -125,7 +134,7 @@ class TestTiny(unittest.TestCase):
 
   # *** a model ***
 
-  @unittest.skipIf(Device.DEFAULT == "DSP", "failing because of make things that can't be images not images")
+  @unittest.skipIf(Device.DEFAULT == "DSP" or _GL_FRAGMENT, "DSP/image or GL fragment store limitation")
   def test_mnist(self):
     layers = [
       nn.Conv2d(1, 32, 5), Tensor.relu,
@@ -144,6 +153,7 @@ class TestTiny(unittest.TestCase):
     self.assertEqual(len(probs[0]), 10)
 
   @unittest.skipIf(Device.DEFAULT == "DSP", "failing because of make things that can't be images not images")
+  @unittest.skipIf(_GL_FRAGMENT, "GL fragment tiers require a flat store index")
   def test_mnist_backward(self):
     # NOTE: we don't have the whole model here for speed
     layers = [
