@@ -1,0 +1,55 @@
+# GL backend
+
+The GL runtime is a version-tiered OpenGL backend. It creates a surfaceless EGL context, picks the best tier
+for that context, and can be forced with `GL_TIER=compute|image|texel|float` (`fragment` means the best non-compute tier).
+
+| Tier | Context | Execution | Storage |
+|------|---------|-----------|---------|
+| `compute` | GL 4.3+ | compute shader + SSBO | `uint[]` packed words |
+| `image` | GL 4.2+ | fragment shader + image load/store | `R32UI` 2D images |
+| `texel` | GL 3.3+ | fragment shader, `texelFetch` reads | `R32UI` 2D textures, color attachment output |
+| `float` | GL 2.1+ | fragment shader, `texture2D` reads | `RGBA32F` textures, `gl_FragData` output |
+
+## Compute tier
+
+The rendered GLSL uses one SSBO per buffer and a uniform for each scalar parameter. The scheduler's global ids are
+dispatched with `glDispatchCompute`. Local memory and atomics are available. This is the only tier that is a real
+compute shader.
+
+## Image tier
+
+GL 4.2 has image load/store but no compute shaders. One fragment is one invocation; reads and writes go through
+`layout(r32ui) uniform uimage2D` buffers with `imageLoad` / `imageStore` / `imageAtomic*`. Scatter and packed 8/16-bit
+stores work, so the tier supports the same kernels as the compute tier.
+
+## Texel tier
+
+GL 3.3 has no image load/store. Buffers are 2D `R32UI` textures read with `texelFetch`. Each fragment writes the
+single output word to an `R32UI` color attachment. This requires the store index to be the flattened global id and
+exactly one output buffer per kernel. 8/16-bit and 64-bit dtypes are not supported because a word cannot be updated
+with atomics; the renderer rejects them.
+
+## Float tier
+
+GL 2.1 predates integer textures and bitwise GLSL. Buffers are `RGBA32F` textures with one float per texel and
+output goes through `gl_FragData[0]`. Only float32 kernels are supported. Bit shifts, masks, and bitcasts are rewritten
+to arithmetic where possible; unsupported kernels raise a clear error.
+
+The float tier needs `ARB_texture_float`, `EXT_framebuffer_object` (or `ARB_framebuffer_object`), and
+`ARB_color_buffer_float`. It requests a compatibility context, since 2.1 has no core profile.
+
+## Hardware notes
+
+On the Ivy Bridge test machine (Mesa 25.0.7, hasvk) desktop GL tops out at 4.2: requesting a 4.3 core context returns
+`EGL_BAD_MATCH`, and the GLSL compiler reports "GLSL 4.30 is not supported." The 4.2 image tier runs on the hardware;
+the 3.3/2.1 shaders were exercised with `MESA_GL_VERSION_OVERRIDE=3.3` and `MESA_GL_VERSION_OVERRIDE=2.1COMPAT`.
+llvmpipe provides GL 4.5 and runs the compute tier.
+
+Test commands:
+
+```sh
+DEV=GL python3 -m pytest test/test_tiny.py                     # picks image on GL 4.2, compute on 4.3+
+GL_TIER=texel DEV=GL python3 -m pytest test/test_tiny.py       # 3.3 path
+GL_TIER=float DEV=GL python3 -m pytest test/test_tiny.py       # 2.1 path
+GL_TIER=compute DEV=GL python3 -m pytest test/test_tiny.py     # 4.3 path
+```

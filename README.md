@@ -106,6 +106,8 @@ tinygrad already supports numerous accelerators, including:
 - [x] [CUDA](tinygrad/runtime/ops_cuda.py)
 - [x] [AMD](tinygrad/runtime/ops_amd.py)
 - [x] [MUSA](tinygrad/runtime/ops_musa.py)
+- [x] [VULKAN](tinygrad/runtime/ops_vulkan.py)
+- [x] [GL](tinygrad/runtime/ops_gl.py)
 - [x] [QCOM](tinygrad/runtime/ops_qcom.py)
 - [x] [WEBGPU](tinygrad/runtime/ops_webgpu.py)
 

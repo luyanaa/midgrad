@@ -48,7 +48,7 @@ class Scheduler:
     return self.ast.replace(arg=KernelInfo(name=name, applied_opts=self.applied_opts, optimized=True))
 
   def convert_weak_to_global(self) -> None:
-    if not self.ren.has_local: return
+    if not self.ren.has_local and not getattr(self.ren, "force_global", False): return
     red = self.reduce_ranges
     rngs = [r for s in self.ast.src if s.op is Ops.END for r in s.src[1:] if r.axis_type is AxisType.WEAK and r not in red]
     # exclude any output ranges from global that don't appear in all STAGE

@@ -31,9 +31,10 @@ unary_operations = [(Tensor.exp, np.exp), (Tensor.log, np.log), (Tensor.sin, np.
 # TODO: enable this (this is a dtype issue)
 #binary_operations.append(operator.truediv)
 
-# TODO: CI CUDA segfaults on sin, WEBGPU and NIR sines are not precise enough for large numbers
+# TODO: CI CUDA segfaults on sin, WEBGPU/NIR/VULKAN sines are not precise enough for large numbers
+# (Mesa's Vulkan sin is a hardware/driver approximation, hasvk and llvmpipe both differ from libm by more than 1e-5)
 if ((DEV.interface.startswith("MOCK") and Device.DEFAULT in {"NV", "CUDA"})
-    or Device.DEFAULT == "WEBGPU" or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer)):
+    or Device.DEFAULT in {"WEBGPU", "VULKAN", "GL"} or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer)):
   unary_operations.remove((Tensor.sin, np.sin))
   unary_operations.remove((Tensor.cos, np.cos))
 
@@ -304,7 +305,7 @@ class TestDTypeALU(unittest.TestCase):
     self.assertEqual(((Tensor([1.])+z*-3.5)+z).tolist(), [-math.inf])
     self.assertEqual(((Tensor([1.])+c.where(1e8, x))+c.where(-1e8, x)).tolist(), [0.])
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU" or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer), "backend compiler reassociates floats")
+  @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "VULKAN", "GL"} or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer), "backend compiler reassociates floats")
   def test_float_reassociate_consts(self): self.assertEqual(((Tensor([1.])+1e8)-1e8).tolist(), [0.])
 
   def test_fused_div_matches_unfused(self):

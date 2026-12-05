@@ -87,6 +87,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   # no more opt if we are grouping
   if k.group_for_reduces: return k
+  # the direct-output GL tiers need exactly one store per invocation
+  if getattr(k.ren, "no_upcast", False): return k
 
   # **** below this line need to be optional and benchmarked ****
 

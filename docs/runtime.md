@@ -9,10 +9,28 @@ tinygrad supports various runtimes, enabling your code to scale across a wide ra
 | [METAL](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_metal.py) | Utilizes Metal for acceleration on Apple devices | - | M1+ Macs; Metal 3.0+ for `bfloat` support |
 | [CUDA](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_cuda.py) | Utilizes CUDA for acceleration on NVIDIA GPUs | nvrtc (default)<br> PTX (`DEV=CUDA:PTX`) | NVIDIA GPU with CUDA support |
 | [MUSA](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_musa.py) | Utilizes MUSA for acceleration on Moore Threads GPUs | mtrtc (default) | MTT GPU with MUSA 5.2+ |
+| [VULKAN](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_vulkan.py) | Vulkan compute backend | glslang (`VULKAN_GLSLANG`) | Vulkan 1.1 loader and a compute-capable device |
+| [GL](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_gl.py) | OpenGL backend with four version tiers | - | EGL surfaceless context; see [GL tiers](#gl-tiers) |
 | [CL](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_cl.py) | Accelerates computations using OpenCL on GPUs | - | OpenCL 2.0 compatible device |
 | [CPU](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_cpu.py) | Runs on CPU using the clang or llvm compiler | Clang JIT (default)<br>LLVM IR (`DEV=CPU:LLVM`) | `clang` compiler in system `PATH`<br>You can specify additional arch parameters via [the `DEV` variable](env_vars.md#dev-variable). See [CPU arch](#cpu-arch) for details. |
 | [WEBGPU](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_webgpu.py) | Runs on GPU using the Dawn WebGPU engine (used in Google Chrome) | - | Dawn library installed and discoverable. Binaries: [pydawn v0.3.0](https://github.com/wpmed92/pydawn/releases/tag/v0.3.0) |
 
+
+## GL tiers
+
+The `GL` backend picks the best tier from the context version, or `GL_TIER` forces one of `compute`, `image`, `texel`, `float` (`fragment` selects the best non-compute tier).
+
+| Tier | GL version | Execution | Buffer storage | Coverage |
+|------|-----------|-----------|----------------|----------|
+| `compute` | 4.3+ | compute shader + SSBO | 32-bit words | all dtypes, scatter and atomics |
+| `image` | 4.2+ | fragment shader + image load/store | R32UI images | all dtypes, scatter and atomics |
+| `texel` | 3.3+ | fragment shader, `texelFetch` reads, one word per color attachment | R32UI textures | 32-bit dtypes, one output buffer, store index must be the flat invocation id |
+| `float` | 2.1+ | fragment shader, float texture reads, one float per color attachment | RGBA32F textures | float32 only, one output buffer, same flat store-index rule |
+
+The `float` tier needs `ARB_texture_float`, `EXT_framebuffer_object` (or `ARB_framebuffer_object`), and `ARB_color_buffer_float` on GL 2.1.
+The `texel` and `float` tiers reject kernels with multiple output buffers, in-place read/write of the same buffer, or a non-flat store index.
+
+All GL tiers use a surfaceless EGL context (`EGL_PLATFORM_SURFACELESS_MESA`). The compute tier uses `#version 430`, the image tier `#version 420`, the texel tier `#version 330`, and the float tier `#version 120`.
 
 ## Interoperability
 
