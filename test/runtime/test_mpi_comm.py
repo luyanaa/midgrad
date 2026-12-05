@@ -1,0 +1,46 @@
+import array, os, shutil, subprocess, sys, unittest
+from tinygrad import Tensor
+
+class TestLocalShard(unittest.TestCase):
+  def test_replicated_alu(self):
+    devices = ("CPU:1", "CPU:2")
+    a = Tensor.ones(8, device=devices).realize()
+    self.assertEqual((a + 1).tolist(), [2.0] * 8)
+
+  def test_sharded_matmul(self):
+    devices = ("CPU:1", "CPU:2")
+    a = Tensor.ones(16, 16).shard(devices, axis=0).realize()
+    b = Tensor.ones(16, 16).shard(devices, axis=None).realize()
+    out = (a @ b).realize()
+    self.assertEqual(out.shape, (16, 16))
+    self.assertEqual(out.tolist()[0][0], 16.0)
+
+  def test_sharded_reduce(self):
+    devices = ("CPU:1", "CPU:2")
+    x = Tensor.ones(16).shard(devices, axis=0).realize()
+    self.assertEqual(x.sum().tolist(), 16.0)
+
+class TestMPIComm(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    if shutil.which("mpirun") is None: raise unittest.SkipTest("mpirun not found")
+
+  def test_ring_allreduce(self):
+    env = {**os.environ, "PYTHONPATH": os.getcwd()}
+    r = subprocess.run(["mpirun", "-n", "4", sys.executable, __file__, "--worker"], capture_output=True, text=True, env=env, timeout=120)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertIn("RING_OK", r.stdout)
+
+if __name__ == "__main__":
+  if "--worker" in sys.argv:
+    from tinygrad.runtime.support.comm import MPIComm
+    comm = MPIComm()
+    data = array.array("f", [float(comm.rank+1)] * 8)
+    comm.allreduce(memoryview(data), dtype="f")
+    assert all(v == 10.0 for v in data), (comm.rank, data.tolist())
+    data = array.array("f", [float(comm.rank+1)] * 8)
+    comm.allreduce(memoryview(data), op="max", dtype="f")
+    assert all(v == 4.0 for v in data), (comm.rank, data.tolist())
+    comm.barrier()
+    if comm.rank == 0: print("RING_OK")
+  else: unittest.main()
