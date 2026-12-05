@@ -169,6 +169,9 @@ the UOp core:
   - NumPy codec used by host-side tests;
   - `TensorSparseCodec` and `TensorSparseSGD` for tinygrad-native compression/update;
   - `SparseSGD`/`TensorSparseSGD` sparse optimizer paths.
+- `tinygrad/runtime/support/transport.py`
+  - measures MUSA peer-copy and pinned-staging paths;
+  - writes measured links into `TopologyGraph`.
 - `tinygrad/runtime/support/trainer.py`
   - `SparseTrainingRuntime` with parameter versions and `staleness=1` forward gating.
 
@@ -176,6 +179,8 @@ Local verification (CPU multi-device and 4-rank MPI):
 
 ```sh
 python -m pytest test/null/test_sparse.py test/runtime/test_mpi_comm.py -q
+# On a machine with at least two MUSA GPUs:
+python -m pytest test/device/musa/test_musa_comm.py -q
 ```
 
 Current limitations:
