@@ -1,5 +1,6 @@
 import unittest
-from tinygrad.runtime.support.capabilities import build_capabilities, detect_gl, GL_FEATURES, VK_FEATURES, select_tier, GL_TIERS
+from dataclasses import replace
+from tinygrad.runtime.support.capabilities import build_capabilities, detect_gl, GL_FEATURES, VK_FEATURES, select_tier, GL_TIERS, VK_TIERS
 
 class TestCapabilities(unittest.TestCase):
   def test_gl_versions(self):
@@ -52,6 +53,13 @@ class TestCapabilities(unittest.TestCase):
     self.assertEqual(a.key(), b.key())
     self.assertEqual(a.features, b.features)
     self.assertEqual(a.key(), a.key())
+
+  def test_vulkan_coopmat_tier(self):
+    c = build_capabilities("vulkan", (1, 2), frozenset({"VK_KHR_cooperative_matrix"}),
+                           frozenset({"cooperativeMatrix"}), "intel", "Mesa", "test")
+    self.assertEqual(c.tier, "compute")
+    c = replace(c, features=c.features | {"coopmat_shape"})
+    self.assertEqual(select_tier(VK_TIERS, c), "coopmat")
 
   def test_forced_tier(self):
     c = detect_gl((4, 3), set(), "Mesa", "Mesa", {})

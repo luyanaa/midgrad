@@ -205,3 +205,36 @@ The P0/P1 roadmap above is implemented in `tinygrad/runtime/ops_vulkan.py`:
 Tests live in `test/device/vulkan/test_vulkan.py` and cover batching, allocator blocks/alignment, staging copies,
 transfer copies, pipeline cache hits/serialization, specialization, timestamps, descriptors, the update-template
 fallback, and capability/fallback behavior.
+
+## P2 status and ncnn mapping
+
+ncnn's Vulkan backend is a useful reference for the parts tinygrad does not already have: `VkCompute` records a
+command stream with explicit barriers, `VkWeightAllocator` tiers weight storage, `VkImageMat` is a parallel image
+storage path, and its `*_cm.comp` shaders use `coopMatLoad`/`coopMatMulAdd`/`coopMatStore`. We reused those patterns
+where they fit tinygrad's direct-recording scheduler:
+
+- **Cooperative matrix**: `detect_vulkan` now queries `VkPhysicalDeviceCooperativeMatrixPropertiesKHR` and selects a
+  subgroup-scope F16/F32 shape whose per-lane A/B/C fragments fit a GLSL vec4. `VK_TIERS` exposes a `coopmat` tier.
+  `VulkanCoopMatRenderer` stages tinygrad's per-lane `Ops.WMMA` fragments through workgroup memory, calls the
+  cooperative-matrix builtins, and scatters the accumulator back. The 8x8x16 path is gated on `subgroup=32`; devices
+  without a usable shape keep the normal `VulkanRenderer`. Shader compilation is tested on every device; the numeric
+  matmul test is skipped when the device has no cooperative matrix.
+- **Image storage**: `VulkanAllocator` can allocate a `VK_FORMAT_R32_SFLOAT` storage image and perform
+  `vkCmdCopyBufferToImage`/`vkCmdCopyImageToBuffer` with explicit layout transitions. The shader-side `imageLoad`/
+  `imageStore` path is implemented for float images. Automatic `IMAGE=1` rewriting is deliberately not enabled for
+  Vulkan yet: tinygrad's image transform is built around 4-wide `SHRINK` loads, while the Vulkan renderer still has a
+  scalar packed-word memory path; enabling it without a vectorized image load/store implementation regresses ordinary
+  kernels. ncnn only benefits from images on tile GPUs with texture-cache pressure; hasvk and lavapipe do not show
+  that pressure, so this remains an opt-in follow-up rather than a default tier.
+- **Weight tiers**: ncnn's disk-backed `VkWeightAllocator` exists because ncnn owns model-file lifetimes. In tinygrad
+  the scheduler owns buffer lifetimes and weights are ordinary buffers, so a disk tier would duplicate the scheduler
+  and break device-neutral Buffer semantics. The existing device/host block allocator already provides the useful
+  device-local plus host-visible staging tiers; no separate weight allocator is added.
+- **Validation/stress**: `test_stress_views_copies` exercises batching, suballocated views, overlapping Tensor
+  assignments, and buffer copies. The Nix `vulkan-validation-layers` package was installed and the loader found
+  `VkLayer_khronos_validation`, but that build links against Nix glibc 2.44 while the system `~/tgvenv` Python runs
+  against glibc 2.41, so the layer cannot be loaded in this environment. The stress test passes on hasvk without it;
+  run the same test under a matching Nix Python/loader to enable validation.
+
+P2 tests live in `test/device/vulkan/test_vulkan.py`: cooperative-matrix shader compilation, capability/tier gating,
+optional numeric matmul, image allocation/copy, and the view/copy stress test.

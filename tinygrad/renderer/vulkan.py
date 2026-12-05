@@ -1,10 +1,11 @@
 from __future__ import annotations
 import functools, os, shutil, subprocess, tempfile
 from tinygrad.dtype import DType, dtypes, AddrSpace
-from tinygrad.helpers import ceildiv, getenv, prod, Target
+from tinygrad.helpers import ceildiv, getenv, prod, Target, is_image_shape
 from tinygrad.renderer import Compiler, CompileError
-from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite, pm_narrow_uint
+from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite, pm_narrow_uint, wmma_args
 from tinygrad.uop.ops import Ops, PatternMatcher, UPat, UOp
+from tinygrad.renderer.tc import TensorCore
 
 # storage is packed into 32-bit words, so 8/16-bit dtypes need no storage extensions
 def word_count(dtype:DType, numel:int) -> int: return ceildiv(dtype.itemsize * numel, 4)
@@ -162,8 +163,11 @@ class VulkanRenderer(CStyleLanguage):
 
   # load/write a value out of a packed 32-bit word buffer
   def render_mem_load(self, ctx, bidx:UOp) -> str:
-    assert bidx.max_numel() == 1, "packed GLSL memory only supports scalar accesses"
+    if not is_image_shape(bidx.src[0]._shape): assert bidx.max_numel() == 1, "packed GLSL memory only supports scalar accesses"
     if bidx.src[0].addrspace is AddrSpace.REG: return f"{ctx[bidx.src[0]]}[{ctx[bidx.src[1]]}]"
+    if is_image_shape(bidx.src[0]._shape):
+      coord = f"ivec2({ctx[bidx.src[2]]}, {ctx[bidx.src[1]]})" if len(bidx.src) == 3 else f"ivec2({ctx[bidx.src[1]]})"
+      return f"imageLoad(img{bidx.src[0].arg.slot}, {coord}).x"
     name, dt = ctx[bidx.src[0]], bidx.dtype
     addr, _, isz = self._byte_addr(ctx, bidx)
     word, shift = f"({addr} >> 2)", f"(({addr} & 3u) * 8u)"
@@ -189,8 +193,12 @@ class VulkanRenderer(CStyleLanguage):
     raise NotImplementedError(f"no GLSL memory load for {dt}")
 
   def render_mem_store(self, ctx, bidx:UOp, val:str) -> str:
-    assert bidx.max_numel() == 1, "packed GLSL memory only supports scalar accesses"
+    if not is_image_shape(bidx.src[0]._shape): assert bidx.max_numel() == 1, "packed GLSL memory only supports scalar accesses"
     if bidx.src[0].addrspace is AddrSpace.REG: return f"{ctx[bidx.src[0]]}[{ctx[bidx.src[1]]}] = {val};"
+    if is_image_shape(bidx.src[0]._shape):
+      assert bidx.dtype == dtypes.float, "Vulkan image storage is float-only"
+      coord = f"ivec2({ctx[bidx.src[2]]}, {ctx[bidx.src[1]]})" if len(bidx.src) == 3 else f"ivec2({ctx[bidx.src[1]]})"
+      return f"imageStore(img{bidx.src[0].arg.slot}, {coord}, vec4({val}, 0.0, 0.0, 0.0));"
     name, dt = ctx[bidx.src[0]], bidx.dtype
     addr, _, isz = self._byte_addr(ctx, bidx)
     word, shift = f"({addr} >> 2)", f"(({addr} & 3u) * 8u)"
@@ -273,6 +281,9 @@ class VulkanRenderer(CStyleLanguage):
         ty = scalar_type(u.dtype)
         pc_members.append(f"  layout(offset={soffs[u.arg.slot]}) {'uint' if u.dtype == dtypes.bool else ty} {name};")
         aliases.append(f"  bool {name} = pc.{name} != 0u;" if u.dtype == dtypes.bool else f"  {ty} {name} = pc.{name};")
+      elif is_image_shape(u._shape):
+        pc_members.append(f"  layout(offset={boffs[u.arg.slot]}) uint b{u.arg.slot}_off;")
+        ssbos.append(f"layout(binding={u.arg.slot}, r32f) uniform image2D img{u.arg.slot};")
       else:
         pc_members.append(f"  layout(offset={boffs[u.arg.slot]}) uint b{u.arg.slot}_off;")
         ssbos.append(f"layout(std430, binding={u.arg.slot}) {'' if mutable else 'readonly '}buffer VB{u.arg.slot} {{ uint {name}[]; }};")
@@ -285,6 +296,142 @@ class VulkanRenderer(CStyleLanguage):
     prg = "\n".join([self.version, *ext,
                      "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;",
                      "layout(push_constant, std430) uniform TGPC {", *pc_members, "} pc;",
-                     *ssbos, *local_decls, *([prefix] if prefix else []),
+                     *ssbos, *local_decls, *(prefix if isinstance(prefix, list) else [prefix] if prefix else []),
                      f"void main() {{", *aliases, *kernel, "}"])
     return prg
+
+
+class VulkanCoopMatRenderer(VulkanRenderer):
+  """Subgroup cooperative-matrix WMMA path.
+
+  tinygrad's WMMA op carries per-lane fragments, while VK_KHR_cooperative_matrix consumes a whole
+  subgroup tile.  Stage each lane's fragment through workgroup memory, run coopMatLoad/MulAdd/Store,
+  then scatter the accumulator back to the per-lane fragment.  This is the same staging pattern ncnn
+  uses for its *_cm shaders, but kept behind the normal Ops.WMMA contract.
+  """
+  float4 = "vec4"
+  version = "\n".join([
+    "#version 450",
+    "#extension GL_KHR_memory_scope_semantics : require",
+    "#extension GL_EXT_shader_explicit_arithmetic_types : require",
+    "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require",
+    "#extension GL_KHR_shader_subgroup_basic : require",
+    "#extension GL_KHR_cooperative_matrix : require",
+  ])
+
+  def __init__(self, target:Target):
+    super().__init__(target)
+    parts = target.arch.split(",")
+    self.coopmat = next((p[8:] for p in parts if p.startswith("coopmat=")), "")
+    self.subgroup_size = next((int(p[9:]) for p in parts if p.startswith("subgroup=")), 0)
+    if not self.coopmat or self.subgroup_size != 32:
+      raise RuntimeError("cooperative matrix renderer needs coopmat= and subgroup=32")
+    shape = tuple(int(x) for x in self.coopmat.split("x")[:3])
+    if shape not in ((8, 8, 8), (8, 8, 16)):
+      raise RuntimeError(f"unsupported cooperative matrix shape {shape}")
+    self.coopmat_shape = shape
+    # A/B/C fragments are vec4/vec4/vec2 for 8x8x16 and vec2/vec2/vec2 for 8x8x8.
+    self.tensor_cores = [self._make_tensor_core(shape)]
+    # Two subgroups of scratch; keep the workgroup small enough that gl_SubgroupID indexes it.
+    self.local_max = (2 * self.subgroup_size, 1, 1)
+    self.shared_max = max(self.shared_max, 4096)
+
+  @staticmethod
+  def _make_tensor_core(shape:tuple[int, int, int]) -> TensorCore:
+    n, m, k = shape
+    if (n, m, k) == (8, 8, 16):
+      return TensorCore(dtype_in=dtypes.half, dtype_out=dtypes.float,
+        frag_a=(("m0", "m1", "m2", "k0", "k1"), ("k2", "k3")),
+        frag_b=(("n0", "n1", "n2", "k0", "k1"), ("k2", "k3")),
+        frag_c=(("n0", "n1", "n2", "m0", "m1"), ("m2",)))
+    return TensorCore(dtype_in=dtypes.half, dtype_out=dtypes.float,
+      frag_a=(("m0", "m1", "m2", "k0", "k1"), ("k2",)),
+      frag_b=(("n0", "n1", "n2", "k0", "k1"), ("k2",)),
+      frag_c=(("n0", "n1", "n2", "m0", "m1"), ("m2",)))
+
+  def supported_dtypes(self) -> set[DType]:
+    return super().supported_dtypes() | {dtypes.half}
+
+  @property
+  def string_rewrite(self) -> PatternMatcher:
+    return PatternMatcher([
+      (UPat(Ops.WMMA, name="x"),
+       lambda ctx,x: f"{self._wmma_name(x)}({ctx[x.src[0]]}, {ctx[x.src[1]]}, {ctx[x.src[2]]})"),
+    ]) + super().string_rewrite
+
+  def _wmma_name(self, x:UOp) -> str:
+    return f"WMMA_{'_'.join(map(str, x.arg[0]))}_{x.arg[1].name}_{x.dtype.name}"
+
+  @staticmethod
+  def _coord_expr(frag:tuple[tuple[str, ...], tuple[str, ...]], axis:str, elem:int) -> str:
+    lane_bits, elem_bits = frag
+    terms = []
+    for i in range(max(int(c[1:]) for c in frag[0] + frag[1] if c[0] == axis) + 1):
+      c = f"{axis}{i}"
+      if c in lane_bits: terms.append(f"((lane >> {lane_bits.index(c)}) & 1) << {i}")
+      elif c in elem_bits:
+        if (elem >> elem_bits.index(c)) & 1: terms.append(f"1 << {i}")
+      else: raise RuntimeError(f"missing fragment bit {c}")
+    return " | ".join(terms) if terms else "0"
+
+  def _shared_decls(self, uops:list[UOp]) -> str:
+    max_mk = max_kn = max_mn = 1
+    for _, dims, dtype_in, dtype_out, _ in wmma_args(uops):
+      n, m, k = dims
+      tc = next((t for t in self.tensor_cores if t.dims == dims and t.dtype_in == dtype_in and t.dtype_out == dtype_out), None)
+      if tc is None: continue
+      max_mk, max_kn, max_mn = max(max_mk, m * k), max(max_kn, k * n), max(max_mn, m * n)
+    return "\n".join([
+      f"shared float16_t cm_a[{2 * self.subgroup_size // 32}][{max_mk}];",
+      f"shared float16_t cm_b[{2 * self.subgroup_size // 32}][{max_kn}];",
+      f"shared float cm_c[{2 * self.subgroup_size // 32}][{max_mn}];",
+    ])
+
+  def render_wmma(self, name:str, dims:tuple[int, int, int], dtype_in:DType, dtype_out:DType,
+                  upcast_sizes:tuple[int, ...]) -> str:
+    n, m, k = dims
+    tc = next((t for t in self.tensor_cores if t.dims == dims and t.dtype_in == dtype_in and t.dtype_out == dtype_out), None)
+    if tc is None: raise NotImplementedError(f"no cooperative-matrix tensor core for {dims} {dtype_in}->{dtype_out}")
+    if upcast_sizes != (4, 4, 2) and upcast_sizes != (2, 2, 2):
+      raise NotImplementedError(f"unexpected cooperative-matrix fragment sizes {upcast_sizes}")
+    a_ty, b_ty, c_ty = (vector_type(dtype_in, upcast_sizes[0]), vector_type(dtype_in, upcast_sizes[1]),
+                        vector_type(dtype_out, upcast_sizes[2]))
+    out = [f"{c_ty} {name}({a_ty} a, {b_ty} b, {c_ty} c) {{", "  int sg = int(gl_SubgroupID);",
+           "  int lane = int(gl_SubgroupInvocationID);", "  memoryBarrierShared(); subgroupBarrier();"]
+    for e in range(upcast_sizes[0]):
+      mm = self._coord_expr(tc.frag_a, "m", e); kk = self._coord_expr(tc.frag_a, "k", e)
+      out.append(f"  cm_a[sg][({mm}) * {k} + ({kk})] = float16_t(a[{e}]);")
+    for e in range(upcast_sizes[1]):
+      kk = self._coord_expr(tc.frag_b, "k", e); nn = self._coord_expr(tc.frag_b, "n", e)
+      out.append(f"  cm_b[sg][({kk}) * {n} + ({nn})] = float16_t(b[{e}]);")
+    for e in range(upcast_sizes[2]):
+      mm = self._coord_expr(tc.frag_c, "m", e); nn = self._coord_expr(tc.frag_c, "n", e)
+      out.append(f"  cm_c[sg][({mm}) * {n} + ({nn})] = c[{e}];")
+    out += [
+      "  memoryBarrierShared(); subgroupBarrier();",
+      f"  coopmat<float16_t, gl_ScopeSubgroup, {m}, {k}, gl_MatrixUseA> A;",
+      f"  coopmat<float16_t, gl_ScopeSubgroup, {k}, {n}, gl_MatrixUseB> B;",
+      f"  coopmat<float, gl_ScopeSubgroup, {m}, {n}, gl_MatrixUseAccumulator> C;",
+      f"  coopMatLoad(A, cm_a[sg], 0, {k}, gl_CooperativeMatrixLayoutRowMajor);",
+      f"  coopMatLoad(B, cm_b[sg], 0, {n}, gl_CooperativeMatrixLayoutRowMajor);",
+      f"  coopMatLoad(C, cm_c[sg], 0, {n}, gl_CooperativeMatrixLayoutRowMajor);",
+      "  C = coopMatMulAdd(A, B, C);",
+      f"  coopMatStore(C, cm_c[sg], 0, {n}, gl_CooperativeMatrixLayoutRowMajor);",
+      "  memoryBarrierShared(); subgroupBarrier();",
+    ]
+    for e in range(upcast_sizes[2]):
+      mm = self._coord_expr(tc.frag_c, "m", e); nn = self._coord_expr(tc.frag_c, "n", e)
+      out.append(f"  c[{e}] = cm_c[sg][({mm}) * {n} + ({nn})];")
+    out += ["  return c;", "}"]
+    return "\n".join(out)
+
+  def render_kernel(self, function_name:str, kernel:list[str], bufs:list[tuple[str, tuple[UOp, bool]]],
+                    uops:list[UOp], prefix=None) -> str:
+    args = wmma_args(uops)
+    if args:
+      prefix = list(prefix or []) + [self._shared_decls(uops)]
+      seen = set()
+      for name, dims, dtype_in, dtype_out, upcast_sizes in args:
+        if name not in seen:
+          seen.add(name); prefix.append(self.render_wmma(name, dims, dtype_in, dtype_out, upcast_sizes))
+    return super().render_kernel(function_name, kernel, bufs, uops, prefix=prefix)

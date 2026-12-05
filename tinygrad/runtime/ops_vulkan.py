@@ -3,9 +3,9 @@ import ctypes, hashlib, struct, time
 from dataclasses import dataclass, field
 from tinygrad.device import Allocator, BufferStorage, BufferSpec, Compiled, MMIOInterface, Program
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import DEBUG, getenv, diskcache_get, diskcache_put
+from tinygrad.helpers import DEBUG, getenv, diskcache_get, diskcache_put, is_image_shape
 from tinygrad.renderer import TinyELF
-from tinygrad.renderer.vulkan import VulkanRenderer, push_constant_layout
+from tinygrad.renderer.vulkan import VulkanRenderer, VulkanCoopMatRenderer, push_constant_layout
 from tinygrad.runtime.autogen import vulkan as vk
 from tinygrad.runtime.support.capabilities import detect_vulkan, VK_FEATURES
 
@@ -40,6 +40,11 @@ class VulkanBuffer:
   ptr:int
   size:int
   state:VulkanBufferState
+  image:int = 0
+  view:int = 0
+  width:int = 0
+  height:int = 0
+  layout:int = 0
 
 @dataclass
 class VulkanBlock:
@@ -75,6 +80,7 @@ class VulkanBlock:
 
 class VulkanAllocator(Allocator['VulkanDevice']):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+    if options.image is not None: return self._alloc_image(options.image)
     dev, size = self.dev, max(size, 1)
     kind = "host" if (options.host or options.cpu_access) else "device"
     block, off = None, None
@@ -117,8 +123,39 @@ class VulkanAllocator(Allocator['VulkanDevice']):
     dev.blocks.append(block); dev.stats["blocks"] += 1
     return block
 
+  def _alloc_image(self, image:tuple[int, int]) -> BufferStorage:
+    dev, (h, w) = self.dev, image
+    ici = vk.VkImageCreateInfo(sType=vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, imageType=vk.VK_IMAGE_TYPE_2D,
+      format=vk.VK_FORMAT_R32_SFLOAT, extent=vk.VkExtent3D(width=w, height=h, depth=1), mipLevels=1, arrayLayers=1,
+      samples=vk.VK_SAMPLE_COUNT_1_BIT, tiling=vk.VK_IMAGE_TILING_OPTIMAL,
+      usage=vk.VK_IMAGE_USAGE_STORAGE_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      sharingMode=vk.VK_SHARING_MODE_CONCURRENT if dev.transfer_family is not None and dev.transfer_family != dev.queue_family else vk.VK_SHARING_MODE_EXCLUSIVE,
+      queueFamilyIndexCount=2 if dev.transfer_family is not None and dev.transfer_family != dev.queue_family else 0,
+      pQueueFamilyIndices=(ctypes.c_uint32 * 2)(dev.queue_family, dev.transfer_family) if dev.transfer_family is not None and dev.transfer_family != dev.queue_family else None,
+      initialLayout=vk.VK_IMAGE_LAYOUT_UNDEFINED)
+    img = vk.VkImage(); check(vk.vkCreateImage(dev.device_res, ctypes.byref(ici), None, ctypes.byref(img)))
+    req = vk.VkMemoryRequirements(); vk.vkGetImageMemoryRequirements(dev.device_res, img, ctypes.byref(req))
+    mai = vk.VkMemoryAllocateInfo(sType=vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize=req.size,
+                                  memoryTypeIndex=dev.find_memory_type(req.memoryTypeBits, "device"))
+    mem = vk.VkDeviceMemory(); check(vk.vkAllocateMemory(dev.device_res, ctypes.byref(mai), None, ctypes.byref(mem)))
+    check(vk.vkBindImageMemory(dev.device_res, img, mem, 0))
+    ivci = vk.VkImageViewCreateInfo(sType=vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, image=img, viewType=vk.VK_IMAGE_VIEW_TYPE_2D,
+      format=vk.VK_FORMAT_R32_SFLOAT, subresourceRange=vk.VkImageSubresourceRange(aspectMask=vk.VK_IMAGE_ASPECT_COLOR_BIT,
+      baseMipLevel=0, levelCount=1, baseArrayLayer=0, layerCount=1))
+    view = vk.VkImageView(); check(vk.vkCreateImageView(dev.device_res, ctypes.byref(ivci), None, ctypes.byref(view)))
+    buf = VulkanBuffer(0, 0, 0, w * h * 4, VulkanBufferState(), image=hv(img), view=hv(view), width=w, height=h,
+                       layout=vk.VK_IMAGE_LAYOUT_UNDEFINED)
+    dev.stats["blocks"] += 1; dev.stats["images"] += 1
+    return BufferStorage(buf, (img, view, mem, h, w), None)
+
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize()
+    if storage.buf.image:
+      img, view, mem, _, _ = storage.meta
+      vk.vkDestroyImageView(self.dev.device_res, view, None)
+      vk.vkDestroyImage(self.dev.device_res, handle(vk.VkImage, storage.buf.image), None)
+      vk.vkFreeMemory(self.dev.device_res, mem, None)
+      return
     block, off, size = storage.meta
     block.release(off, size)
     if block.used == 0 and block in self.dev.blocks:
@@ -129,6 +166,14 @@ class VulkanAllocator(Allocator['VulkanDevice']):
 
   def _copyin(self, dest:VulkanBuffer, src:memoryview):
     self.dev.synchronize(); data = bytes(src.cast('B'))
+    if dest.image:
+      staging = self._alloc(dest.size, BufferSpec(host=True))
+      try:
+        ctypes.memset(staging.buf.ptr, 0, dest.size)
+        ctypes.memmove(staging.buf.ptr, data, min(len(data), dest.size))
+        self.dev.image_transfer(staging.buf, dest, upload=True)
+      finally: self._free(staging, BufferSpec(host=True))
+      return
     if dest.ptr:
       ctypes.memmove(dest.ptr, data, len(data)); dest.state.access = vk.VK_ACCESS_HOST_WRITE_BIT; dest.state.stage = vk.VK_PIPELINE_STAGE_HOST_BIT
       return
@@ -143,6 +188,13 @@ class VulkanAllocator(Allocator['VulkanDevice']):
   def _copyout(self, dest:memoryview, src:VulkanBuffer):
     if dest.nbytes == 0: return
     self.dev.synchronize()
+    if src.image:
+      staging = self._alloc(src.size, BufferSpec(host=True))
+      try:
+        self.dev.image_transfer(staging.buf, src, upload=False)
+        dest.cast('B')[:] = ctypes.string_at(staging.buf.ptr, dest.nbytes)
+      finally: self._free(staging, BufferSpec(host=True))
+      return
     if src.ptr:
       dest.cast('B')[:] = ctypes.string_at(src.ptr, dest.nbytes); return
     staging = self._alloc(dest.nbytes, BufferSpec(host=True))
@@ -153,6 +205,9 @@ class VulkanAllocator(Allocator['VulkanDevice']):
       self._free(staging, BufferSpec(host=True))
 
   def _offset(self, buf:VulkanBuffer, size:int, offset:int) -> VulkanBuffer:
+    if buf.image:
+      if offset != 0: raise RuntimeError("image buffers cannot be offset")
+      return buf
     return VulkanBuffer(buf.buf, buf.offset + offset, buf.ptr + offset if buf.ptr else 0, size, buf.state)
 
 @dataclass
@@ -202,21 +257,29 @@ class VulkanQueue:
     return slot
 
   def _desc_set(self, slot:VulkanSlot, prog:'VulkanProgram', handles:list[tuple[int, VulkanBuffer]]):
-    key = (prog.uid, tuple(b.buf for _, b in handles))
+    key = (prog.uid, tuple((b.buf, b.image, b.view) for _, b in handles))
     if (dset := slot.desc_cache.get(key)) is not None: return dset
     ai = vk.VkDescriptorSetAllocateInfo(sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool=slot.desc_pool,
                                         descriptorSetCount=1, pSetLayouts=(vk.VkDescriptorSetLayout * 1)(prog.desc_layout))
     dset = vk.VkDescriptorSet(); check(vk.vkAllocateDescriptorSets(self.dev.device_res, ctypes.byref(ai), ctypes.byref(dset)))
-    infos = (vk.VkDescriptorBufferInfo * len(handles))(
-      *(vk.VkDescriptorBufferInfo(buffer=handle(vk.VkBuffer, b.buf), offset=0, range=VK_WHOLE_SIZE) for _, b in handles))
     if prog.update_template is not None:
+      infos = (vk.VkDescriptorBufferInfo * len(handles))(
+        *(vk.VkDescriptorBufferInfo(buffer=handle(vk.VkBuffer, b.buf), offset=0, range=VK_WHOLE_SIZE) for _, b in handles))
       if handles: vk.vkUpdateDescriptorSetWithTemplate(self.dev.device_res, dset, prog.update_template, ctypes.cast(infos, ctypes.c_void_p))
     else:
-      writes = (vk.VkWriteDescriptorSet * len(handles))(
-        *(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=dset, dstBinding=slot_id, descriptorCount=1,
-                                  descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo=ctypes.pointer(infos[i]))
-          for i, (slot_id, _) in enumerate(handles)))
-      if handles: vk.vkUpdateDescriptorSets(self.dev.device_res, len(handles), writes, 0, None)
+      binfo, iinfo, writes = [], [], []
+      for slot_id, b in handles:
+        if b.image:
+          ii = vk.VkDescriptorImageInfo(imageView=handle(vk.VkImageView, b.view), imageLayout=vk.VK_IMAGE_LAYOUT_GENERAL)
+          iinfo.append(ii)
+          writes.append(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=dset, dstBinding=slot_id,
+            descriptorCount=1, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, pImageInfo=ctypes.pointer(iinfo[-1])))
+        else:
+          bi = vk.VkDescriptorBufferInfo(buffer=handle(vk.VkBuffer, b.buf), offset=0, range=VK_WHOLE_SIZE)
+          binfo.append(bi)
+          writes.append(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=dset, dstBinding=slot_id,
+            descriptorCount=1, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo=ctypes.pointer(binfo[-1])))
+      if writes: vk.vkUpdateDescriptorSets(self.dev.device_res, len(writes), (vk.VkWriteDescriptorSet * len(writes))(*writes), 0, None)
     slot.desc_cache[key] = dset; self.dev.stats["desc_sets"] += 1
     return dset
 
@@ -228,13 +291,20 @@ class VulkanQueue:
       self.flush(); slot = self._acquire()
     vk.vkCmdBindPipeline(slot.cmdbuf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, prog.get_pipeline(local_size))
     if self.dev.push_descriptor:
-      infos = (vk.VkDescriptorBufferInfo * len(handles))(
-        *(vk.VkDescriptorBufferInfo(buffer=handle(vk.VkBuffer, b.buf), offset=0, range=VK_WHOLE_SIZE) for _, b in handles))
-      writes = (vk.VkWriteDescriptorSet * len(handles))(
-        *(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=None, dstBinding=slot_id, descriptorCount=1,
-                                  descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo=ctypes.pointer(infos[i]))
-          for i, (slot_id, _) in enumerate(handles)))
-      if handles: self.dev.push_descriptor_fn(slot.cmdbuf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, prog.pipeline_layout, 0, len(handles), writes)
+      binfo, iinfo, writes = [], [], []
+      for slot_id, b in handles:
+        if b.image:
+          ii = vk.VkDescriptorImageInfo(imageView=handle(vk.VkImageView, b.view), imageLayout=vk.VK_IMAGE_LAYOUT_GENERAL)
+          iinfo.append(ii)
+          writes.append(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=None, dstBinding=slot_id,
+            descriptorCount=1, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, pImageInfo=ctypes.pointer(iinfo[-1])))
+        else:
+          bi = vk.VkDescriptorBufferInfo(buffer=handle(vk.VkBuffer, b.buf), offset=0, range=VK_WHOLE_SIZE)
+          binfo.append(bi)
+          writes.append(vk.VkWriteDescriptorSet(sType=vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet=None, dstBinding=slot_id,
+            descriptorCount=1, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo=ctypes.pointer(binfo[-1])))
+      if writes: self.dev.push_descriptor_fn(slot.cmdbuf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, prog.pipeline_layout, 0,
+                                             len(writes), (vk.VkWriteDescriptorSet * len(writes))(*writes))
     else:
       dset = self._desc_set(slot, prog, handles)
       vk.vkCmdBindDescriptorSets(slot.cmdbuf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, prog.pipeline_layout, 0, 1,
@@ -313,13 +383,14 @@ class VulkanProgram(Program['VulkanDevice']):
     smci = vk.VkShaderModuleCreateInfo(sType=vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize=len(obj.lib), pCode=code)
     self.module = vk.VkShaderModule(); check(vk.vkCreateShaderModule(dev.device_res, ctypes.byref(smci), None, ctypes.byref(self.module)))
     self.globals = [(self.slots[i], a, dt) for i, (_, a, dt, _) in enumerate(self.signature) if a is not AddrSpace.ALU]
+    self.image_slots = {self.slots[i] for i, (_, a, _, shape) in enumerate(self.signature) if a is not AddrSpace.ALU and is_image_shape(shape)}
     if not self.outs: self.outs = {slot for slot, _, _ in self.globals}
-    layout_key = tuple(i for i, _, _ in self.globals)
+    layout_key = tuple((slot, slot in self.image_slots) for slot, _, _ in self.globals)
     self.desc_layout = dev.get_desc_layout(layout_key)
     pcr = vk.VkPushConstantRange(stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT, offset=0, size=self.pc_size) if self.pc_size else None
     self.pipeline_layout = dev.get_pipeline_layout(layout_key, self.pc_size, self.desc_layout, pcr)
     self.update_template = None
-    if dev.desc_update_template and not dev.push_descriptor:
+    if dev.desc_update_template and not dev.push_descriptor and not self.image_slots:
       entries = (vk.VkDescriptorUpdateTemplateEntry * len(self.globals))(
         *(vk.VkDescriptorUpdateTemplateEntry(dstBinding=slot, dstArrayElement=0, descriptorCount=1,
                                              descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -338,7 +409,7 @@ class VulkanProgram(Program['VulkanDevice']):
     key = tuple(local_size)
     if (p := self.pipelines.get(key)) is not None: return p
     dev = self.dev
-    layout_key = tuple(i for i, _, _ in self.globals)
+    layout_key = tuple((slot, slot in self.image_slots) for slot, _, _ in self.globals)
     entries = (vk.VkSpecializationMapEntry * 3)(
       vk.VkSpecializationMapEntry(constantID=0, offset=0, size=4),
       vk.VkSpecializationMapEntry(constantID=1, offset=4, size=4),
@@ -361,7 +432,19 @@ class VulkanProgram(Program['VulkanDevice']):
   def barrier(self, cmd, slot_id:int, b:VulkanBuffer):
     st, write = b.state, slot_id in self.outs
     dst = vk.VK_ACCESS_SHADER_READ_BIT | (vk.VK_ACCESS_SHADER_WRITE_BIT if write else 0)
-    if st.access == dst and st.stage == vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: return
+    if st.access == dst and st.stage == vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT and (not b.image or b.layout == vk.VK_IMAGE_LAYOUT_GENERAL): return
+    if b.image:
+      ib = vk.VkImageMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, srcAccessMask=st.access, dstAccessMask=dst,
+        oldLayout=b.layout, newLayout=vk.VK_IMAGE_LAYOUT_GENERAL, srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, image=handle(vk.VkImage, b.image),
+        subresourceRange=vk.VkImageSubresourceRange(aspectMask=vk.VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel=0, levelCount=1,
+                                                     baseArrayLayer=0, layerCount=1))
+      vk.vkCmdPipelineBarrier(cmd, st.stage or vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                              0, None, 0, None, 1, ctypes.byref(ib))
+      b.layout = vk.VK_IMAGE_LAYOUT_GENERAL
+      st.access, st.stage = dst, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+      self.dev.stats["barriers"] += 1
+      return
     mb = vk.VkBufferMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, srcAccessMask=st.access, dstAccessMask=dst,
                                   srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
                                   buffer=handle(vk.VkBuffer, b.buf), offset=b.offset, size=b.size)
@@ -397,9 +480,9 @@ class VulkanProgram(Program['VulkanDevice']):
     return None
 
 class VulkanDevice(Compiled):
-  renderers = [VulkanRenderer]
+  renderers = [VulkanCoopMatRenderer, VulkanRenderer]
   def __init__(self, device:str=""):
-    self.stats = {k:0 for k in ("submits", "dispatch", "barriers", "desc_sets", "desc_pool_resets", "pipelines", "pipeline_hits", "blocks", "transfers", "cache_saves")}
+    self.stats = {k:0 for k in ("submits", "dispatch", "barriers", "desc_sets", "desc_pool_resets", "pipelines", "pipeline_hits", "blocks", "images", "transfers", "cache_saves")}
     self.blocks:list[VulkanBlock] = []
     self.pipeline_dirty = False
     self.pipeline_dict:dict[bytes, object] = {}
@@ -433,6 +516,10 @@ class VulkanDevice(Compiled):
     self.device_name = names[idx]
     self.caps = detect_vulkan(self.phys)
     self.limits = self.props_obj.limits
+    lim = self.caps.limits
+    self.coopmat = (lim.get("coopmat_m", 0), lim.get("coopmat_n", 0), lim.get("coopmat_k", 0),
+                    lim.get("coopmat_scope", 0), lim.get("coopmat_component_type", -1), lim.get("coopmat_acctype", -1)) \
+                   if "coopmat_shape" in self.caps.features else None
 
     qcnt = ctypes.c_uint32(); vk.vkGetPhysicalDeviceQueueFamilyProperties(self.phys, ctypes.byref(qcnt), None)
     qfams = (vk.VkQueueFamilyProperties * qcnt.value)(); vk.vkGetPhysicalDeviceQueueFamilyProperties(self.phys, ctypes.byref(qcnt), qfams)
@@ -492,6 +579,10 @@ class VulkanDevice(Compiled):
     arch = f"vulkan,{api >> 22}.{(api >> 12) & 0x3ff},wg={self.limits.maxComputeWorkGroupSize[0]}:{self.limits.maxComputeWorkGroupSize[1]}:{self.limits.maxComputeWorkGroupSize[2]}" \
            f",smem={self.limits.maxComputeSharedMemorySize},inv={self.limits.maxComputeWorkGroupInvocations}" + ("," + ",".join(feats) if feats else "") + \
            f",caps={self.caps.key().replace(',', '+').replace(';', ':')}"
+    if (sg := self.caps.limits.get("subgroup_size")): arch += f",subgroup={sg}"
+    if self.coopmat is not None:
+      m, n, k, scope, ctype, acctype = self.coopmat
+      arch += f",coopmat={m}x{n}x{k}x{scope}x{ctype}x{acctype}"
     super().__init__(device, VulkanAllocator(self), VulkanProgram, arch=arch, props={"device": self.device_name, "caps": self.caps})
     if DEBUG >= 1: print(f"VulkanDevice: {self.device_name} api {api >> 22}.{(api >> 12) & 0x3ff}, tier {self.caps.tier}, features {','.join(sorted(self.caps.features))}")
 
@@ -561,8 +652,9 @@ class VulkanDevice(Compiled):
   def get_desc_layout(self, key:tuple):
     if (l := self.desc_layouts.get(key)) is not None: return l
     bindings = (vk.VkDescriptorSetLayoutBinding * len(key))(
-      *(vk.VkDescriptorSetLayoutBinding(binding=i, descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount=1,
-                                        stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT) for i in key))
+      *(vk.VkDescriptorSetLayoutBinding(binding=slot, descriptorCount=1, stageFlags=vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                                        descriptorType=vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE if is_image else vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        for slot, is_image in key))
     dslci = vk.VkDescriptorSetLayoutCreateInfo(sType=vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount=len(key), pBindings=bindings)
     layout = vk.VkDescriptorSetLayout(); check(vk.vkCreateDescriptorSetLayout(self.device_res, ctypes.byref(dslci), None, ctypes.byref(layout)))
     self.desc_layouts[key] = layout; return layout
@@ -594,6 +686,64 @@ class VulkanDevice(Compiled):
     if size.value:
       buf = (ctypes.c_ubyte * size.value)(); check(vk.vkGetPipelineCacheData(self.device_res, self.pipeline_cache, ctypes.byref(size), ctypes.cast(buf, ctypes.c_void_p)))
       diskcache_put(PIPELINE_CACHE_NAME, self.pipeline_cache_key, bytes(buf)); self.pipeline_dirty = False; self.stats["cache_saves"] += 1
+
+  def image_transfer(self, staging:VulkanBuffer, img:VulkanBuffer, upload:bool):
+    self.queue_impl.flush()
+    ai = vk.VkCommandBufferAllocateInfo(sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool=self.cmd_pool,
+                                        level=vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount=1)
+    cmd = vk.VkCommandBuffer(); check(vk.vkAllocateCommandBuffers(self.device_res, ctypes.byref(ai), ctypes.byref(cmd)))
+    fi = vk.VkFenceCreateInfo(sType=vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
+    fence = vk.VkFence(); check(vk.vkCreateFence(self.device_res, ctypes.byref(fi), None, ctypes.byref(fence)))
+    bi = vk.VkCommandBufferBeginInfo(sType=vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags=vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    check(vk.vkBeginCommandBuffer(cmd, ctypes.byref(bi)))
+    old_layout = img.layout
+    sub = vk.VkImageSubresourceRange(aspectMask=vk.VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel=0, levelCount=1, baseArrayLayer=0, layerCount=1)
+    def image_barrier(old:int, new:int, src_access:int, dst_access:int, src_stage:int, dst_stage:int):
+      ib = vk.VkImageMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, srcAccessMask=src_access, dstAccessMask=dst_access,
+                                   oldLayout=old, newLayout=new, srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+                                   dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, image=handle(vk.VkImage, img.image), subresourceRange=sub)
+      vk.vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, None, 0, None, 1, ctypes.byref(ib))
+    if upload:
+      bb = vk.VkBufferMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, srcAccessMask=vk.VK_ACCESS_HOST_WRITE_BIT,
+                                    dstAccessMask=vk.VK_ACCESS_TRANSFER_READ_BIT, srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+                                    dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, buffer=handle(vk.VkBuffer, staging.buf), offset=0, size=VK_WHOLE_SIZE)
+      vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_HOST_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, None, 1, ctypes.byref(bb), 0, None)
+      src_access = 0 if old_layout == vk.VK_IMAGE_LAYOUT_UNDEFINED else vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT
+      src_stage = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT if old_layout == vk.VK_IMAGE_LAYOUT_UNDEFINED else vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+      image_barrier(old_layout, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src_access, vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    src_stage, vk.VK_PIPELINE_STAGE_TRANSFER_BIT)
+      region = vk.VkBufferImageCopy(bufferOffset=0, bufferRowLength=0, bufferImageHeight=0,
+        imageSubresource=vk.VkImageSubresourceLayers(aspectMask=vk.VK_IMAGE_ASPECT_COLOR_BIT, mipLevel=0, baseArrayLayer=0, layerCount=1),
+        imageOffset=vk.VkOffset3D(x=0, y=0, z=0), imageExtent=vk.VkExtent3D(width=img.width, height=img.height, depth=1))
+      vk.vkCmdCopyBufferToImage(cmd, handle(vk.VkBuffer, staging.buf), handle(vk.VkImage, img.image),
+                                vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, ctypes.byref(region))
+      image_barrier(vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+    else:
+      image_barrier(old_layout, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_TRANSFER_READ_BIT,
+                    vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT)
+      region = vk.VkBufferImageCopy(bufferOffset=0, bufferRowLength=0, bufferImageHeight=0,
+        imageSubresource=vk.VkImageSubresourceLayers(aspectMask=vk.VK_IMAGE_ASPECT_COLOR_BIT, mipLevel=0, baseArrayLayer=0, layerCount=1),
+        imageOffset=vk.VkOffset3D(x=0, y=0, z=0), imageExtent=vk.VkExtent3D(width=img.width, height=img.height, depth=1))
+      vk.vkCmdCopyImageToBuffer(cmd, handle(vk.VkImage, img.image), vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                handle(vk.VkBuffer, staging.buf), 1, ctypes.byref(region))
+      bb = vk.VkBufferMemoryBarrier(sType=vk.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, srcAccessMask=vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    dstAccessMask=vk.VK_ACCESS_HOST_READ_BIT, srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+                                    dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, buffer=handle(vk.VkBuffer, staging.buf), offset=0, size=VK_WHOLE_SIZE)
+      vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 0, None, 1, ctypes.byref(bb), 0, None)
+      image_barrier(vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_ACCESS_TRANSFER_READ_BIT,
+                    vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+    img.layout = vk.VK_IMAGE_LAYOUT_GENERAL
+    img.state.access = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT
+    img.state.stage = vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    check(vk.vkEndCommandBuffer(cmd))
+    si = vk.VkSubmitInfo(sType=vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount=1, pCommandBuffers=(vk.VkCommandBuffer * 1)(cmd))
+    check(vk.vkQueueSubmit(self.queue, 1, ctypes.byref(si), fence))
+    check(vk.vkWaitForFences(self.device_res, 1, (vk.VkFence * 1)(fence), 1, int(self.wait_timeout_ms * 1_000_000)))
+    vk.vkDestroyFence(self.device_res, fence, None)
+    vk.vkFreeCommandBuffers(self.device_res, self.cmd_pool, 1, (vk.VkCommandBuffer * 1)(cmd))
 
   def transfer_copy(self, src:VulkanBuffer, dst:VulkanBuffer):
     size = min(src.size, dst.size)

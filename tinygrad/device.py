@@ -105,6 +105,8 @@ class BufferSpec:
   external_ptr: int|None = None
   # the dtype the buffer is allocated as. runtimes that need typed buffers (TPU/PJRT) use it, the rest ignore it
   dtype: DType|None = None
+  # (height, width) for an image-backed buffer; Vulkan allocates a storage image instead of a linear buffer
+  image: tuple[int, int]|None = None
 
 class MultiBuffer:
   def __init__(self, device:tuple[str, ...], nbytes:int):

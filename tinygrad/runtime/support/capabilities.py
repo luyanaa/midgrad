@@ -40,7 +40,8 @@ GL_TIERS = (
   Tier("texel", frozenset({"texel_fetch", "fbo", "r32ui"}), "GLTexelRenderer", (3, 3, 0)),
   Tier("float", frozenset({"texture_float", "fbo", "color_buffer_float"}), "GLFloatRenderer", (2, 1, 0)),
 )
-VK_TIERS = (Tier("compute", frozenset({"compute"}), "VulkanProgram", (1, 0, 0)),)
+VK_TIERS = (Tier("coopmat", frozenset({"cooperative_matrix", "coopmat_shape"}), "VulkanCoopMatRenderer", (1, 0, 0)),
+            Tier("compute", frozenset({"compute"}), "VulkanProgram", (1, 0, 0)))
 
 def v3(v:tuple[int, ...]) -> Version:
   assert 2 <= len(v) <= 3, f"bad version {v}"
@@ -193,6 +194,43 @@ def _vk_driver(physical_device, version:Version, properties2:bool=True) -> str:
     return bytes(dp.driverName).split(b"\0")[0].decode()
   return ""
 
+
+def _vk_subgroup_size(physical_device, version:Version, properties2:bool=True) -> int:
+  if version < (1, 1) or not properties2: return 0
+  from tinygrad.runtime.autogen import vulkan as vk
+  sp = vk.VkPhysicalDeviceSubgroupProperties(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
+  p2 = vk.VkPhysicalDeviceProperties2(sType=vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                     pNext=ctypes.cast(ctypes.pointer(sp), ctypes.c_void_p))
+  vk.vkGetPhysicalDeviceProperties2(physical_device, ctypes.byref(p2))
+  return int(sp.subgroupSize)
+
+def _vk_coopmat(physical_device, extensions:frozenset[str], subgroup_size:int) -> dict[str, int]:
+  """Pick a subgroup-scope f16/f32 cooperative-matrix shape whose per-lane fragments fit a GLSL vec4."""
+  if "VK_KHR_cooperative_matrix" not in extensions or subgroup_size != 32: return {}
+  from tinygrad.runtime.autogen import vulkan as vk
+  fn = getattr(vk, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR", None)
+  if fn is None: return {}
+  count = ctypes.c_uint32()
+  if fn(physical_device, ctypes.byref(count), None) != 0 or count.value == 0: return {}
+  props = (vk.VkCooperativeMatrixPropertiesKHR * count.value)()
+  for p in props: p.sType = vk.VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+  if fn(physical_device, ctypes.byref(count), props) != 0: return {}
+  candidates = []
+  for p in props:
+    if p.AType != vk.VK_COMPONENT_TYPE_FLOAT16_KHR or p.BType != vk.VK_COMPONENT_TYPE_FLOAT16_KHR: continue
+    if p.CType != vk.VK_COMPONENT_TYPE_FLOAT32_KHR or p.ResultType != vk.VK_COMPONENT_TYPE_FLOAT32_KHR: continue
+    if p.scope != vk.VK_SCOPE_SUBGROUP_KHR or p.MSize == 0 or p.NSize == 0 or p.KSize == 0: continue
+    # the renderer stages fragments in vec4, so each operand must have at most four elements per lane
+    sizes = (p.MSize * p.KSize, p.KSize * p.NSize, p.MSize * p.NSize)
+    if any(s % subgroup_size for s in sizes) or max(s // subgroup_size for s in sizes) > 4: continue
+    # A and B must use the same k fragment layout for the shared-memory staging path
+    if sizes[0] != sizes[1]: continue
+    candidates.append((p.MSize * p.NSize * p.KSize, p))
+  if not candidates: return {}
+  p = min(candidates, key=lambda x: (x[0], x[1].MSize, x[1].NSize, x[1].KSize))[1]
+  return {"coopmat_m": int(p.MSize), "coopmat_n": int(p.NSize), "coopmat_k": int(p.KSize),
+          "coopmat_scope": int(p.scope), "coopmat_component_type": int(p.AType), "coopmat_acctype": int(p.CType)}
+
 def detect_vulkan(physical_device, forced_tier:str|None=None, driver:str|None=None, features2:bool=True) -> Capabilities:
   from tinygrad.runtime.autogen import vulkan as vk
   props = vk.VkPhysicalDeviceProperties()
@@ -214,4 +252,12 @@ def detect_vulkan(physical_device, forced_tier:str|None=None, driver:str|None=No
     "maxPushConstantsSize": lim.maxPushConstantsSize,
     "maxPerStageDescriptorStorageBuffers": lim.maxPerStageDescriptorStorageBuffers,
   }
-  return build_capabilities("vulkan", version, extensions, bits, _vendor_name(props.vendorID), driver, device, limits, forced_tier)
+  subgroup_size = _vk_subgroup_size(physical_device, version, features2)
+  if subgroup_size: limits["subgroup_size"] = subgroup_size
+  coopmat = _vk_coopmat(physical_device, extensions, subgroup_size)
+  limits.update(coopmat)
+  caps = build_capabilities("vulkan", version, extensions, bits, _vendor_name(props.vendorID), driver, device, limits, forced_tier)
+  if coopmat:
+    caps = replace(caps, features=caps.features | {"coopmat_shape"})
+    caps = replace(caps, tier=select_tier(VK_TIERS, caps, forced_tier))
+  return caps

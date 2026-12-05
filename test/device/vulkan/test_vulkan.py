@@ -5,7 +5,7 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.helpers import diskcache_get
 from tinygrad.renderer import TinyELF, Target
-from tinygrad.renderer.vulkan import VulkanCompiler
+from tinygrad.renderer.vulkan import VulkanCompiler, VulkanCoopMatRenderer
 from tinygrad.runtime.ops_vulkan import VulkanProgram, VulkanBuffer, PIPELINE_CACHE_NAME
 from tinygrad.runtime.support.capabilities import detect_vulkan
 
@@ -16,7 +16,7 @@ class TestVulkan(unittest.TestCase):
     cls.caps = detect_vulkan(cls.dev.phys)
 
   def test_capabilities(self):
-    self.assertEqual(self.caps.tier, "compute")
+    self.assertEqual(self.caps.tier, "coopmat" if "coopmat_shape" in self.caps.features else "compute")
     self.assertIn("compute", self.caps.features)
     self.assertEqual(self.caps.features, self.dev.caps.features)
     # every advertised feature must be either a core feature or a validated extension/bit
@@ -26,6 +26,29 @@ class TestVulkan(unittest.TestCase):
     self.assertTrue(self.dev.enabled_features <= self.caps.features)
     self.assertTrue(self.dev.enabled_extensions <= self.caps.extensions)
     self.assertIn("compute", self.dev.enabled_features)
+
+  def test_coopmat_capability(self):
+    if "cooperative_matrix" not in self.caps.features: self.skipTest("device has no cooperative matrix")
+    self.assertIn("coopmat_shape", self.caps.features)
+    self.assertEqual(self.caps.tier, "coopmat")
+    self.assertIsInstance(self.dev.renderer, VulkanCoopMatRenderer)
+
+  def test_coopmat_matmul(self):
+    if "coopmat_shape" not in self.caps.features: self.skipTest("device has no usable cooperative matrix shape")
+    from tinygrad.helpers import Context
+    a = Tensor.randn(64, 64, device="VULKAN").half().contiguous().realize()
+    b = Tensor.randn(64, 64, device="VULKAN").half().contiguous().realize()
+    with Context(TC=1): got = (a @ b).float().numpy()
+    np.testing.assert_allclose(got, a.float().numpy() @ b.float().numpy(), rtol=2e-2, atol=2e-2)
+
+  def test_coopmat_renderer_compiles(self):
+    r = VulkanCoopMatRenderer(Target("VULKAN", "", "vulkan,1.2,wg=64:1:1,smem=65536,inv=64,caps=x,subgroup=32,coopmat=8x8x16x3x0x1"))
+    h = r.render_wmma("WMMA_8_8_16_f16_f32", (8, 8, 16), dtypes.half, dtypes.float, (4, 4, 2))
+    src = "\n".join([r.version, "layout(local_size_x=32) in;", "shared float16_t cm_a[2][128];",
+                      "shared float16_t cm_b[2][128];", "shared float cm_c[2][64];", h,
+                      "void main(){ vec4 a=vec4(0.0); vec4 b=vec4(0.0); vec2 c=vec2(0.0);",
+                      "c=WMMA_8_8_16_f16_f32(a,b,c); }"])
+    self.assertGreater(len(r.compiler.compile(src)), 0)
 
   def test_packed_fallback(self):
     if "storage_buffer_16bit" in self.caps.features: self.skipTest("native 16-bit storage available")
@@ -64,6 +87,32 @@ class TestVulkan(unittest.TestCase):
       out = bytearray(4096)
       b.allocator._copyout(memoryview(out), b.get_buf("VULKAN"))
       self.assertEqual(bytes(out), data)
+
+  def test_stress_views_copies(self):
+    n = 4096
+    base = Buffer("VULKAN", n * 4, options=BufferSpec(dtype=dtypes.float32))
+    src = np.arange(n, dtype=np.float32)
+    base.ensure_allocated()
+    base.allocator._copyin(base._buf, memoryview(src.tobytes()))
+    a, b = base.view(1024 * 4, 0), base.view(1024 * 4, 2048 * 4)
+    a.ensure_allocated(); b.ensure_allocated()
+    for _ in range(16): b.copy_from(a)
+    got = np.frombuffer(base.as_memoryview(), np.float32)
+    np.testing.assert_array_equal(got[2048:3072], src[:1024])
+    # overlapping Tensor views exercise per-buffer barriers and descriptor lifetimes
+    orig = np.arange(1024, dtype=np.float32)
+    expected = orig.copy(); expected[:768] = orig[256:] + 1
+    t = Tensor(orig).to("VULKAN").contiguous().realize()
+    v1, v2 = t[:768], t[256:]
+    v1.assign(v2 + 1).realize()
+    np.testing.assert_array_equal(t.numpy(), expected)
+
+  def test_image_storage(self):
+    h, w = 8, 8
+    data = np.arange(h * w, dtype=np.float32)
+    b = Buffer("VULKAN", h * w * 4, options=BufferSpec(dtype=dtypes.float32, image=(h, w)))
+    b.ensure_allocated(); b.allocator._copyin(b._buf, memoryview(data.tobytes()))
+    np.testing.assert_array_equal(np.frombuffer(b.as_memoryview(), np.float32), data)
 
   def test_transfer_copy(self):
     src, dst = Buffer("VULKAN", 1024, options=BufferSpec()), Buffer("VULKAN", 1024, options=BufferSpec())

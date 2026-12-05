@@ -76,6 +76,7 @@ def image_valid_dims(base:DType, size:int, arch:str) -> list[tuple[int,int]]:
 def transform_to_image(ctx, buf:UOp, x:UOp) -> UOp|None:
   shapes, ren, read_write = ctx
   if not IMAGE or ren.target.device not in {"QCOM", "CL", "PYTHON", "NULL"} or buf in read_write: return None
+  if buf.arg.image is not None: return None
   valid, x = x.get_valid(), x.get_idx()
   # search for dims that drop the most valid statements
   best_drop, cands = -1, []
@@ -102,6 +103,9 @@ def store_image(x:UOp, d:UOp) -> UOp:
 
 pm_simplify_add_image = PatternMatcher([
   (UPat(Ops.SHRINK, src=(UPat(Ops.PARAM, name="buf"), UPat(name="x"), UPat(arg=4))), transform_to_image),
+  # Vulkan has no vectorized storage path yet; rewrite scalar INDEX accesses directly instead of waiting for a SHRINK
+  (UPat(Ops.INDEX, src=(UPat(Ops.PARAM, name="buf"), UPat(name="x"))),
+   lambda ctx,buf,x: transform_to_image(ctx,buf,x) if ctx[1].target.device == "VULKAN" else None),
   (UPat(Ops.INDEX, dtype=dtypes.float, name="x").store(UPat(name="d", dtype=dtypes.half)), store_image),
 ])
 
