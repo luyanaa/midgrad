@@ -1,5 +1,5 @@
 import unittest
-from tinygrad import Tensor, Device
+from tinygrad import Tensor, Device, dtypes
 
 class TestMUSA(unittest.TestCase):
   @classmethod
@@ -18,6 +18,16 @@ class TestMUSA(unittest.TestCase):
   def test_to_cpu(self):
     a = Tensor.ones(4, device="MUSA").realize()
     self.assertEqual(a.to("CPU").tolist(), [1.0, 1.0, 1.0, 1.0])
+
+  def test_half(self):
+    a = Tensor.ones(4, dtype=dtypes.half, device="MUSA").realize()
+    self.assertEqual((a + a).tolist(), [2.0, 2.0, 2.0, 2.0])
+    self.assertEqual((a.reshape(2, 2) @ a.reshape(2, 2)).tolist()[0][0], 2.0)
+
+  def test_bfloat16(self):
+    a = Tensor.ones(4, dtype=dtypes.bfloat16, device="MUSA").realize()
+    self.assertEqual((a + a).tolist(), [2.0, 2.0, 2.0, 2.0])
+    self.assertEqual((a.reshape(2, 2) @ a.reshape(2, 2)).tolist()[0][0], 2.0)
 
 if __name__ == "__main__":
   unittest.main()
