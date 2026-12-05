@@ -82,14 +82,15 @@ def _index_ptr(ctx, x:UOp) -> tuple[str, str]:
   ptr, base = ctx[x.src[0]], x.src[0]
   while base.op in (Ops.BITCAST, Ops.CAST) and base.src:
     base = base.src[0]
-  if base.dtype != x.dtype:
+  target = ldt(x.dtype, x.max_numel(), ptr=True)
+  if base.dtype != x.dtype or x.max_numel() != 1:
     cast = f"{ctx[x]}_p"
-    return f"  {cast} = bitcast {ldt(base.dtype, ptr=True)} {ptr} to {ldt(x.dtype, ptr=True)}\n", cast
+    return f"  {cast} = bitcast {ldt(base.dtype, ptr=True)} {ptr} to {target}\n", cast
   return "", ptr
 
 def _index(ctx, x:UOp) -> str:
   cast, ptr = _index_ptr(ctx, x)
-  return f"{cast}  {ctx[x]} = getelementptr inbounds {ldt(x.dtype)}, {ldt(x.dtype, ptr=True)} {ptr}, {ldt(x.src[1].dtype)} {ctx[x.src[1]]}"
+  return f"{cast}  {ctx[x]} = getelementptr inbounds {ldt(x.dtype, x.max_numel())}, {ldt(x.dtype, x.max_numel(), ptr=True)} {ptr}, {ldt(x.src[1].dtype)} {ctx[x.src[1]]}"
 
 base_rewrite = PatternMatcher([
   # memory load/store

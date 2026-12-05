@@ -1,7 +1,7 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 import functools
 from tinygrad.tensor import Tensor, all_tensors
-from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE
+from tinygrad.helpers import flatten, merge_dicts, dedup, DEBUG, Context, BEAM, getenv, JIT, disable_gc, SCACHE, to_tuple
 from tinygrad.dtype import DType
 from tinygrad.uop.ops import UOp, Variable, Ops
 from tinygrad.engine.realize import capturing, link_linear, run_linear
@@ -57,8 +57,13 @@ class CapturedJit(Generic[ReturnType]):
   def _symbolic_ret(self) -> list[tuple[Tensor, UOp, dict[Variable, int]]]:
     return [(t, *ub) for t in get_parameters(self.ret) if (ub:=t.uop.unbind_all())[1]]
 
+  @functools.cached_property
+  def _relink(self) -> bool:
+    # MUSA kernel args are materialized in host buffers at link time; relink to refresh them on replay.
+    return any(d is not None and d.split(":")[0] == "MUSA" for u in self._linear.toposort() for d in to_tuple(u.device))
+
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
-    if self._linked is None: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
+    if self._linked is None or self._relink: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
     # aliased inputs
     if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")

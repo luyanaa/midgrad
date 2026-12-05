@@ -387,7 +387,7 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
   def _is_musa_host_copy(c:UOp) -> bool:
     if c.op is not Ops.CALL or c.body.op is not Ops.STORE: return False
-    devs = [b.device.split(":")[0] for b in c.body.src[:2]]
+    devs = [d.split(":")[0] for b in c.body.src[:2] for d in to_tuple(b.device) if d is not None]
     return "MUSA" in devs and any(d in {"CPU", "PYTHON", "NPY"} for d in devs)
 
   devs = [() if _is_musa_host_copy(c) else get_enqueue_devs(c) for c in l.src]
