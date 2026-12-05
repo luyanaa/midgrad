@@ -143,6 +143,16 @@ class MPIComm:
       send = recv
     return merge_sparse([SparseGradient.unpack(p) for p in payloads], op=op, average=average)
 
+  def sparse_allreduce_device(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None):
+    """Sparse collective from a device-backed payload.
+
+    The payload uses pinned host staging on the current backend and can be
+    switched to direct device pointers once a GPU-aware MPI is verified.
+    """
+    from tinygrad.runtime.support.sparse import DeviceSparseGradient
+    if not isinstance(sparse, DeviceSparseGradient): raise TypeError(f"expected DeviceSparseGradient, got {type(sparse)}")
+    return self.sparse_allreduce(sparse.to_host(), op=op, average=average, tag=tag, hierarchical=hierarchical)
+
   def allreduce_auto(self, data, *, op:str="sum", average:bool=False, dtype:str="f", sparse:bool|None=None, ratio:float=0.99):
     """Unified dense/sparse collective entry.
 

@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 from tinygrad import Tensor
-from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD, TensorSparseCodec, TensorSparseSGD, compress_topk, compress_blocks, merge_sparse
+from tinygrad.runtime.support.sparse import DeviceSparseGradient, SparseGradient, SparseSGD, TensorSparseCodec, TensorSparseSGD, compress_topk, compress_blocks, merge_sparse
 from tinygrad.runtime.support.trainer import SparseTrainingRuntime
 
 class TestSparseCodec(unittest.TestCase):
@@ -114,6 +114,13 @@ class TestTensorSparseCodec(unittest.TestCase):
     # residual drives the next update even if this step's grad is zero
     sgd.step("w", param, Tensor.zeros(4))
     np.testing.assert_allclose(param.numpy(), [0.5, 2.3, 2.9, 3.6], rtol=1e-6)
+
+  def test_device_payload_roundtrip(self):
+    dev = DeviceSparseGradient(Tensor([2, 7], dtype="uint32"), Tensor([1.5, -2.0]), 100)
+    host = dev.to_host()
+    np.testing.assert_array_equal(host.indices, [2, 7])
+    np.testing.assert_array_equal(host.values, [1.5, -2.0])
+    self.assertEqual(host.numel, 100)
 
   def test_tensor_sparse_sgd_momentum(self):
     sgd = TensorSparseSGD(lr=0.1, momentum=0.9, ratio=0.0)

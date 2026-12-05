@@ -239,3 +239,41 @@ class TensorSparseSGD:
   def step(self, key:str, param, grad):
     idx, vals = self.compress(key, grad)
     return self.apply(key, param, idx, vals)
+
+class DeviceSparseGradient:
+  """Sparse payload backed by tinygrad Tensors.
+
+  Selection/scatter stay on the device.  `pack()` uses the backend's pinned
+  host staging (`Tensor.data()`), so MPI fallback does not allocate a NumPy
+  array or copy element-by-element; a GPU-aware transport can consume the
+  device buffers directly when the MPI library supports it.
+  """
+  def __init__(self, indices, values, numel:int):
+    from tinygrad import Tensor
+    if not isinstance(indices, Tensor) or not isinstance(values, Tensor): raise TypeError("indices/values must be Tensors")
+    if indices.ndim != 1 or values.ndim != 1 or indices.shape != values.shape: raise ValueError("indices/values must be equal-length 1-D Tensors")
+    self.indices, self.values, self.numel = indices, values, int(numel)
+
+  @property
+  def device(self) -> str: return self.indices.device
+
+  @classmethod
+  def from_sparse(cls, sparse:SparseGradient, device:str) -> "DeviceSparseGradient":
+    from tinygrad import Tensor, dtypes
+    return cls(Tensor(sparse.indices.tolist(), dtype=dtypes.uint32, device=device),
+               Tensor(sparse.values.tolist(), dtype=dtypes.float32, device=device), sparse.numel)
+
+  def pack(self, force_idx32:bool=False, value_fp16:bool=False) -> bytes:
+    import struct
+    from tinygrad import dtypes
+    idx_dt = dtypes.uint32 if force_idx32 or self.numel > 0xFFFF else dtypes.uint16
+    val_dt = dtypes.float16 if value_fp16 else dtypes.float32
+    idx, vals = self.indices.cast(idx_dt).contiguous().realize(), self.values.cast(val_dt).contiguous().realize()
+    # Tensor.data() routes MUSA through the allocator's pinned host staging.
+    idx_bytes, val_bytes = bytes(idx.data()), bytes(vals.data())
+    flags = (0 if idx_dt is dtypes.uint32 else _FLAG_IDX16) | (_FLAG_VAL16 if value_fp16 else 0)
+    return _HEADER.pack(flags, 0, int(idx.numel()), self.numel) + idx_bytes + val_bytes
+
+  def to_host(self) -> SparseGradient: return SparseGradient.unpack(self.pack())
+
+  def __len__(self) -> int: return int(self.indices.numel())

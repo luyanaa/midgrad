@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import threading
 from tinygrad import Tensor
-from tinygrad.runtime.support.sparse import SparseGradient, TensorSparseSGD
+from tinygrad.runtime.support.sparse import DeviceSparseGradient, SparseGradient, TensorSparseSGD
 
 @dataclass
 class ParamSlot:
@@ -56,8 +56,7 @@ class SparseTrainingRuntime:
     slot = self._slots[name]
     idx, vals = self.sgd.compress(name, grad)
     if self.comm is not None:
-      sparse = SparseGradient(idx.numpy(), vals.numpy(), int(slot.param.numel()))
-      merged = self.comm.allreduce_auto(sparse, average=True)
+      merged = self.comm.sparse_allreduce_device(DeviceSparseGradient(idx, vals, int(slot.param.numel())), average=True)
       idx = Tensor(merged.indices.tolist(), dtype=idx.dtype, device=slot.param.device)
       vals = Tensor(merged.values.tolist(), dtype=slot.param.dtype, device=slot.param.device)
     self.sgd.apply(name, slot.param, idx, vals)
