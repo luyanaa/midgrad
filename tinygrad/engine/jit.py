@@ -63,7 +63,12 @@ class CapturedJit(Generic[ReturnType]):
     return any(d is not None and d.split(":")[0] == "MUSA" for u in self._linear.toposort() for d in to_tuple(u.device))
 
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
-    if self._linked is None or self._relink: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
+    if self._linked is None or self._relink:
+      linear = self._linear
+      if self._relink:
+        binds = {v: v.bind(var_vals[v.arg.expr]) for v in linear.toposort() if v.op is Ops.PARAM and v.is_variable and v.arg.expr in var_vals}
+        linear = linear.substitute(binds, walk=True)
+      self._linked = link_linear(linear, [*input_uops, *self._externs])
     # aliased inputs
     if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")

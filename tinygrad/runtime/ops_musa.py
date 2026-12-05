@@ -58,13 +58,15 @@ def muMemcpyAsync(dst, src, size, stream): ...
 @musa.bind(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
 def muMemcpyPeerAsync(dst, dst_ctx, src, src_ctx, size, stream): ...
 @musa.bind(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
-def muMemcpyHtoDAsync(dst, src, size, stream): ...
+def muMemcpyHtoDAsync_v2(dst, src, size, stream): ...
 @musa.bind(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p)
-def muMemcpyDtoHAsync(dst, src, size, stream): ...
+def muMemcpyDtoHAsync_v2(dst, src, size, stream): ...
 @musa.bind(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t)
 def muMemcpyHtoD_v2(dst, src, size): ...
 @musa.bind(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
 def muMemcpyDtoH_v2(dst, src, size): ...
+@musa.bind(ctypes.c_int, ctypes.c_void_p)
+def muStreamSynchronize(stream): ...
 @musa.bind(ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p)
 def muModuleLoadFatBinary(module, fatbin): ...
 @musa.bind(ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p)
@@ -103,7 +105,9 @@ MUSA_API = MUSAApi(
 def mu_launch_kernel(ctx:str, call:UOp, prg:UOp) -> tuple:
   # MUSA muLaunchKernel takes kernelParams (an array of pointers to the arg values), not the CUDA
   # extra packed-args encoding. Build both the packed values and the pointer array on the host.
-  rows = layout_args(get_call_kernel_args(call, prg, (ctx,)), 0)
+  args = get_call_kernel_args(call, prg, (ctx,))
+  args = [UOp.const(a.arg.val, a.dtype) if a.op is Ops.PARAM and a.arg.val is not None else a for a in args]
+  rows = layout_args(args, 0)
   buf = UOp.alloc((max([o + w.dtype.itemsize for o, w in rows], default=1),), dtypes.uint8, device=HCQ_RUNTIME_DEV.device, name="kernargs")
   kparams = UOp.alloc((max(len(rows), 1),), dtypes.uint64, device=HCQ_RUNTIME_DEV.device, name="kparams")
   addr = buf.getaddr(HCQ_RUNTIME_DEV.device)
@@ -179,14 +183,30 @@ class MUSAAllocator(CUDAAllocator):
       check(muMemFreeHost(storage.host.addr if storage.host is not None else storage.buf))
     else: super()._free(storage, options)
 
+  def _staging(self, size:int) -> ctypes.c_void_p:
+    staging = getattr(self, "_staging_bufs", None)
+    if staging is None: staging = self._staging_bufs = {}
+    if size not in staging:
+      ptr = ctypes.c_void_p()
+      check(muMemAllocHost(ctypes.byref(ptr), size))
+      staging[size] = ptr
+    return staging[size]
+
   def _copyin(self, dest:int, src:memoryview):
     check(muCtxSetCurrent(self.dev.context))
     check(muCtxSynchronize())
-    check(muMemcpyHtoD_v2(dest, mv_address(src), src.nbytes))
+    # stage through pinned host memory; pageable source is the slow path for DMA
+    stage = self._staging(src.nbytes)
+    ctypes.memmove(stage, mv_address(src), src.nbytes)
+    check(muMemcpyHtoDAsync_v2(dest, stage, src.nbytes, self.dev.streams[1]))
+    check(muStreamSynchronize(self.dev.streams[1]))
   def _copyout(self, dest:memoryview, src:int):
     check(muCtxSetCurrent(self.dev.context))
     check(muCtxSynchronize())
-    check(muMemcpyDtoH_v2(mv_address(dest), src, dest.nbytes))
+    stage = self._staging(dest.nbytes)
+    check(muMemcpyDtoHAsync_v2(stage, src, dest.nbytes, self.dev.streams[1]))
+    check(muStreamSynchronize(self.dev.streams[1]))
+    ctypes.memmove(mv_address(dest), stage, dest.nbytes)
 
 class MUSADevice(CUDADevice):
   api = MUSA_API
