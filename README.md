@@ -110,10 +110,16 @@ tinygrad already supports numerous accelerators, including:
 - [x] [GL](tinygrad/runtime/ops_gl.py)
 - [x] [QCOM](tinygrad/runtime/ops_qcom.py)
 - [x] [WEBGPU](tinygrad/runtime/ops_webgpu.py)
+- [x] [TPU](tinygrad/runtime/ops_tpu.py) (StableHLO + PJRT)
 
 And it is easy to add more! Your accelerator of choice only needs to support a total of ~25 low level ops.
 
 To check default accelerator run: `python3 -c "from tinygrad import Device; print(Device.DEFAULT)"`
+
+TPU kernels are lowered to StableHLO and compiled/executed through the PJRT C API. See
+[extra/tpu/README.md](extra/tpu/README.md) for the Colab/Kaggle TPU runbook and limitations.
+`TPU_PLATFORM=cpu DEV=TPU` runs the same StableHLO path on the CPU PJRT plugin, so it can be
+developed and tested without a TPU.
 
 ## Installation
 
