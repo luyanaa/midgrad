@@ -116,7 +116,6 @@ def prepare_test_op(low, high, shps, vals, forward_only=False):
 
 class TensorTestCase(unittest.TestCase):
   def helper_test_exception(self, shps, torch_fxn, tinygrad_fxn=None, expected=None, forward_only=False, exact=False, vals=None, low=-1.5, high=1.5):
-    if DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV": self.skipTest('helper_test_exception fails in CI CUDA')
     ts, tst = prepare_test_op(low, high, shps, vals, forward_only)
     if tinygrad_fxn is None:
       tinygrad_fxn = torch_fxn
@@ -165,4 +164,4 @@ def to_uops_list(u:list[UOp], ren=None) -> list[UOp]:
 def needs_devices(n:int):
   # Only these backends use the device suffix to index a physical accelerator. CPU, Metal, etc. open logical devices.
   device = Device.DEFAULT
-  return unittest.skipIf(device in ("AMD", "NV", "CUDA", "HIP", "CL") and Device[device].count() < n, f"needs {n} {device} devices")
+  return unittest.skipIf(device in ("AMD", "CUDA", "HIP", "MUSA", "CL") and Device[device].count() < n, f"needs {n} {device} devices")

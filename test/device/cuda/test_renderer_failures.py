@@ -1,4 +1,4 @@
-# PTX is shared by the NV and CUDA backends; both CI jobs run this suite.
+# PTX renderer tests run on the CUDA backend.
 import unittest
 import numpy as np
 from tinygrad import Tensor, Device, dtypes, UOp

@@ -481,7 +481,6 @@ def get_profile(data:VizData, profile:list[ProfileEvent], sort_fn:Callable[[str]
     if isinstance(ev, ProfileDeviceEvent):
       device_ts_diffs[ev.device] = ev.tdiff
       if (d:=ev.device.split(":")[0]) == "AMD": device_decoders[d] = load_amd_counters
-      if d == "NV": device_decoders[d] = load_nv_counters
   # load device specific counters
   for fxn in device_decoders.values(): fxn(data, profile)
   # map events per device
@@ -513,35 +512,6 @@ def get_profile(data:VizData, profile:list[ProfileEvent], sort_fn:Callable[[str]
                       "markers":[{"ts":rel_ts(e.ts, start_ts, f"marker '{e.arg.get('name','?')}'"), **e.arg} for e in markers],
                       **ext_data}).encode()
   return struct.pack("<IQII", rel_ts(unwrap(end_ts), start_ts, "end_ts"), max(peaks,default=0), len(index), len(ret))+index+b"".join(ret)
-
-# ** PMA counters
-
-def load_nv_counters(data:VizData, profile:list) -> None:
-  steps:list[dict] = []
-  sm_version = {e.device:e.target.get("sm_version", 0x800) for e in profile if isinstance(e, ProfileDeviceEvent) and e.target is not None}
-  run_number:dict[bytes, int] = {}
-  for e in profile:
-    if type(e).__name__ == "ProfilePMAEvent":
-      run_number[profile_key] = run_num = run_number.get(profile_key:=unwrap(e.profile_key), 0)+1
-      steps.append(create_step(f"PMA {e.kern}"+(f"n{run_num}" if run_num>1 else ""), ("/prg-pma-pkts", len(data.ctxs), len(steps)),
-                               data=(e.blob, sm_version[e.device])))
-  if steps: data.ctxs.append({"name":"All Counters", "steps":steps})
-
-def pma_timeline(blob:bytes, sm_version:int) -> list[ProfileEvent]:
-  from extra.nv_pma.decode import decode, decode_tpc_id
-  ret:list[ProfileEvent] = []
-  rows:dict[str, None] = {}
-  tpc_count:dict[int, int] = {}
-  # assume every sample is 32 cycles
-  cycles_per_sample = 32
-  for s, tpc_id in decode(blob, sm_version):
-    if len(ret) > getenv("MAX_SQTT_PKTS", 50_000): break
-    gpc, tpc, sm = decode_tpc_id(tpc_id)
-    tpc_count[tpc_id] = (n:=tpc_count.get(tpc_id,0)) + 1
-    rows.setdefault(row:=f"GPC:{gpc} TPC:{tpc} SM:{sm} WAVE:{s.wave_id}")
-    ret.append(ProfileRangeEvent(row, TracingKey(s.stall_reason.name, ret=f"pc=0x{s.pc_offset:06x} active={s.active}"),
-                                 Decimal(n*cycles_per_sample), Decimal((n+1)*cycles_per_sample)))
-  return [ProfilePointEvent(r, "start", r, ts=Decimal(0)) for r in rows]+ret
 
 # ** Assembly static analyzers
 
