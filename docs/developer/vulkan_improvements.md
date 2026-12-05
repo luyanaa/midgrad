@@ -224,8 +224,9 @@ where they fit tinygrad's direct-recording scheduler:
   `imageStore` path is implemented for float images. Automatic `IMAGE=1` rewriting is deliberately not enabled for
   Vulkan yet: tinygrad's image transform is built around 4-wide `SHRINK` loads, while the Vulkan renderer still has a
   scalar packed-word memory path; enabling it without a vectorized image load/store implementation regresses ordinary
-  kernels. ncnn only benefits from images on tile GPUs with texture-cache pressure; hasvk and lavapipe do not show
-  that pressure, so this remains an opt-in follow-up rather than a default tier.
+  kernels. The experimental image copy path also did not produce reliable image-to-buffer readback on hasvk/lavapipe,
+  so it is not exposed as a supported tier or test. ncnn only benefits from images on tile GPUs with texture-cache
+  pressure; hasvk and lavapipe do not show that pressure, so this remains an opt-in follow-up rather than a default tier.
 - **Weight tiers**: ncnn's disk-backed `VkWeightAllocator` exists because ncnn owns model-file lifetimes. In tinygrad
   the scheduler owns buffer lifetimes and weights are ordinary buffers, so a disk tier would duplicate the scheduler
   and break device-neutral Buffer semantics. The existing device/host block allocator already provides the useful

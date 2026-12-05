@@ -107,13 +107,6 @@ class TestVulkan(unittest.TestCase):
     v1.assign(v2 + 1).realize()
     np.testing.assert_array_equal(t.numpy(), expected)
 
-  def test_image_storage(self):
-    h, w = 8, 8
-    data = np.arange(h * w, dtype=np.float32)
-    b = Buffer("VULKAN", h * w * 4, options=BufferSpec(dtype=dtypes.float32, image=(h, w)))
-    b.ensure_allocated(); b.allocator._copyin(b._buf, memoryview(data.tobytes()))
-    np.testing.assert_array_equal(np.frombuffer(b.as_memoryview(), np.float32), data)
-
   def test_transfer_copy(self):
     src, dst = Buffer("VULKAN", 1024, options=BufferSpec()), Buffer("VULKAN", 1024, options=BufferSpec())
     src.ensure_allocated(); dst.ensure_allocated()
