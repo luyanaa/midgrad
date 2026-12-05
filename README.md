@@ -161,6 +161,8 @@ the UOp core:
   - dense ring reduce-scatter/allgather;
   - sparse top-k payload exchange, including uint16 indices and optional fp16 values;
   - hierarchical sparse allreduce: merge local ranks first, ring node leaders, then broadcast;
+  - one-shot and explicit P2P sparse exchange modes;
+  - `TopologyGraph`/`TransportPlan` with `measure_link`/`measure_ring_links`;
   - `DeviceSparseGradient` pinned-staging path for device-resident payloads.
 - `tinygrad/runtime/support/sparse.py`
   - top-k and cache-line block compression with residual compensation;
@@ -180,6 +182,8 @@ Current limitations:
 
 - The sparse MPI transport uses pinned host staging rather than zero-copy GPU-aware MPI. Direct
   device-pointer exchange still requires MUSA/CUDA MPI validation.
+- The topology planner is static: callers currently provide measured or default link
+  bandwidth/latency; automatic link discovery and dynamic feedback are not implemented yet.
 - GPU-aware hierarchical merge and MUSA real-hardware validation are pending; local testing uses
   CPU:1/CPU:2 and a simulated 2-node × 2-rank MPI topology.
 - `TensorSparseCodec` uses an exact bitonic top-k, so very large gradients will need a threshold-v

@@ -5,7 +5,7 @@ discovery and point-to-point byte transport.  This keeps the transport
 replaceable (peer copy, RDMA, MPI) without depending on a vendor CCL.
 """
 from __future__ import annotations
-import ctypes, ctypes.util, os, struct
+import ctypes, ctypes.util, os, struct, time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -64,26 +64,36 @@ class TopologyGraph:
     # Conservative fallback keeps planning usable before measurement completes.
     return Link(src, dst, "unknown", 1.0, 100.0)
 
-  def plan(self, payload_bytes:int, local_size:int|None=None) -> TransportPlan:
+  def plan(self, payload_bytes:int, local_size:int|None=None, rank:int=0,
+           one_shot_limit:int=64*1024) -> TransportPlan:
     if payload_bytes < 0: raise ValueError("payload_bytes must be non-negative")
     local_size = self.local_size if local_size is None else local_size
     if local_size <= 0 or self.world_size % local_size: raise ValueError("local_size must divide world_size")
     n_nodes = self.world_size // local_size
     ring = [self.best_link(i, (i+1)%self.world_size, payload_bytes) for i in range(self.world_size)]
     flat_us = sum(l.transfer_us(payload_bytes) for l in ring[:max(0, self.world_size-1)])
-    flat = TransportPlan("flat-ring", "flat", payload_bytes, flat_us, max(0, self.world_size-1), tuple(ring))
-    if n_nodes == 1: return flat
-    local_links, remote_links = [], []
-    for src in range(self.world_size):
-      for dst in range((src//local_size)*local_size, (src//local_size+1)*local_size):
-        if src != dst: local_links.append(self.best_link(src, dst, payload_bytes))
-    leaders = [i*local_size for i in range(n_nodes)]
-    for i, src in enumerate(leaders): remote_links.append(self.best_link(src, leaders[(i+1)%n_nodes], payload_bytes))
-    local_us = sum(l.transfer_us(payload_bytes) for l in local_links[:local_size-1]) if local_links else 0.0
-    remote_us = sum(l.transfer_us(payload_bytes) for l in remote_links[:n_nodes-1]) if remote_links else 0.0
-    hier_us = local_us * 2 + remote_us  # gather + broadcast locally, ring across node leaders
-    hier = TransportPlan("hier-local-ring", "hier", payload_bytes, hier_us, 2*(local_size-1)+max(0, n_nodes-1), tuple(local_links+remote_links))
-    return flat if flat_us <= hier_us else hier
+    candidates = [TransportPlan("flat-ring", "flat", payload_bytes, flat_us, max(0, self.world_size-1), tuple(ring))]
+    # one-shot all-to-all: latency-bound for small sparse payloads
+    peer_links = [self.best_link(rank, dst, payload_bytes) for dst in range(self.world_size) if dst != rank]
+    one_us = (max((l.transfer_us(payload_bytes) for l in peer_links), default=0.0) if payload_bytes <= one_shot_limit
+              else sum(l.transfer_us(payload_bytes) for l in peer_links))
+    candidates.append(TransportPlan("one-shot", "one-shot", payload_bytes, one_us, self.world_size-1, tuple(peer_links)))
+    if n_nodes == 1:
+      p2p = TransportPlan("p2p-ring", "p2p", payload_bytes, flat_us, max(0, self.world_size-1), tuple(ring))
+      candidates = [p2p, candidates[0], candidates[1]]
+    else:
+      local_links, remote_links = [], []
+      for src in range(self.world_size):
+        for dst in range((src//local_size)*local_size, (src//local_size+1)*local_size):
+          if src != dst: local_links.append(self.best_link(src, dst, payload_bytes))
+      leaders = [i*local_size for i in range(n_nodes)]
+      for i, src in enumerate(leaders): remote_links.append(self.best_link(src, leaders[(i+1)%n_nodes], payload_bytes))
+      local_us = sum(l.transfer_us(payload_bytes) for l in local_links[:local_size-1]) if local_links else 0.0
+      remote_us = sum(l.transfer_us(payload_bytes) for l in remote_links[:n_nodes-1]) if remote_links else 0.0
+      hier_us = local_us * 2 + remote_us
+      candidates.append(TransportPlan("hier-local-ring", "hier", payload_bytes, hier_us,
+                                       2*(local_size-1)+max(0, n_nodes-1), tuple(local_links+remote_links)))
+    return min(candidates, key=lambda p:p.est_us)
 
 @dataclass
 class MPIComm:
@@ -119,6 +129,14 @@ class MPIComm:
                                  ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                  ctypes.c_void_p, ctypes.c_void_p]
     lib.MPI_Sendrecv.restype = ctypes.c_int
+    lib.MPI_Isend.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.MPI_Isend.restype = ctypes.c_int
+    lib.MPI_Irecv.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.MPI_Irecv.restype = ctypes.c_int
+    lib.MPI_Waitall.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    lib.MPI_Waitall.restype = ctypes.c_int
     lib.MPI_Barrier.argtypes = [ctypes.c_void_p]; lib.MPI_Barrier.restype = ctypes.c_int
     lib.MPI_Finalize.argtypes = []; lib.MPI_Finalize.restype = ctypes.c_int
     self.world = lib.MPI_Comm_f2c(0)
@@ -155,6 +173,93 @@ class MPIComm:
     recv_body = bytearray(max(n, 1))
     self.sendrecv(memoryview(send_body), memoryview(recv_body), dst, src, tag+1)
     return bytes(recv_body[:n])
+
+  def _ptrs(self, mvs:list[memoryview]) -> list[ctypes.c_void_p]:
+    return [ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mv))) for mv in mvs]
+
+  def _waitall(self, reqs) -> None:
+    arr = (ctypes.c_void_p * len(reqs))(*reqs)
+    if (rc:=self.lib.MPI_Waitall(len(reqs), arr, None)) != 0: raise RuntimeError(f"MPI_Waitall failed: {rc}")
+
+  def _pair_tag(self, base:int, peer:int) -> int:
+    return base + 2 * (min(self.rank, peer) * self.size + max(self.rank, peer))
+
+  def _exchange_one_shot(self, payload:bytes, base_tag:int) -> list[bytes]:
+    """Post a true all-to-all payload exchange (nonblocking point-to-point)."""
+    peers = [p for p in range(self.size) if p != self.rank]
+    if not peers: return []
+    hdr_send = memoryview(bytearray(struct.pack("<Q", len(payload))))
+    hdr_recv = [memoryview(bytearray(8)) for _ in peers]
+    reqs = []
+    for i, peer in enumerate(peers):
+      req = ctypes.c_void_p(); reqs.append(req)
+      rc = self.lib.MPI_Irecv(ctypes.addressof(ctypes.c_char.from_buffer(hdr_recv[i])), 8, self._byte, peer,
+                              self._pair_tag(base_tag, peer), self.world, ctypes.byref(reqs[-1]))
+      if rc != 0: raise RuntimeError(f"MPI_Irecv header failed: {rc}")
+    for peer in peers:
+      req = ctypes.c_void_p(); reqs.append(req)
+      rc = self.lib.MPI_Isend(ctypes.addressof(ctypes.c_char.from_buffer(hdr_send)), 8, self._byte, peer,
+                              self._pair_tag(base_tag, peer), self.world, ctypes.byref(reqs[-1]))
+      if rc != 0: raise RuntimeError(f"MPI_Isend header failed: {rc}")
+    self._waitall(reqs)
+    bodies = [bytearray(max(struct.unpack("<Q", bytes(mv))[0], 1)) for mv in hdr_recv]
+    send_body = memoryview(bytearray(payload) if payload else bytearray(1))
+    reqs = []
+    for i, peer in enumerate(peers):
+      req = ctypes.c_void_p(); reqs.append(req)
+      rc = self.lib.MPI_Irecv(ctypes.addressof(ctypes.c_char.from_buffer(bodies[i])), bodies[i].__len__(), self._byte, peer,
+                              self._pair_tag(base_tag, peer)+1, self.world, ctypes.byref(reqs[-1]))
+      if rc != 0: raise RuntimeError(f"MPI_Irecv payload failed: {rc}")
+    for peer in peers:
+      req = ctypes.c_void_p(); reqs.append(req)
+      rc = self.lib.MPI_Isend(ctypes.addressof(ctypes.c_char.from_buffer(send_body)), send_body.nbytes, self._byte, peer,
+                              self._pair_tag(base_tag, peer)+1, self.world, ctypes.byref(reqs[-1]))
+      if rc != 0: raise RuntimeError(f"MPI_Isend payload failed: {rc}")
+    self._waitall(reqs)
+    return [bytes(b[:struct.unpack("<Q", bytes(mv))[0]]) for b, mv in zip(bodies, hdr_recv)]
+
+  def sparse_allreduce_one_shot(self, sparse, op:str="sum", average:bool=False, tag:int=300):
+    """All-to-all sparse exchange; useful for small latency-bound payloads."""
+    from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
+    payloads = [sparse.pack()] + self._exchange_one_shot(sparse.pack(), tag)
+    return merge_sparse([SparseGradient.unpack(p) for p in payloads], op=op, average=average)
+
+  def measure_link(self, src:int, dst:int, nbytes:int=1<<20, repeats:int=3) -> Link|None:
+    """Measure one pair. Both endpoints must call; other ranks return None."""
+    if src == dst: raise ValueError("cannot measure a self link")
+    if self.rank not in (src, dst): return None
+    peer = dst if self.rank == src else src
+    if nbytes <= 0 or repeats <= 0: raise ValueError("nbytes/repeats must be positive")
+    send = bytearray(max(nbytes, 8)); recv = bytearray(max(nbytes, 8))
+    def run(size:int, tag:int) -> float:
+      self.sendrecv(memoryview(send[:size]), memoryview(recv[:size]), peer, peer, tag=tag)
+      t = time.perf_counter()
+      for _ in range(repeats): self.sendrecv(memoryview(send[:size]), memoryview(recv[:size]), peer, peer, tag=tag)
+      return (time.perf_counter() - t) / repeats * 1e6
+    small_us, large_us = run(8, 700 + src * self.size + dst), run(nbytes, 800 + src * self.size + dst)
+    bandwidth_gbps = max((nbytes * 8.0) / (max(large_us - small_us, 1e-9) * 1e6) / 1e9, 1e-6)
+    kind = "p2p" if src // self.local_size == dst // self.local_size else "net"
+    return Link(src, dst, kind, bandwidth_gbps, small_us)
+
+  def measure_ring_links(self, nbytes:int=1<<20, repeats:int=3) -> dict[tuple[int, int], Link]:
+    """Measure rank->next on every rank; safe to call collectively."""
+    if nbytes <= 0 or repeats <= 0: raise ValueError("nbytes/repeats must be positive")
+    next_rank, prev_rank = (self.rank+1)%self.size, (self.rank-1)%self.size
+    send = bytearray(max(nbytes, 8)); recv = bytearray(max(nbytes, 8))
+    def run(size:int, tag:int) -> float:
+      self.sendrecv(memoryview(send[:size]), memoryview(recv[:size]), next_rank, prev_rank, tag=tag)
+      t = time.perf_counter()
+      for _ in range(repeats): self.sendrecv(memoryview(send[:size]), memoryview(recv[:size]), next_rank, prev_rank, tag=tag)
+      return (time.perf_counter() - t) / repeats * 1e6
+    small_us, large_us = run(8, 900), run(nbytes, 901)
+    bandwidth_gbps = max((nbytes * 8.0) / (max(large_us - small_us, 1e-9) * 1e6) / 1e9, 1e-6)
+    kind = "p2p" if self.rank // self.local_size == next_rank // self.local_size else "net"
+    return {(self.rank, next_rank): Link(self.rank, next_rank, kind, bandwidth_gbps, small_us)}
+
+  def measured_topology(self, **kwargs) -> TopologyGraph:
+    topo = self.topology()
+    for (src, dst), link in self.measure_ring_links(**kwargs).items(): topo.add_link(src, dst, link.kind, link.bandwidth_gbps, link.latency_us)
+    return topo
 
   def _gather_payloads(self, payload:bytes, members:list[int], tag:int) -> list[bytes]:
     """Ring-gather one payload per member; every member returns all payloads."""
@@ -197,12 +302,14 @@ class MPIComm:
     recv = self.sendrecv_bytes(b"", base, base, tag=tag+2000+self.rank)
     return SparseGradient.unpack(recv)
 
-  def sparse_allreduce(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None):
-    """Ring exchange of sparse (index, value) payloads, then merge by index."""
+  def sparse_allreduce(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None, mode:str|None=None):
+    """Sparse allreduce; mode selects flat, hier, one-shot, or p2p."""
     from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
     if not isinstance(sparse, SparseGradient): raise TypeError(f"expected SparseGradient, got {type(sparse)}")
     if self.size == 1: return sparse
-    if hierarchical is None: hierarchical = self.local_size > 1 and self.num_nodes > 1
+    if mode == "one-shot": return self.sparse_allreduce_one_shot(sparse, op=op, average=average, tag=tag)
+    if mode in ("flat", "p2p"): hierarchical = False
+    elif hierarchical is None: hierarchical = self.local_size > 1 and self.num_nodes > 1
     if hierarchical: return self.sparse_allreduce_hier(sparse, op=op, average=average, tag=tag)
     payloads = [sparse.pack()]
     send = payloads[0]
@@ -224,7 +331,7 @@ class MPIComm:
                                local_latency_us if same_node else remote_latency_us)
     return topo
 
-  def sparse_allreduce_device(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None):
+  def sparse_allreduce_device(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None, mode:str|None=None):
     """Sparse collective from a device-backed payload.
 
     The payload uses pinned host staging on the current backend and can be
@@ -232,7 +339,7 @@ class MPIComm:
     """
     from tinygrad.runtime.support.sparse import DeviceSparseGradient
     if not isinstance(sparse, DeviceSparseGradient): raise TypeError(f"expected DeviceSparseGradient, got {type(sparse)}")
-    return self.sparse_allreduce(sparse.to_host(), op=op, average=average, tag=tag, hierarchical=hierarchical)
+    return self.sparse_allreduce(sparse.to_host(), op=op, average=average, tag=tag, hierarchical=hierarchical, mode=mode)
 
   def allreduce_auto(self, data, *, op:str="sum", average:bool=False, dtype:str="f", sparse:bool|None=None, ratio:float=0.99):
     """Unified dense/sparse collective entry.

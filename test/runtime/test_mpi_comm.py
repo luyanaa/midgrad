@@ -45,7 +45,6 @@ if __name__ == "__main__":
     import numpy as np
     from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD
     from tinygrad.runtime.support.trainer import SparseTrainingRuntime
-    from tinygrad.runtime.support.comm import TransportPlan
     dense = np.full(8, float(comm.rank+1), dtype=np.float32)
     comm.allreduce_auto(dense)
     np.testing.assert_array_equal(dense, np.full(8, 10.0, dtype=np.float32))
@@ -56,6 +55,15 @@ if __name__ == "__main__":
     np.testing.assert_array_equal(merged.values, [1,1,1,1,2,2,2,2])
     np.testing.assert_array_equal(flat.indices, merged.indices)
     np.testing.assert_array_equal(flat.values, merged.values)
+    one = comm.sparse_allreduce(sp, mode="one-shot")
+    p2p = comm.sparse_allreduce(sp, mode="p2p")
+    np.testing.assert_array_equal(one.values, merged.values)
+    np.testing.assert_array_equal(p2p.values, merged.values)
+    if comm.rank in (0, 1):
+      link = comm.measure_link(0, 1, nbytes=1024, repeats=1)
+      assert link is not None and link.bandwidth_gbps > 0
+    measured = comm.measure_ring_links(nbytes=1024, repeats=1)
+    assert measured[(comm.rank, (comm.rank+1)%comm.size)].bandwidth_gbps > 0
     topo = comm.topology(local_gbps=20, remote_gbps=1)
     plan = topo.plan(128)
     assert plan.est_us > 0
@@ -68,8 +76,7 @@ if __name__ == "__main__":
     sgd.apply("w", param, avg)
     np.testing.assert_allclose(param, initial - 1.25)
     # versioned runtime: same update, staleness=1 gates forward at version 2
-    rt = SparseTrainingRuntime(comm=comm, topology=topo,
-                               plan=TransportPlan("test-hier", "hier", 128, 1.0, 3), lr=0.5, ratio=0.0, staleness=1)
+    rt = SparseTrainingRuntime(comm=comm, topology=topo, plan=plan, lr=0.5, ratio=0.0, staleness=1)
     rparam = Tensor(initial.tolist())
     rt.register("w", rparam)
     rt.step("w", Tensor(np.full(16, float(comm.rank+1), dtype=np.float32)))

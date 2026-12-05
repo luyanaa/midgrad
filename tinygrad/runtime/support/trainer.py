@@ -60,7 +60,7 @@ class SparseTrainingRuntime:
       if plan is None and self.topology is not None:
         plan = self.topology.plan(int(idx.numel()) * 8)
       merged = self.comm.sparse_allreduce_device(DeviceSparseGradient(idx, vals, int(slot.param.numel())),
-                                                 average=True, hierarchical=plan.hierarchical if plan is not None else None)
+                                                 average=True, mode=plan.kind if plan is not None else None)
       idx = Tensor(merged.indices.tolist(), dtype=idx.dtype, device=slot.param.device)
       vals = Tensor(merged.values.tolist(), dtype=slot.param.dtype, device=slot.param.device)
     self.sgd.apply(name, slot.param, idx, vals)

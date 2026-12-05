@@ -96,6 +96,20 @@ class TestTopologyPlanner(unittest.TestCase):
     self.assertTrue(plan.hierarchical)
     self.assertGreater(plan.est_us, 0)
 
+  def test_one_shot_for_small_payloads(self):
+    g = TopologyGraph(4, 2)
+    for src in range(4):
+      for dst in range(4):
+        if src != dst: g.add_link(src, dst, "p2p" if src//2 == dst//2 else "net", 10.0 if src//2 == dst//2 else 1.0, 1.0 if src//2 == dst//2 else 100.0)
+    self.assertEqual(g.plan(128).kind, "one-shot")
+
+  def test_explicit_p2p_for_single_node(self):
+    g = TopologyGraph(4, 4)
+    for src in range(4):
+      for dst in range(4):
+        if src != dst: g.add_link(src, dst, "p2p", 10.0, 1.0)
+    self.assertEqual(g.plan(1 << 20, one_shot_limit=0).kind, "p2p")
+
   def test_prefers_flat_when_local_links_are_the_bottleneck(self):
     g = TopologyGraph(8, 4)
     for src in range(8):
