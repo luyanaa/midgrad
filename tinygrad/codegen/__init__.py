@@ -494,6 +494,10 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     The Ops.PROGRAM with SINK/LINEAR/SOURCE/BINARY.
   """
   if VIZ: graph_rewrite(ast, PatternMatcher([]), name="View Base AST")
+  # a graph-target renderer consumes the scheduled kernel before linearization
+  if ast.op is Ops.SINK and (prg := renderer.lower_sink(ast)) is not None:
+    if VIZ: graph_rewrite(prg, PatternMatcher([]), name="View Graph Program")
+    return prg
   ast = graph_rewrite(ast, pm_lower_calls, ctx=LowerCallsCtx(renderer), name="lower calls", walk=True)
   if ast.op is Ops.PROGRAM: prg = ast
   elif ast.op is Ops.SINK:

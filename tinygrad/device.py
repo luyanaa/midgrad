@@ -7,14 +7,14 @@ from tinygrad.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PRO
 from tinygrad.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
 from tinygrad.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
 from tinygrad.helpers import cpu_profile, perf_counter_us, HCQ_RUNTIME_DEV, is_disk_device, canonicalize_device_name, Target, to_tuple, NODE_NDEVS
-from tinygrad.dtype import dtypes
+from tinygrad.dtype import dtypes, DType
 from tinygrad.runtime.support.memory import MMIOInterface
 from tinygrad.renderer import Renderer, Compiler, TinyELF
 from tinygrad.uop.ops import PatternMatcher
 
 # **************** Device ****************
 
-ALL_DEVICES = ["METAL", "AMD", "QCOM", "CUDA", "HIP", "MUSA", "VULKAN", "GL", "CL", "CPU", "DSP", "WEBGPU"]
+ALL_DEVICES = ["TPU", "METAL", "AMD", "QCOM", "CUDA", "HIP", "MUSA", "VULKAN", "GL", "CL", "CPU", "DSP", "WEBGPU"]
 HCQ_DEVS = frozenset(("AMD", "QCOM", "CUDA", "HIP", "MUSA", "NULL", "METAL", "CL"))
 HOST_DEVS = frozenset(("CPU", "PYTHON"))
 UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
@@ -103,6 +103,8 @@ class BufferSpec:
   host: bool = False
   nolru: bool = False
   external_ptr: int|None = None
+  # the dtype the buffer is allocated as. runtimes that need typed buffers (TPU/PJRT) use it, the rest ignore it
+  dtype: DType|None = None
 
 class MultiBuffer:
   def __init__(self, device:tuple[str, ...], nbytes:int):
@@ -144,7 +146,8 @@ class Buffer:
 
   def __repr__(self):
     return f"<buf real:{self.is_allocated()} device:{self.device} nbytes:{self.nbytes}" + \
-           (f" offset:{self.offset}" if self._base is not None else "") + (f" {self.options=}" if self.options != BufferSpec() else "") + ">"
+           (f" offset:{self.offset}" if self._base is not None else "") + \
+           (f" {self.options=}" if replace(self.options, dtype=None) != BufferSpec() else "") + ">"
 
   @property
   def base(self) -> Buffer: return self._base if self._base is not None else self

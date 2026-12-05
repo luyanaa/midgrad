@@ -36,11 +36,16 @@ class TinyELF:
   # tuple of (name, addrspace, dtype, shape), one per arg in the kernel's order. an ALU arg is a value, the rest are buffers
   signature: tuple[tuple[str|None, AddrSpace, DType, tuple], ...]
   profile_key: bytes|None = None
+  # the param slots and the slots this program writes, for runtimes that return new buffer values instead of storing in place
+  slots: tuple[int, ...] = ()
+  outs: tuple[int, ...] = ()
 
   @staticmethod
   def from_program(prg:UOp) -> TinyELF:
-    sig = tuple((p.arg.name, p.arg.addrspace, p.dtype, p._shape) for p in prg.kernel_params)
-    return TinyELF(prg.src[3].arg, prg.src[0].arg.function_name, prg.arg.target, sig, prg.key)
+    params = prg.kernel_params
+    sig = tuple((p.arg.name, p.arg.addrspace, p.dtype, p._shape) for p in params)
+    return TinyELF(prg.src[3].arg, prg.src[0].arg.function_name, prg.arg.target, sig, prg.key,
+                   tuple(p.arg.slot for p in params), tuple(prg.arg.outs))
 
   @staticmethod
   def iter_sig(signature:tuple[tuple[str|None, AddrSpace, DType, tuple], ...], offset:int=0) -> Generator[tuple[int, DType], None, None]:
@@ -124,6 +129,8 @@ class Renderer:
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
+  # a graph-target renderer lowers a whole scheduled kernel and returns a compiled PROGRAM, or None to use the normal path
+  def lower_sink(self, sink:UOp) -> UOp|None: return None
   def asm(self, prg:UOp, lin:UOp) -> bytes: raise NotImplementedError("needs an assembler")
   def supported_dtypes(self) -> set[DType]:
     # double can't be bitcast to anything without long support
