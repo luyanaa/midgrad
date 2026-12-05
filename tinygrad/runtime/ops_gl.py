@@ -34,6 +34,11 @@ GL_MAX_COMPUTE_WORK_GROUP_COUNT, GL_MAX_COMPUTE_WORK_GROUP_SIZE = 0x91BE, 0x91BF
 GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, GL_MAX_COMPUTE_SHARED_MEMORY_SIZE = 0x90EB, 0x8262
 GL_MAX_SHADER_STORAGE_BLOCK_SIZE, GL_MAX_TEXTURE_SIZE, GL_MAX_IMAGE_UNITS = 0x90DE, 0x0D33, 0x8F38
 
+# GLFW
+GLFW_FALSE, GLFW_TRUE = 0, 1
+GLFW_VISIBLE, GLFW_CONTEXT_VERSION_MAJOR, GLFW_CONTEXT_VERSION_MINOR = 0x00020004, 0x00022002, 0x00022003
+GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE, GLFW_OPENGL_FORWARD_COMPAT = 0x00022008, 0x00032001, 0x00022006
+
 def _load_lib(name:str):
   path = DLL.findlib(name, [name])
   if path is None: return None
@@ -41,51 +46,85 @@ def _load_lib(name:str):
   except OSError: return None
 
 class GLContext:
-  def __init__(self):
-    self.lock, self.current_tid = threading.Lock(), None
-    self.tex_width = 1024
-    e = self.egl_lib = _load_lib("EGL")
-    if e is None: raise RuntimeError("libEGL not found, install libegl1 and a Mesa GL driver")
-    e.eglGetProcAddress.restype, e.eglGetProcAddress.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
-    e.eglGetPlatformDisplay.restype = ctypes.c_void_p
-    e.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-    e.eglGetDisplay.restype, e.eglGetDisplay.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
-    e.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
-    e.eglBindAPI.argtypes = [ctypes.c_uint]
-    e.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
-    e.eglCreateContext.restype, e.eglCreateContext.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-    e.eglMakeCurrent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    e.eglQueryString.restype, e.eglQueryString.argtypes = ctypes.c_char_p, [ctypes.c_void_p, ctypes.c_int]
-    e.eglGetError.restype = ctypes.c_int
-
-    self.dpy = None
-    for get_dpy in (lambda: e.eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, None, None), lambda: e.eglGetDisplay(EGL_DEFAULT_DISPLAY)):
-      dpy = get_dpy()
-      if dpy and e.eglInitialize(dpy, ctypes.byref(a:=ctypes.c_int()), ctypes.byref(b:=ctypes.c_int())):
-        self.dpy, self.egl_major, self.egl_minor = dpy, a.value, b.value; break
-    if self.dpy is None: raise RuntimeError(f"no EGL display (EGL error {hex(e.eglGetError())})")
-    e.eglBindAPI(EGL_OPENGL_API)
-    attrs = (ctypes.c_int * 7)(EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE, 0, 0)
-    self.cfg, n = ctypes.c_void_p(), ctypes.c_int()
-    if not e.eglChooseConfig(self.dpy, attrs, ctypes.byref(self.cfg), 1, ctypes.byref(n)) or n.value == 0:
-      raise RuntimeError("no EGL config for OpenGL")
-
-    forced = os.environ.get("GL_TIER", "").lower()
+  def _init_glfw(self, forced:str):
+    g = self.glfw = _load_lib("glfw")
+    if g is None: raise RuntimeError("libEGL and libglfw are both missing")
+    g.glfwInit.restype = ctypes.c_int
+    g.glfwWindowHint.argtypes = [ctypes.c_int, ctypes.c_int]
+    g.glfwCreateWindow.restype = ctypes.c_void_p
+    g.glfwCreateWindow.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+    g.glfwMakeContextCurrent.argtypes = [ctypes.c_void_p]
+    g.glfwGetProcAddress.restype = ctypes.c_void_p
+    g.glfwGetProcAddress.argtypes = [ctypes.c_char_p]
+    g.glfwDestroyWindow.argtypes = [ctypes.c_void_p]
+    g.glfwTerminate.restype = None
+    if not g.glfwInit(): raise RuntimeError("glfwInit failed")
     if forced == "compute": versions = [(4,6),(4,5),(4,4),(4,3)]
     elif forced == "image": versions = [(4,6),(4,5),(4,4),(4,3),(4,2)]
     elif forced == "texel": versions = [(4,6),(4,5),(4,4),(4,3),(4,2),(3,3)]
     elif forced == "float": versions = [(2,1)]
     else: versions = [(4,6),(4,5),(4,4),(4,3),(4,2),(3,3),(3,2),(3,1),(3,0),(2,1)]
-    self.ctx = None
+    self.window = None
     for major, minor in versions:
-      cattrs = [EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor]
-      if (major, minor) >= (3, 2): cattrs += [EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT]
-      cattrs.append(EGL_NONE)
-      if (ctx := e.eglCreateContext(self.dpy, self.cfg, None, (ctypes.c_int * len(cattrs))(*cattrs))):
-        self.ctx, self.requested = ctx, (major, minor)
-        if e.eglMakeCurrent(self.dpy, None, None, ctx): break
-        self.ctx = None
-    if self.ctx is None: raise RuntimeError(f"could not create an OpenGL context (EGL error {hex(e.eglGetError())})")
+      g.glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE)
+      g.glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, major); g.glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, minor)
+      if (major, minor) >= (3, 2):
+        g.glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
+        g.glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE)
+      if (win := g.glfwCreateWindow(1, 1, b"tinygrad", None, None)):
+        g.glfwMakeContextCurrent(win); self.window, self.requested = win, (major, minor); break
+    if self.window is None: raise RuntimeError("could not create a GLFW OpenGL context")
+    self.egl_lib, self.dpy, self.ctx = None, None, self.window
+    self.proc = g.glfwGetProcAddress
+
+  def __init__(self):
+    self.lock, self.current_tid = threading.Lock(), None
+    self.tex_width = 1024
+    forced = os.environ.get("GL_TIER", "").lower()
+    e = self.egl_lib = _load_lib("EGL")
+    if e is None:
+      self._init_glfw(forced)
+    else:
+      e.eglGetProcAddress.restype, e.eglGetProcAddress.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+      e.eglGetPlatformDisplay.restype = ctypes.c_void_p
+      e.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+      e.eglGetDisplay.restype, e.eglGetDisplay.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+      e.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+      e.eglBindAPI.argtypes = [ctypes.c_uint]
+      e.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+      e.eglCreateContext.restype, e.eglCreateContext.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+      e.eglMakeCurrent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+      e.eglQueryString.restype, e.eglQueryString.argtypes = ctypes.c_char_p, [ctypes.c_void_p, ctypes.c_int]
+      e.eglGetError.restype = ctypes.c_int
+
+      self.dpy = None
+      for get_dpy in (lambda: e.eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, None, None), lambda: e.eglGetDisplay(EGL_DEFAULT_DISPLAY)):
+        dpy = get_dpy()
+        if dpy and e.eglInitialize(dpy, ctypes.byref(a:=ctypes.c_int()), ctypes.byref(b:=ctypes.c_int())):
+          self.dpy, self.egl_major, self.egl_minor = dpy, a.value, b.value; break
+      if self.dpy is None: raise RuntimeError(f"no EGL display (EGL error {hex(e.eglGetError())})")
+      e.eglBindAPI(EGL_OPENGL_API)
+      attrs = (ctypes.c_int * 7)(EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE, 0, 0)
+      self.cfg, n = ctypes.c_void_p(), ctypes.c_int()
+      if not e.eglChooseConfig(self.dpy, attrs, ctypes.byref(self.cfg), 1, ctypes.byref(n)) or n.value == 0:
+        raise RuntimeError("no EGL config for OpenGL")
+
+      if forced == "compute": versions = [(4,6),(4,5),(4,4),(4,3)]
+      elif forced == "image": versions = [(4,6),(4,5),(4,4),(4,3),(4,2)]
+      elif forced == "texel": versions = [(4,6),(4,5),(4,4),(4,3),(4,2),(3,3)]
+      elif forced == "float": versions = [(2,1)]
+      else: versions = [(4,6),(4,5),(4,4),(4,3),(4,2),(3,3),(3,2),(3,1),(3,0),(2,1)]
+      self.ctx = None
+      for major, minor in versions:
+        cattrs = [EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor]
+        if (major, minor) >= (3, 2): cattrs += [EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT]
+        cattrs.append(EGL_NONE)
+        if (ctx := e.eglCreateContext(self.dpy, self.cfg, None, (ctypes.c_int * len(cattrs))(*cattrs))):
+          self.ctx, self.requested = ctx, (major, minor)
+          if e.eglMakeCurrent(self.dpy, None, None, ctx): break
+          self.ctx = None
+      if self.ctx is None: raise RuntimeError(f"could not create an OpenGL context (EGL error {hex(e.eglGetError())})")
+      self.proc = e.eglGetProcAddress
 
     self.lib = _load_lib("GL")
     def fn(name:str, restype, *argtypes):
@@ -94,11 +133,11 @@ class GLContext:
         try: f = getattr(self.lib, name)
         except AttributeError: f = None
       if f is None:
-        p = e.eglGetProcAddress(name.encode())
+        p = self.proc(name.encode())
         if not p:
           alts = {"glGenFramebuffers":"glGenFramebuffersEXT", "glBindFramebuffer":"glBindFramebufferEXT",
                   "glFramebufferTexture2D":"glFramebufferTexture2DEXT", "glCheckFramebufferStatus":"glCheckFramebufferStatusEXT"}
-          if name in alts and (p := e.eglGetProcAddress(alts[name].encode())): name = alts[name]
+          if name in alts and (p := self.proc(alts[name].encode())): name = alts[name]
         if not p: raise RuntimeError(f"GL function {name} not found")
         return ctypes.CFUNCTYPE(restype, *argtypes)(p)
       f.restype, f.argtypes = restype, argtypes
@@ -158,8 +197,8 @@ class GLContext:
     self.glDrawBuffers = fn("glDrawBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
     self.glViewport = fn("glViewport", None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
     self.glDrawArrays = fn("glDrawArrays", None, ctypes.c_uint, ctypes.c_int, ctypes.c_int)
-    self.glBegin = fn("glBegin", None, ctypes.c_uint); self.glEnd = fn("glEnd", None)
-    self.glVertex2f = fn("glVertex2f", None, ctypes.c_float, ctypes.c_float)
+    self.glBegin = opt_none("glBegin", None, ctypes.c_uint); self.glEnd = opt_none("glEnd", None)
+    self.glVertex2f = opt_none("glVertex2f", None, ctypes.c_float, ctypes.c_float)
     self.glDispatchCompute = optfn("glDispatchCompute", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
     self.glMemoryBarrier = opt_none("glMemoryBarrier", None, ctypes.c_uint)
     self.glFinish = fn("glFinish", None)
@@ -218,7 +257,9 @@ class GLContext:
 
   def make_current(self):
     if self.current_tid != threading.get_ident():
-      if not self.egl_lib.eglMakeCurrent(self.dpy, None, None, self.ctx):
+      if self.egl_lib is None:
+        self.glfw.glfwMakeContextCurrent(self.window)
+      elif not self.egl_lib.eglMakeCurrent(self.dpy, None, None, self.ctx):
         raise RuntimeError(f"eglMakeCurrent failed (EGL error {hex(self.egl_lib.eglGetError())})")
       self.current_tid = threading.get_ident()
 
@@ -232,7 +273,7 @@ class GLContext:
 
   def _exts(self) -> set[str]:
     if self.version >= (3, 0):
-      self.glGetStringi = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint)(self.egl_lib.eglGetProcAddress(b"glGetStringi"))
+      self.glGetStringi = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint)(self.proc(b"glGetStringi"))
       n = ctypes.c_int(); self.glGetIntegerv(GL_NUM_EXTENSIONS, ctypes.byref(n))
       return {self.glGetStringi(GL_EXTENSIONS, i).decode() for i in range(n.value)}
     return set(self.glGetString(GL_EXTENSIONS).decode().split())
@@ -467,6 +508,7 @@ class GLProgram(Program['GLDevice']):
           if self.tier == "texel":
             ctx.glBindVertexArray(ctx.vao.value); ctx.glDrawArrays(GL_TRIANGLES, 0, 3)
           else:
+            if ctx.glBegin is None: raise RuntimeError("fixed-function GL is unavailable in this context")
             ctx.glBegin(GL_QUADS); ctx.glVertex2f(-1,-1); ctx.glVertex2f(1,-1); ctx.glVertex2f(1,1); ctx.glVertex2f(-1,1); ctx.glEnd()
           y0 += h
         ctx.barrier()

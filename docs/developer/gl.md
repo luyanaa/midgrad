@@ -38,6 +38,26 @@ to arithmetic where possible; unsupported kernels raise a clear error.
 The float tier needs `ARB_texture_float`, `EXT_framebuffer_object` (or `ARB_framebuffer_object`), and
 `ARB_color_buffer_float`. It requests a compatibility context, since 2.1 has no core profile.
 
+## macOS / GLFW fallback
+
+macOS has no EGL. If `libEGL` is unavailable, `GLContext` falls back to a hidden GLFW window and resolves GL entry
+points through `glfwGetProcAddress` (GLFW 3.5 is installed locally; the GLAD headers in `~/Downloads` are not needed
+because the backend already declares its constants and ctypes signatures). Apple's native OpenGL implementation tops
+out at 4.1 core, so the available tiers are `texel` (3.3) and `float` (2.1); `compute` and `image` correctly fail to
+create a context.
+
+Local Apple A18 Pro results (Python 3.15 venv):
+
+```text
+GL_TIER=texel: test_tiny.py  15 passed, 5 failed, 2 skipped
+GL_TIER=float: test_tiny.py  13 passed, 7 failed, 2 skipped
+```
+
+The passing cases include elementwise float/int32, `gemm`, and basic movement. The failures are the documented texel/
+float limitations: half storage (`test_hgemm`), multi-dimensional store indices (`test_mnist`, `test_symbolic`), and
+constant/scatter stores (`test_random`). These are backend tier constraints, not context-creation failures; use the
+Mesa compute/image tiers on Linux for those tests.
+
 ## Hardware notes
 
 On the Ivy Bridge test machine (Mesa 25.0.7, hasvk) desktop GL tops out at 4.2: requesting a 4.3 core context returns
