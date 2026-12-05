@@ -183,3 +183,25 @@ ncnn's Vulkan runtime is a useful reference because it targets mobile/desktop GP
   benchmark both.
 - `VK_KHR_cooperative_matrix` shapes/scopes vary by vendor; expose it as a tier/trait only after the Phase 1
   capability registry can describe it.
+
+## Implementation status (P0/P1)
+
+The P0/P1 roadmap above is implemented in `tinygrad/runtime/ops_vulkan.py`:
+
+- **Batching**: `VulkanQueue` records dispatches into reusable command buffers with a fence ring, flushes on
+  `synchronize`/`wait`/host copies/record limits, updates the timeline on flush, and inserts per-buffer
+  access/stage barriers.
+- **Memory**: `VulkanAllocator` uses 16 MiB device-local and host-visible blocks with aligned suballocation,
+  host-visible staging for non-mappable device memory, `vkCmdCopyBuffer` transfers, and a transfer queue when the
+  device exposes a separate family.
+- **Pipelines**: a persistent `VkPipelineCache` keyed by the Phase 1 capability key/device UUID, shared pipeline
+  artifacts keyed by SPIR-V/local size/pipeline layout digest, and `local_size_*_id` specialization constants.
+- **Descriptors**: cached descriptor set layouts, per-command-buffer descriptor pools, `VK_KHR_push_descriptor` when
+  available, and `VkDescriptorUpdateTemplate` for the fallback path.
+- **Timestamps**: query pools with `vkCmdWriteTimestamp`; `wait=True` returns GPU time.
+- **Capabilities**: `detect_vulkan` drives the `VkPhysicalDeviceFeatures2` chain and enables the supported
+  extensions/features, with the packed-word/host-visible fallbacks retained for hasvk.
+
+Tests live in `test/device/vulkan/test_vulkan.py` and cover batching, allocator blocks/alignment, staging copies,
+transfer copies, pipeline cache hits/serialization, specialization, timestamps, descriptors, the update-template
+fallback, and capability/fallback behavior.

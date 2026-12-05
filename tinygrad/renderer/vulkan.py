@@ -280,14 +280,10 @@ class VulkanRenderer(CStyleLanguage):
     local_decls = [line.strip() for line in kernel if line.strip().startswith("shared ")]
     kernel = [line for line in kernel if not line.strip().startswith("shared ")]
 
-    local_dims = [u.src[0].ssimplify() for u in sorted((u for u in uops if u.op is Ops.SPECIAL and u.arg[0] == "l"), key=lambda u: u.arg)]
-    if not local_dims: local_dims = [1]
-    local_dims += [1] * (3 - len(local_dims))
-
     ext = ["#extension GL_ARB_gpu_shader_int64 : require"] if "i64" in self.feats else []
     if "f64" in self.feats: ext.append("#extension GL_ARB_gpu_shader_fp64 : require")
     prg = "\n".join([self.version, *ext,
-                     f"layout(local_size_x={local_dims[0]}, local_size_y={local_dims[1]}, local_size_z={local_dims[2]}) in;",
+                     "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;",
                      "layout(push_constant, std430) uniform TGPC {", *pc_members, "} pc;",
                      *ssbos, *local_decls, *([prefix] if prefix else []),
                      f"void main() {{", *aliases, *kernel, "}"])
