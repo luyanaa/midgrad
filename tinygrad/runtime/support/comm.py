@@ -5,7 +5,7 @@ discovery and point-to-point byte transport.  This keeps the transport
 replaceable (peer copy, RDMA, MPI) without depending on a vendor CCL.
 """
 from __future__ import annotations
-import ctypes, ctypes.util, struct
+import ctypes, ctypes.util, os, struct
 from dataclasses import dataclass
 from typing import Callable
 
@@ -29,6 +29,7 @@ class MPIComm:
   size: int = 1
   _initialized: bool = False
   _byte: int | None = None
+  local_size: int | None = None
 
   def __post_init__(self):
     if self.lib is None: self.lib = _mpi_lib()
@@ -55,6 +56,10 @@ class MPIComm:
     rank, size = ctypes.c_int(), ctypes.c_int()
     lib.MPI_Comm_rank(self.world, ctypes.byref(rank)); lib.MPI_Comm_size(self.world, ctypes.byref(size))
     self.rank, self.size, self._byte = rank.value, size.value, lib.MPI_Type_f2c(1)
+    env_local = os.getenv("MPI_LOCAL_SIZE") or os.getenv("OMPI_COMM_WORLD_LOCAL_SIZE")
+    self.local_size = int(self.local_size if self.local_size is not None else (env_local or self.size))
+    if self.local_size <= 0 or self.size % self.local_size: raise ValueError(f"local_size={self.local_size} does not divide world size={self.size}")
+    self.num_nodes, self.node_id, self.local_rank = self.size // self.local_size, self.rank // self.local_size, self.rank % self.local_size
 
   def __del__(self):
     if self._initialized and self.lib is not None:
@@ -82,11 +87,54 @@ class MPIComm:
     self.sendrecv(memoryview(send_body), memoryview(recv_body), dst, src, tag+1)
     return bytes(recv_body[:n])
 
-  def sparse_allreduce(self, sparse, op:str="sum", average:bool=False, tag:int=300):
+  def _gather_payloads(self, payload:bytes, members:list[int], tag:int) -> list[bytes]:
+    """Ring-gather one payload per member; every member returns all payloads."""
+    payloads = [payload]
+    send, at = payload, members.index(self.rank)
+    for step in range(len(members)-1):
+      recv = self.sendrecv_bytes(send, members[(at+1)%len(members)], members[(at-1)%len(members)], tag=tag+2*step)
+      payloads.append(recv)
+      send = recv
+    return payloads
+
+  def _sparse_scale(self, sparse, factor:float, op:str):
+    from tinygrad.runtime.support.sparse import SparseGradient
+    if op != "sum": raise ValueError("average is only supported for sum")
+    return SparseGradient(sparse.indices, sparse.values / factor, sparse.numel)
+
+  def sparse_allreduce_hier(self, sparse, op:str="sum", average:bool=False, tag:int=300):
+    """Hierarchical sparse allreduce: merge local ranks, ring node results, broadcast."""
+    from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
+    if self.size == 1: return sparse
+    base, members = self.node_id*self.local_size, [self.node_id*self.local_size+i for i in range(self.local_size)]
+    local_payload = sparse.pack()
+    local_payloads = self._gather_payloads(local_payload, members, tag)
+    local_merged = merge_sparse([SparseGradient.unpack(p) for p in local_payloads], op=op)
+    if self.num_nodes == 1: final = local_merged
+    elif self.local_rank == 0:
+      leaders = [i*self.local_size for i in range(self.num_nodes)]
+      node_payloads = self._gather_payloads(local_merged.pack(), leaders, tag+1000)
+      final = merge_sparse([SparseGradient.unpack(p) for p in node_payloads], op=op)
+    else: final = None
+    if self.local_size == 1:
+      if average: final = self._sparse_scale(final, float(self.size), op)
+      return final
+    if self.local_rank == 0:
+      if average: final = self._sparse_scale(final, float(self.size), op)
+      final_payload = final.pack()
+      for dst in members[1:]:
+        self.sendrecv_bytes(final_payload, dst, dst, tag=tag+2000+dst)
+      return final
+    recv = self.sendrecv_bytes(b"", base, base, tag=tag+2000+self.rank)
+    return SparseGradient.unpack(recv)
+
+  def sparse_allreduce(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None):
     """Ring exchange of sparse (index, value) payloads, then merge by index."""
     from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
     if not isinstance(sparse, SparseGradient): raise TypeError(f"expected SparseGradient, got {type(sparse)}")
     if self.size == 1: return sparse
+    if hierarchical is None: hierarchical = self.local_size > 1 and self.num_nodes > 1
+    if hierarchical: return self.sparse_allreduce_hier(sparse, op=op, average=average, tag=tag)
     payloads = [sparse.pack()]
     send = payloads[0]
     for step in range(self.size-1):

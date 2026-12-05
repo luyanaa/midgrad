@@ -34,7 +34,8 @@ class TestMPIComm(unittest.TestCase):
 if __name__ == "__main__":
   if "--worker" in sys.argv:
     from tinygrad.runtime.support.comm import MPIComm
-    comm = MPIComm()
+    # four ranks are simulated as two nodes x two local ranks
+    comm = MPIComm(local_size=2)
     data = array.array("f", [float(comm.rank+1)] * 8)
     comm.allreduce(memoryview(data), dtype="f")
     assert all(v == 10.0 for v in data), (comm.rank, data.tolist())
@@ -43,6 +44,7 @@ if __name__ == "__main__":
     assert all(v == 4.0 for v in data), (comm.rank, data.tolist())
     import numpy as np
     from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD
+    from tinygrad.runtime.support.trainer import SparseTrainingRuntime
     dense = np.full(8, float(comm.rank+1), dtype=np.float32)
     comm.allreduce_auto(dense)
     np.testing.assert_array_equal(dense, np.full(8, 10.0, dtype=np.float32))
@@ -58,6 +60,17 @@ if __name__ == "__main__":
     avg = comm.allreduce_auto(local, average=True)
     sgd.apply("w", param, avg)
     np.testing.assert_allclose(param, initial - 1.25)
+    # versioned runtime: same update, staleness=1 gates forward at version 2
+    rt = SparseTrainingRuntime(comm=comm, lr=0.5, ratio=0.0, staleness=1)
+    rparam = Tensor(initial.tolist())
+    rt.register("w", rparam)
+    rt.step("w", Tensor(np.full(16, float(comm.rank+1), dtype=np.float32)))
+    np.testing.assert_allclose(rparam.numpy(), initial - 1.25)
+    assert rt.version("w") == 1
+    rt.begin_forward("w", 2, wait=False)
+    try: rt.begin_forward("w", 3, wait=False)
+    except RuntimeError: pass
+    else: raise AssertionError("staleness=1 should reject version 2")
     comm.barrier()
     if comm.rank == 0: print("RING_OK SPARSE_OK")
   else: unittest.main()

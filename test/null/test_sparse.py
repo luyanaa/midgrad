@@ -1,6 +1,8 @@
 import unittest
 import numpy as np
-from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD, compress_topk, compress_blocks, merge_sparse
+from tinygrad import Tensor
+from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD, TensorSparseCodec, TensorSparseSGD, compress_topk, compress_blocks, merge_sparse
+from tinygrad.runtime.support.trainer import SparseTrainingRuntime
 
 class TestSparseCodec(unittest.TestCase):
   def test_topk_roundtrip(self):
@@ -80,6 +82,47 @@ class TestSparseCodec(unittest.TestCase):
     a = SparseGradient(np.array([1], dtype=np.uint32), np.array([-2], dtype=np.float32), 4)
     b = SparseGradient(np.array([1], dtype=np.uint32), np.array([3], dtype=np.float32), 4)
     np.testing.assert_array_equal(merge_sparse([a, b], op="max").values, [3])
+
+class TestSparseTrainingRuntime(unittest.TestCase):
+  def test_versions_and_staleness(self):
+    rt = SparseTrainingRuntime(lr=0.1, ratio=0.5, staleness=1)
+    p = Tensor([1.0, 2.0, 3.0, 4.0])
+    rt.register("w", p)
+    self.assertEqual(rt.version("w"), 0)
+    rt.begin_forward("w", 1, wait=False); rt.end_forward("w", 1)
+    rt.step("w", Tensor([5.0, -3.0, 1.0, 4.0]))
+    self.assertEqual(rt.version("w"), 1)
+    rt.begin_forward("w", 2, wait=False)  # version 1 >= 2 - staleness
+    with self.assertRaises(RuntimeError): rt.begin_forward("w", 3, wait=False)
+    np.testing.assert_allclose(p.numpy(), [0.5, 2.0, 3.0, 3.6], rtol=1e-6)
+
+class TestTensorSparseCodec(unittest.TestCase):
+  def test_tensor_topk_and_residual(self):
+    codec = TensorSparseCodec(ratio=0.5)
+    grad = Tensor([5.0, -3.0, 1.0, 4.0])
+    idx, vals, residual = codec.compress(grad)
+    self.assertEqual(sorted(idx.tolist()), [0, 3])
+    np.testing.assert_array_equal(vals.numpy(), [5.0, 4.0])
+    np.testing.assert_array_equal(residual.numpy(), [0.0, -3.0, 1.0, 0.0])
+
+  def test_tensor_sparse_sgd(self):
+    sgd = TensorSparseSGD(lr=0.1, ratio=0.5)
+    param = Tensor([1.0, 2.0, 3.0, 4.0])
+    grad = Tensor([5.0, -3.0, 1.0, 4.0])
+    sgd.step("w", param, grad)
+    np.testing.assert_allclose(param.numpy(), [0.5, 2.0, 3.0, 3.6], rtol=1e-6)
+    # residual drives the next update even if this step's grad is zero
+    sgd.step("w", param, Tensor.zeros(4))
+    np.testing.assert_allclose(param.numpy(), [0.5, 2.3, 2.9, 3.6], rtol=1e-6)
+
+  def test_tensor_sparse_sgd_momentum(self):
+    sgd = TensorSparseSGD(lr=0.1, momentum=0.9, ratio=0.0)
+    param = Tensor([0.0, 0.0])
+    one = Tensor([1.0, 1.0])
+    sgd.step("w", param, one)
+    np.testing.assert_allclose(param.numpy(), [-0.1, -0.1], rtol=1e-6)
+    sgd.step("w", param, one)
+    np.testing.assert_allclose(param.numpy(), [-0.29, -0.29], rtol=1e-6)
 
 if __name__ == "__main__":
   unittest.main()

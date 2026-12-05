@@ -180,3 +180,62 @@ class SparseSGD:
     sparse = self.compress(key, grad)
     self.apply(key, param, sparse)
     return sparse
+
+class TensorSparseCodec:
+  """Tensor-native top-k codec; the selection/reduction is a tinygrad graph.
+
+  This keeps the training path out of Python element loops.  The bitonic
+  topk is exact but O(n log^2 n); for very large gradients a threshold-based
+  UOp kernel can replace it later.
+  """
+  def __init__(self, ratio:float=0.99):
+    if not 0 <= ratio <= 1: raise ValueError("ratio must be in [0, 1]")
+    self.ratio = ratio
+
+  def compress(self, grad, residual=None):
+    from tinygrad import Tensor
+    flat = grad.flatten().cast("float32")
+    numel = int(flat.numel())
+    if numel == 0: raise ValueError("cannot compress an empty gradient")
+    if residual is None: residual = Tensor.zeros_like(flat)
+    else:
+      residual = residual.flatten().cast("float32")
+      if residual.numel() != numel: raise ValueError(f"residual shape mismatch: {residual.shape} != {flat.shape}")
+    accum = flat + residual
+    k = max(1, min(numel, int((1.0 - self.ratio) * numel)))
+    _, idx = accum.abs().topk(k)
+    vals = accum.gather(0, idx).realize()
+    mask = Tensor.zeros(numel, dtype=accum.dtype).scatter(0, idx, 1.0)
+    return idx, vals, (accum * (1.0 - mask)).realize()
+
+class TensorSparseSGD:
+  """Sparse SGD over tinygrad Tensors with residual and momentum state."""
+  def __init__(self, lr:float=1e-3, momentum:float=0.0, ratio:float=0.99):
+    if lr < 0: raise ValueError("lr must be non-negative")
+    if not 0 <= momentum < 1: raise ValueError("momentum must be in [0, 1)")
+    self.codec = TensorSparseCodec(ratio)
+    self.lr, self.momentum = lr, momentum
+    self._residual: dict[str, object] = {}
+    self._velocity: dict[str, object] = {}
+
+  def compress(self, key:str, grad):
+    idx, vals, residual = self.codec.compress(grad, self._residual.get(key))
+    self._residual[key] = residual
+    return idx, vals
+
+  def apply(self, key:str, param, indices, values):
+    val = param.gather(0, indices)
+    if self.momentum:
+      from tinygrad import Tensor
+      v = self._velocity.get(key)
+      if v is None: v = self._velocity[key] = Tensor.zeros_like(param)
+      updated = v.gather(0, indices) * self.momentum + values
+      v[indices] = updated
+      param[indices] = val - self.lr * updated
+    else:
+      param[indices] = val - self.lr * values
+    return param
+
+  def step(self, key:str, param, grad):
+    idx, vals = self.compress(key, grad)
+    return self.apply(key, param, idx, vals)
