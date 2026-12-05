@@ -55,6 +55,8 @@ def muMemHostGetDevicePointer(ptr, host, flags): ...
 def muMemHostUnregister(ptr): ...
 @musa.bind(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p)
 def muMemcpyAsync(dst, src, size, stream): ...
+@musa.bind(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+def muMemcpyPeerAsync(dst, dst_ctx, src, src_ctx, size, stream): ...
 @musa.bind(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
 def muMemcpyHtoDAsync(dst, src, size, stream): ...
 @musa.bind(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p)
@@ -114,6 +116,11 @@ def _copy_op(ctx:str, dst:UOp, src:UOp, nbytes:int) -> tuple:
   # the MUSA driver has separate host<->device copies; muMemcpyAsync is device-to-device
   if _is_host(dst.device) and not _is_host(src.device): return (muMemcpyDtoHAsync, dst.getaddr(ctx), src.getaddr(ctx), nbytes, None)
   if _is_host(src.device) and not _is_host(dst.device): return (muMemcpyHtoDAsync, dst.getaddr(ctx), src.getaddr(ctx), nbytes, None)
+  if dst.device != src.device:
+    dst_dev, src_dev = Device[dst.device], Device[src.device]
+    dst_ctx = UOp.const(dst_dev.context.value if hasattr(dst_dev.context, "value") else dst_dev.context, dtypes.uint64)
+    src_ctx = UOp.const(src_dev.context.value if hasattr(src_dev.context, "value") else src_dev.context, dtypes.uint64)
+    return (muMemcpyPeerAsync, dst.getaddr(dst.device), dst_ctx, src.getaddr(src.device), src_ctx, nbytes, None)
   return (muMemcpyAsync, dst.getaddr(ctx), src.getaddr(ctx), nbytes, None)
 
 pm_musa = PatternMatcher([

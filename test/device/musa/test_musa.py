@@ -29,5 +29,13 @@ class TestMUSA(unittest.TestCase):
     self.assertEqual((a + a).tolist(), [2.0, 2.0, 2.0, 2.0])
     self.assertEqual((a.reshape(2, 2) @ a.reshape(2, 2)).tolist()[0][0], 2.0)
 
+  def test_fp8(self):
+    for dt in (dtypes.fp8e4m3, dtypes.fp8e5m2):
+      a = Tensor.ones(4, dtype=dt, device="MUSA").realize()
+      self.assertEqual((a + a).float().tolist(), [2.0, 2.0, 2.0, 2.0])
+
+  def test_device_count(self):
+    self.assertGreaterEqual(Device["MUSA"].count(), 1)
+
 if __name__ == "__main__":
   unittest.main()
