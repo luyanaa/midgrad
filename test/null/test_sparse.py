@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from tinygrad.runtime.support.sparse import SparseGradient, compress_topk, compress_blocks, merge_sparse
+from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD, compress_topk, compress_blocks, merge_sparse
 
 class TestSparseCodec(unittest.TestCase):
   def test_topk_roundtrip(self):
@@ -52,6 +52,29 @@ class TestSparseCodec(unittest.TestCase):
     np.testing.assert_array_equal(merged.values, [1, 6, 5])
     avg = merge_sparse([a, b], average=True)
     np.testing.assert_array_equal(avg.values, [0.5, 3, 2.5])
+
+  def test_sparse_sgd_residual_and_update(self):
+    sgd = SparseSGD(lr=1.0, ratio=0.5)
+    param = np.zeros(4, dtype=np.float32)
+    grad = np.array([1, -2, 3, -4], dtype=np.float32)
+    sparse = sgd.compress("w", grad)
+    self.assertEqual(sorted(sparse.indices.tolist()), [2, 3])
+    sgd.apply("w", param, sparse)
+    np.testing.assert_array_equal(param, [0, 0, -3, 4])
+    # the residual keeps the unselected elements for the next update
+    sparse = sgd.compress("w", np.zeros_like(grad))
+    self.assertEqual(sorted(sparse.indices.tolist()), [0, 1])
+    sgd.apply("w", param, sparse)
+    np.testing.assert_array_equal(param, [-1, 2, -3, 4])
+
+  def test_sparse_sgd_momentum(self):
+    sgd = SparseSGD(lr=0.1, momentum=0.9, ratio=0.0)
+    param = np.zeros(2, dtype=np.float32)
+    one = np.ones(2, dtype=np.float32)
+    sgd.step("w", param, one)
+    np.testing.assert_allclose(param, [-0.1, -0.1])
+    sgd.step("w", param, one)
+    np.testing.assert_allclose(param, [-0.29, -0.29])
 
   def test_merge_max(self):
     a = SparseGradient(np.array([1], dtype=np.uint32), np.array([-2], dtype=np.float32), 4)

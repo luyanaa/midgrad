@@ -95,6 +95,27 @@ class MPIComm:
       send = recv
     return merge_sparse([SparseGradient.unpack(p) for p in payloads], op=op, average=average)
 
+  def allreduce_auto(self, data, *, op:str="sum", average:bool=False, dtype:str="f", sparse:bool|None=None, ratio:float=0.99):
+    """Unified dense/sparse collective entry.
+
+    SparseGradient (or a dense array with sparse=True) uses the sparse ring;
+    a dense memoryview uses the dense ring.  The sparse residual is owned by
+    the caller; when compressing a dense array here it is deliberately dropped.
+    """
+    import numpy as np
+    from tinygrad.runtime.support.sparse import SparseGradient, compress_topk
+    if sparse is None: sparse = isinstance(data, SparseGradient)
+    if sparse:
+      if isinstance(data, SparseGradient): sparse_grad = data
+      else:
+        sparse_grad, _ = compress_topk(np.asarray(data, dtype=np.float32).reshape(-1), ratio)
+      return self.sparse_allreduce(sparse_grad, op=op, average=average)
+    if isinstance(data, SparseGradient): raise TypeError("sparse gradient requires sparse=True")
+    if average: raise ValueError("average is only supported for the sparse path")
+    if not isinstance(data, memoryview): data = memoryview(np.ascontiguousarray(data))
+    self.allreduce(data, op=op, dtype=dtype)
+    return data
+
   def allreduce(self, buf:memoryview, op:str|Callable="sum", dtype:str="f") -> None:
     """In-place ring allreduce over a writable contiguous buffer."""
     flat = buf.cast("B").cast(dtype)

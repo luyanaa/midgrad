@@ -141,3 +141,42 @@ def merge_sparse(grads:list[SparseGradient], op:str="sum", average:bool=False) -
     np.minimum.at(out, inverse, vals)
   else: raise ValueError(f"unknown sparse merge op {op!r}")
   return SparseGradient(uniq, out, numel)
+
+class SparseSGD:
+  """Stateful sparse SGD with residual compensation.
+
+  The residual is kept per parameter so a gradient element that was not
+  selected this iteration still participates in a later top-k selection.
+  """
+  def __init__(self, lr:float=1e-3, momentum:float=0.0, ratio:float=0.99):
+    if lr < 0: raise ValueError("lr must be non-negative")
+    if not 0 <= momentum < 1: raise ValueError("momentum must be in [0, 1)")
+    if not 0 <= ratio <= 1: raise ValueError("ratio must be in [0, 1]")
+    self.lr, self.momentum, self.ratio = lr, momentum, ratio
+    self._residual: dict[str, np.ndarray] = {}
+    self._velocity: dict[str, np.ndarray] = {}
+
+  def compress(self, key:str, grad:np.ndarray) -> SparseGradient:
+    flat = np.ascontiguousarray(grad, dtype=np.float32).reshape(-1)
+    residual = self._residual.get(key)
+    if residual is not None and residual.shape != flat.shape: raise ValueError(f"residual shape for {key!r} changed")
+    sparse, residual = compress_topk(flat, self.ratio, residual)
+    self._residual[key] = residual
+    return sparse
+
+  def apply(self, key:str, param:np.ndarray, sparse:SparseGradient) -> None:
+    flat = np.ascontiguousarray(param, dtype=np.float32).reshape(-1)
+    if not np.shares_memory(flat, param): raise ValueError("param must be a writable contiguous float32 array")
+    if sparse.numel != flat.size: raise ValueError(f"sparse numel {sparse.numel} != param size {flat.size}")
+    if self.momentum:
+      v = self._velocity.get(key)
+      if v is None: v = self._velocity[key] = np.zeros_like(flat)
+      v[sparse.indices] = self.momentum * v[sparse.indices] + sparse.values
+      flat[sparse.indices] -= self.lr * v[sparse.indices]
+    else:
+      flat[sparse.indices] -= self.lr * sparse.values
+
+  def step(self, key:str, param:np.ndarray, grad:np.ndarray) -> SparseGradient:
+    sparse = self.compress(key, grad)
+    self.apply(key, param, sparse)
+    return sparse

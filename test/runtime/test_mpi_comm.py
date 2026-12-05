@@ -42,11 +42,22 @@ if __name__ == "__main__":
     comm.allreduce(memoryview(data), op="max", dtype="f")
     assert all(v == 4.0 for v in data), (comm.rank, data.tolist())
     import numpy as np
-    from tinygrad.runtime.support.sparse import SparseGradient
+    from tinygrad.runtime.support.sparse import SparseGradient, SparseSGD
+    dense = np.full(8, float(comm.rank+1), dtype=np.float32)
+    comm.allreduce_auto(dense)
+    np.testing.assert_array_equal(dense, np.full(8, 10.0, dtype=np.float32))
     sp = SparseGradient(np.array([comm.rank, comm.rank+4], dtype=np.uint32), np.array([1.0, 2.0], dtype=np.float32), 16)
     merged = comm.sparse_allreduce(sp)
     np.testing.assert_array_equal(merged.indices, np.arange(8))
     np.testing.assert_array_equal(merged.values, [1,1,1,1,2,2,2,2])
+    # end-to-end sparse data-parallel update: local grad -> sparse ring -> SGD
+    param = np.arange(16, dtype=np.float32)
+    initial = param.copy()
+    sgd = SparseSGD(lr=0.5, ratio=0.0)
+    local = sgd.compress("w", np.full(16, float(comm.rank+1), dtype=np.float32))
+    avg = comm.allreduce_auto(local, average=True)
+    sgd.apply("w", param, avg)
+    np.testing.assert_allclose(param, initial - 1.25)
     comm.barrier()
     if comm.rank == 0: print("RING_OK SPARSE_OK")
   else: unittest.main()
