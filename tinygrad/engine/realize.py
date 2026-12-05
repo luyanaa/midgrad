@@ -98,7 +98,7 @@ def _buffer(b:UOp, inputs:tuple[UOp, ...]) -> Buffer: return cast(Buffer, _resol
 def _copy_buffers(call:UOp, ctx:ExecContext) -> list[Buffer]:
   # body is the canonical STORE payload; linked args can have refs prepended. multi-device copies
   # are unwrapped before exec, so only accept real single-device Buffers here.
-  for args in (call.body.src[:2], get_call_arg_uops(call)[-2:], get_call_arg_uops(call)[:2]):
+  for args in (get_call_arg_uops(call)[-2:], call.body.src[:2], get_call_arg_uops(call)[:2]):
     try: bufs = [_buffer(b, ctx.input_uops) for b in args]
     except (AttributeError, IndexError, KeyError, TypeError): continue
     if len(bufs) == 2 and all(isinstance(b, Buffer) for b in bufs): return [b.ensure_allocated() for b in bufs]

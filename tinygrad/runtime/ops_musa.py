@@ -101,14 +101,23 @@ MUSA_API = MUSAApi(
 )
 
 def mu_launch_kernel(ctx:str, call:UOp, prg:UOp) -> tuple:
-  rows = layout_args(get_call_kernel_args(call, prg, (ctx,)), 48)
-  buf = UOp.alloc((max([o + w.dtype.itemsize for o, w in rows], default=48),), dtypes.uint8, device=HCQ_RUNTIME_DEV.device, name="kernargs")
+  # MUSA muLaunchKernel takes kernelParams (an array of pointers to the arg values), not the CUDA
+  # extra packed-args encoding. Build both the packed values and the pointer array on the host.
+  rows = layout_args(get_call_kernel_args(call, prg, (ctx,)), 0)
+  buf = UOp.alloc((max([o + w.dtype.itemsize for o, w in rows], default=1),), dtypes.uint8, device=HCQ_RUNTIME_DEV.device, name="kernargs")
+  kparams = UOp.alloc((max(len(rows), 1),), dtypes.uint64, device=HCQ_RUNTIME_DEV.device, name="kparams")
   addr = buf.getaddr(HCQ_RUNTIME_DEV.device)
-  hdr = layout_args([UOp.const(v, dtypes.uint64) if isinstance(v, int) else v
-                     for v in (1, addr+48, 2, addr+40, Device.get_class(ctx).launch_end, buf.max_numel()-48)])
+  ptrs = [(i * 8, addr + UOp.const(o, dtypes.uint64)) for i, (o, _) in enumerate(rows)]
   func = (p:=make_program(prg, 8, ctx)).after(p.store(prg)).bitcast(dtypes.uint64).index(0).load()
   global_size, local_size = prg.arg.launch_dims(call)
-  return (muLaunchKernel, func, *global_size, *local_size, 0, None, 0, patch(buf, hdr + rows).index(0))
+  # keep the native signature stable across symbolic and concrete launches
+  dims = [UOp.const(d, dtypes.uint32) if isinstance(d, int) else d.cast(dtypes.uint32) for d in (*global_size, *local_size)]
+  buf_stored = patch(buf, rows)
+  kparams_stored = patch(kparams, ptrs).after(buf_stored)
+  # pass the array address as a loaded value so the host program keeps the arg stores
+  kptr = UOp.alloc((1,), dtypes.uint64, device=HCQ_RUNTIME_DEV.device, name="kparams_ptr")
+  kptr_stored = patch(kptr, [(0, kparams.getaddr(HCQ_RUNTIME_DEV.device))]).after(kparams_stored)
+  return (muLaunchKernel, func, *dims, UOp.const(0, dtypes.uint32), None, kptr_stored.index(0).load(), UOp.const(0, dtypes.uint64))
 
 def _is_host(dev:str) -> bool: return dev.split(":")[0] in {"CPU", "PYTHON", "NPY"}
 
@@ -172,9 +181,11 @@ class MUSAAllocator(CUDAAllocator):
 
   def _copyin(self, dest:int, src:memoryview):
     check(muCtxSetCurrent(self.dev.context))
+    check(muCtxSynchronize())
     check(muMemcpyHtoD_v2(dest, mv_address(src), src.nbytes))
   def _copyout(self, dest:memoryview, src:int):
     check(muCtxSetCurrent(self.dev.context))
+    check(muCtxSynchronize())
     check(muMemcpyDtoH_v2(mv_address(dest), src, dest.nbytes))
 
 class MUSADevice(CUDADevice):
