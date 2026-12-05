@@ -32,6 +32,25 @@ It’s inspired by PyTorch (ergonomics), JAX (functional transforms and IR-based
 
 ---
 
+## Research references
+
+The distributed-training work in this tree is informed by:
+
+- **StellaTrain**: Hwijoon Lim, Juncheol Ye, Sangeetha Abdu Jyothi, and Dongsu Han.
+  “Accelerating Model Training in Multi-cluster Environments with Consumer-grade GPUs.”
+  ACM SIGCOMM 2024. [DOI 10.1145/3651890.3672228](https://doi.org/10.1145/3651890.3672228)
+  · [paper PDF](https://cs.stanford.edu/~keithw/sigcomm2024/sigcomm24-final168-acmpaginated.pdf)
+  · [public implementation](https://github.com/luyanaa/stellatrain)
+- **TCCL**: Eric Zhang, Sage Moore, and Clive Chan. “tccl: extensible collectives library in Triton.”
+  CUDA MODE IRL, September 2024. [code](https://github.com/luyanaa/tccl)
+  · [presentation](https://github.com/luyanaa/tccl/blob/main/presentation.pdf)
+  · TCCL builds on [symm-mem-recipes](https://github.com/yifuwang/symm-mem-recipes).
+
+TCCL is not a formal paper; it is included because its Triton symmetric-memory collectives and
+blockwise barrier directly inform the device-side design.
+
+---
+
 ## How tinygrad compares
 
 **PyTorch**
@@ -120,6 +139,45 @@ TPU kernels are lowered to StableHLO and compiled/executed through the PJRT C AP
 [extra/tpu/README.md](extra/tpu/README.md) for the Colab/Kaggle TPU runbook and limitations.
 `TPU_PLATFORM=cpu DEV=TPU` runs the same StableHLO path on the CPU PJRT plugin, so it can be
 developed and tested without a TPU.
+
+MUSA support is functional for the single-device backend. The Mp22 tensor-core path is currently
+disabled on MTT S4000 because the installed `mtrtc`/LLVM toolchain cannot select the required
+`ffmma` intrinsic; see `tinygrad/renderer/musa.py` for the guard.
+
+## Multi-device and distributed training
+
+Multi-device sharding is available through `Tensor.shard`, with `UNSHARD`/`ALLREDUCE` lowering in
+`tinygrad/codegen/`. The experimental distributed layer in this tree is intentionally separate from
+the UOp core:
+
+- `tinygrad/runtime/support/comm.py`
+  - MPI rank/size discovery and point-to-point transport via ctypes;
+  - dense ring reduce-scatter/allgather;
+  - sparse top-k payload exchange, including uint16 indices and optional fp16 values;
+  - hierarchical sparse allreduce: merge local ranks first, ring node leaders, then broadcast;
+  - `DeviceSparseGradient` pinned-staging path for device-resident payloads.
+- `tinygrad/runtime/support/sparse.py`
+  - top-k and cache-line block compression with residual compensation;
+  - NumPy codec used by host-side tests;
+  - `TensorSparseCodec` and `TensorSparseSGD` for tinygrad-native compression/update;
+  - `SparseSGD`/`TensorSparseSGD` sparse optimizer paths.
+- `tinygrad/runtime/support/trainer.py`
+  - `SparseTrainingRuntime` with parameter versions and `staleness=1` forward gating.
+
+Local verification (CPU multi-device and 4-rank MPI):
+
+```sh
+python -m pytest test/null/test_sparse.py test/runtime/test_mpi_comm.py -q
+```
+
+Current limitations:
+
+- The sparse MPI transport uses pinned host staging rather than zero-copy GPU-aware MPI. Direct
+  device-pointer exchange still requires MUSA/CUDA MPI validation.
+- GPU-aware hierarchical merge and MUSA real-hardware validation are pending; local testing uses
+  CPU:1/CPU:2 and a simulated 2-node × 2-rank MPI topology.
+- `TensorSparseCodec` uses an exact bitonic top-k, so very large gradients will need a threshold-v
+  or custom CPU/UOp kernel.
 
 ## Installation
 
