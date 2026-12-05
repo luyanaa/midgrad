@@ -1,7 +1,7 @@
 import unittest
 from tinygrad import Device, Tensor
 from tinygrad.runtime.support.sparse import DeviceSparseGradient, TensorSparseCodec
-from tinygrad.runtime.support.transport import measure_musa_transports, write_measurements
+from tinygrad.runtime.support.transport import measure_musa_topology, measure_musa_transports, write_measurements
 from tinygrad.runtime.support.comm import TopologyGraph
 
 class TestMUSASparse(unittest.TestCase):
@@ -41,6 +41,9 @@ class TestMUSATransport(unittest.TestCase):
     self.assertGreater(measurements["p2p"].bandwidth_gbps, 0)
     self.assertGreater(measurements["pinned"].bandwidth_gbps, 0)
     self.assertGreaterEqual(measurements["p2p"].latency_us, 0)
+    self.assertIn("p2p-raw", measurements)
     graph = TopologyGraph(2, 2)
     chosen = write_measurements(graph, measurements, 0, 1)
     self.assertEqual(graph.links[(0, 1)].kind, chosen.kind)
+    all_pairs = measure_musa_topology(numel=1 << 12, repeats=1)
+    self.assertEqual(len(all_pairs.links), 2)

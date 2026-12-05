@@ -5,7 +5,7 @@ discovery and point-to-point byte transport.  This keeps the transport
 replaceable (peer copy, RDMA, MPI) without depending on a vendor CCL.
 """
 from __future__ import annotations
-import ctypes, ctypes.util, os, struct, time
+import ctypes, ctypes.util, os, pickle, struct, time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -256,9 +256,25 @@ class MPIComm:
     kind = "p2p" if self.rank // self.local_size == next_rank // self.local_size else "net"
     return {(self.rank, next_rank): Link(self.rank, next_rank, kind, bandwidth_gbps, small_us)}
 
-  def measured_topology(self, **kwargs) -> TopologyGraph:
+  def measure_all_links(self, nbytes:int=1<<20, repeats:int=3) -> dict[tuple[int, int], Link]:
+    """Measure all directed pairs; all ranks must call in the same order."""
+    links = {}
+    for src in range(self.size):
+      for dst in range(self.size):
+        if src == dst: continue
+        link = self.measure_link(src, dst, nbytes=nbytes, repeats=repeats)
+        if link is not None: links[(src, dst)] = link
+        self.barrier()
+    # Each rank owns the outgoing links for which it was an endpoint; gather them.
+    payload = pickle.dumps(links)
+    for p in self._gather_payloads(payload, list(range(self.size)), tag=1200):
+      links.update(pickle.loads(p))
+    return links
+
+  def measured_topology(self, *, all_pairs:bool=True, **kwargs) -> TopologyGraph:
     topo = self.topology()
-    for (src, dst), link in self.measure_ring_links(**kwargs).items(): topo.add_link(src, dst, link.kind, link.bandwidth_gbps, link.latency_us)
+    links = self.measure_all_links(**kwargs) if all_pairs else self.measure_ring_links(**kwargs)
+    for (src, dst), link in links.items(): topo.add_link(src, dst, link.kind, link.bandwidth_gbps, link.latency_us)
     return topo
 
   def _gather_payloads(self, payload:bytes, members:list[int], tag:int) -> list[bytes]:

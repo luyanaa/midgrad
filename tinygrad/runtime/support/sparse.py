@@ -203,6 +203,10 @@ class TensorSparseCodec:
       if residual.numel() != numel: raise ValueError(f"residual shape mismatch: {residual.shape} != {flat.shape}")
     accum = flat + residual
     k = max(1, min(numel, int((1.0 - self.ratio) * numel)))
+    if k >= numel:
+      # all-select fast path: avoid compiling a sort/topk kernel
+      idx = Tensor.arange(numel, dtype="int32").to(accum.device)
+      return idx, accum.realize(), Tensor.zeros_like(accum)
     _, idx = accum.abs().topk(k)
     vals = accum.gather(0, idx).realize()
     mask = Tensor.zeros(numel, dtype=accum.dtype).scatter(0, idx, 1.0)

@@ -170,8 +170,8 @@ the UOp core:
   - `TensorSparseCodec` and `TensorSparseSGD` for tinygrad-native compression/update;
   - `SparseSGD`/`TensorSparseSGD` sparse optimizer paths.
 - `tinygrad/runtime/support/transport.py`
-  - measures MUSA peer-copy and pinned-staging paths;
-  - writes measured links into `TopologyGraph`.
+  - measures raw MUSA peer-copy and pinned-staging paths;
+  - measures all directed GPU pairs into a local `TopologyGraph`.
 - `tinygrad/runtime/support/trainer.py`
   - `SparseTrainingRuntime` with parameter versions and `staleness=1` forward gating.
 
@@ -189,6 +189,7 @@ Current limitations:
   device-pointer exchange still requires MUSA/CUDA MPI validation.
 - The topology planner is static: callers currently provide measured or default link
   bandwidth/latency; automatic link discovery and dynamic feedback are not implemented yet.
+- All-pair MPI link measurement is O(P²) and intended for topology setup, not every iteration.
 - GPU-aware hierarchical merge and MUSA real-hardware validation are pending; local testing uses
   CPU:1/CPU:2 and a simulated 2-node × 2-rank MPI topology.
 - `TensorSparseCodec` uses an exact bitonic top-k, so very large gradients will need a threshold-v

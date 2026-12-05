@@ -43,19 +43,65 @@ def measure_copy(device_src:str, device_dst:str, *, numel:int=1<<20, repeats:int
   bandwidth_gbps = max((numel * 4 * 8.0) / (max(large - small, 1e-9) * 1e6) / 1e9, 1e-9)
   return CopyMeasurement(kind, device_src, device_dst, numel * 4, bandwidth_gbps, latency_us)
 
-def measure_musa_transports(*, numel:int=1<<20, repeats:int=3) -> dict[str, CopyMeasurement]:
-  """Measure MUSA peer copy and pinned staging between MUSA:0 and MUSA:1.
+def _device_ptr(t:Tensor) -> int:
+  buf = t.realize().uop.buffer
+  ptr = buf.get_buf(t.device)
+  return int(ptr.value if hasattr(ptr, "value") else ptr)
 
-  Returns an empty dict when fewer than two MUSA devices are available.
-  """
+def measure_musa_raw_p2p(src:str="MUSA:0", dst:str="MUSA:1", *, numel:int=1<<20, repeats:int=3) -> CopyMeasurement:
+  """Measure muMemcpyPeerAsync directly, without tinygrad graph dispatch."""
+  from tinygrad.runtime.ops_musa import muCtxEnablePeerAccess, muCtxSetCurrent, muMemcpyPeerAsync, muStreamSynchronize
+  src_t = Tensor.ones(numel, dtype="float32", device=src).realize()
+  dst_t = Tensor.empty(numel, dtype="float32", device=dst).realize()
+  src_dev, dst_dev = Device[src], Device[dst]
+  dst_ctx, src_ctx = dst_dev.context, src_dev.context
+  stream = dst_dev.streams[1]
+  dst_ptr, src_ptr = _device_ptr(dst_t), _device_ptr(src_t)
+  # Best-effort peer access setup; duplicate-enabled is harmless for this probe.
+  try:
+    muCtxSetCurrent(src_ctx); muCtxEnablePeerAccess(dst_ctx, 0)
+    muCtxSetCurrent(dst_ctx); muCtxEnablePeerAccess(src_ctx, 0)
+  except Exception: pass
+  muCtxSetCurrent(dst_ctx)
+  def copy(n:int):
+    muMemcpyPeerAsync(dst_ptr, dst_ctx, src_ptr, src_ctx, n * 4, stream)
+    muStreamSynchronize(stream)
+  copy(8); t0 = time.perf_counter()
+  for _ in range(repeats): copy(numel)
+  large = (time.perf_counter() - t0) / repeats
+  t0 = time.perf_counter()
+  for _ in range(repeats): copy(8)
+  small = (time.perf_counter() - t0) / repeats
+  return CopyMeasurement("p2p-raw", src, dst, numel * 4,
+                         max((numel * 4 * 8.0) / (max(large - small, 1e-9) * 1e6) / 1e9, 1e-9),
+                         small * 1e6)
+
+def measure_musa_transports(*, src:str="MUSA:0", dst:str="MUSA:1", numel:int=1<<20,
+                            repeats:int=3, raw_p2p:bool=True) -> dict[str, CopyMeasurement]:
+  """Measure MUSA peer copy and pinned staging between two devices."""
   try:
     if Device["MUSA"].count() < 2: return {}
   except Exception: return {}
-  src, dst = "MUSA:0", "MUSA:1"
-  return {
+  out = {
     "p2p": measure_copy(src, dst, numel=numel, repeats=repeats, kind="p2p"),
     "pinned": measure_copy(src, dst, numel=numel, repeats=repeats, kind="pinned", via_cpu=True),
   }
+  if raw_p2p: out["p2p-raw"] = measure_musa_raw_p2p(src, dst, numel=numel, repeats=repeats)
+  return out
+
+def measure_musa_topology(*, numel:int=1<<16, repeats:int=2) -> "TopologyGraph":
+  """Measure all directed GPU pairs in one process and build a local topology."""
+  from tinygrad.runtime.support.comm import TopologyGraph
+  try: n = Device["MUSA"].count()
+  except Exception: return TopologyGraph(1, 1)
+  topo = TopologyGraph(max(n, 1), max(n, 1))
+  if n < 2: return topo
+  for src in range(n):
+    for dst in range(n):
+      if src == dst: continue
+      ms = measure_musa_transports(src=f"MUSA:{src}", dst=f"MUSA:{dst}", numel=numel, repeats=repeats)
+      write_measurements(topo, ms, src, dst)
+  return topo
 
 def write_measurements(graph, measurements:dict[str, CopyMeasurement], src_rank:int=0, dst_rank:int=1,
                        kind:str|None=None) -> CopyMeasurement:

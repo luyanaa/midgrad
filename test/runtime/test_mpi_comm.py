@@ -64,6 +64,8 @@ if __name__ == "__main__":
       assert link is not None and link.bandwidth_gbps > 0
     measured = comm.measure_ring_links(nbytes=1024, repeats=1)
     assert measured[(comm.rank, (comm.rank+1)%comm.size)].bandwidth_gbps > 0
+    all_links = comm.measure_all_links(nbytes=64, repeats=1)
+    assert len(all_links) == comm.size * (comm.size - 1)
     topo = comm.topology(local_gbps=20, remote_gbps=1)
     plan = topo.plan(128)
     assert plan.est_us > 0
