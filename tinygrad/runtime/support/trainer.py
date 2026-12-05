@@ -18,9 +18,9 @@ class ParamSlot:
   last_forward_iter: int | None = None
 
 class SparseTrainingRuntime:
-  def __init__(self, *, comm=None, lr:float=1e-3, momentum:float=0.0, ratio:float=0.99, staleness:int=1):
+  def __init__(self, *, comm=None, topology=None, plan=None, lr:float=1e-3, momentum:float=0.0, ratio:float=0.99, staleness:int=1):
     if staleness < 0: raise ValueError("staleness must be non-negative")
-    self.comm, self.staleness = comm, staleness
+    self.comm, self.topology, self.plan, self.staleness = comm, topology, plan, staleness
     self.sgd = TensorSparseSGD(lr=lr, momentum=momentum, ratio=ratio)
     self._slots: dict[str, ParamSlot] = {}
     self._cond = threading.Condition()
@@ -56,7 +56,11 @@ class SparseTrainingRuntime:
     slot = self._slots[name]
     idx, vals = self.sgd.compress(name, grad)
     if self.comm is not None:
-      merged = self.comm.sparse_allreduce_device(DeviceSparseGradient(idx, vals, int(slot.param.numel())), average=True)
+      plan = self.plan
+      if plan is None and self.topology is not None:
+        plan = self.topology.plan(int(idx.numel()) * 8)
+      merged = self.comm.sparse_allreduce_device(DeviceSparseGradient(idx, vals, int(slot.param.numel())),
+                                                 average=True, hierarchical=plan.hierarchical if plan is not None else None)
       idx = Tensor(merged.indices.tolist(), dtype=idx.dtype, device=slot.param.device)
       vals = Tensor(merged.values.tolist(), dtype=slot.param.dtype, device=slot.param.device)
     self.sgd.apply(name, slot.param, idx, vals)

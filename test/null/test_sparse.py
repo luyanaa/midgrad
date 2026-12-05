@@ -2,6 +2,7 @@ import unittest
 import numpy as np
 from tinygrad import Tensor
 from tinygrad.runtime.support.sparse import DeviceSparseGradient, SparseGradient, SparseSGD, TensorSparseCodec, TensorSparseSGD, compress_topk, compress_blocks, merge_sparse
+from tinygrad.runtime.support.comm import TopologyGraph
 from tinygrad.runtime.support.trainer import SparseTrainingRuntime
 
 class TestSparseCodec(unittest.TestCase):
@@ -82,6 +83,27 @@ class TestSparseCodec(unittest.TestCase):
     a = SparseGradient(np.array([1], dtype=np.uint32), np.array([-2], dtype=np.float32), 4)
     b = SparseGradient(np.array([1], dtype=np.uint32), np.array([3], dtype=np.float32), 4)
     np.testing.assert_array_equal(merge_sparse([a, b], op="max").values, [3])
+
+class TestTopologyPlanner(unittest.TestCase):
+  def test_prefers_hierarchical_with_slow_remote_links(self):
+    g = TopologyGraph(8, 2)
+    for src in range(8):
+      for dst in range(8):
+        if src == dst: continue
+        same = src//2 == dst//2
+        g.add_link(src, dst, "p2p" if same else "net", 20.0 if same else 1.0, 2.0 if same else 100.0)
+    plan = g.plan(1 << 20)
+    self.assertTrue(plan.hierarchical)
+    self.assertGreater(plan.est_us, 0)
+
+  def test_prefers_flat_when_local_links_are_the_bottleneck(self):
+    g = TopologyGraph(8, 4)
+    for src in range(8):
+      for dst in range(8):
+        if src == dst: continue
+        same = src//4 == dst//4
+        g.add_link(src, dst, "p2p" if same else "net", 1.0 if same else 100.0, 100.0 if same else 2.0)
+    self.assertFalse(g.plan(1 << 20).hierarchical)
 
 class TestSparseTrainingRuntime(unittest.TestCase):
   def test_versions_and_staleness(self):

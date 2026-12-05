@@ -16,6 +16,75 @@ def _mpi_lib():
     except OSError: pass
   raise RuntimeError("no MPI shared library found")
 
+
+@dataclass(frozen=True)
+class Link:
+  src: int
+  dst: int
+  kind: str
+  bandwidth_gbps: float
+  latency_us: float
+  def transfer_us(self, nbytes:int) -> float:
+    return self.latency_us + (nbytes * 8.0) / (self.bandwidth_gbps * 1e9) * 1e6
+
+@dataclass(frozen=True)
+class TransportPlan:
+  name: str
+  kind: str
+  payload_bytes: int
+  est_us: float
+  hops: int
+  links: tuple[Link, ...] = ()
+  @property
+  def hierarchical(self) -> bool: return self.kind == "hier"
+
+class TopologyGraph:
+  """Small measured-link graph used to choose a sparse collective plan.
+
+  This is the lightweight tinygrad-side analogue of ThunderCCL's XML path
+  database: links carry measured bandwidth/latency, and plans are selected by
+  estimated transfer time rather than by rank count alone.
+  """
+  def __init__(self, world_size:int, local_size:int):
+    if world_size <= 0 or local_size <= 0 or world_size % local_size: raise ValueError("invalid world/local size")
+    self.world_size, self.local_size = world_size, local_size
+    self.links: dict[tuple[int, int], Link] = {}
+
+  def add_link(self, src:int, dst:int, kind:str, bandwidth_gbps:float, latency_us:float) -> None:
+    if not (0 <= src < self.world_size and 0 <= dst < self.world_size) or src == dst: raise ValueError("invalid link endpoint")
+    if bandwidth_gbps <= 0 or latency_us < 0: raise ValueError("invalid link performance")
+    self.links[(src, dst)] = Link(src, dst, kind, bandwidth_gbps, latency_us)
+
+  def add_bidirectional(self, src:int, dst:int, kind:str, bandwidth_gbps:float, latency_us:float) -> None:
+    self.add_link(src, dst, kind, bandwidth_gbps, latency_us); self.add_link(dst, src, kind, bandwidth_gbps, latency_us)
+
+  def best_link(self, src:int, dst:int, nbytes:int) -> Link:
+    link = self.links.get((src, dst))
+    if link is not None: return link
+    # Conservative fallback keeps planning usable before measurement completes.
+    return Link(src, dst, "unknown", 1.0, 100.0)
+
+  def plan(self, payload_bytes:int, local_size:int|None=None) -> TransportPlan:
+    if payload_bytes < 0: raise ValueError("payload_bytes must be non-negative")
+    local_size = self.local_size if local_size is None else local_size
+    if local_size <= 0 or self.world_size % local_size: raise ValueError("local_size must divide world_size")
+    n_nodes = self.world_size // local_size
+    ring = [self.best_link(i, (i+1)%self.world_size, payload_bytes) for i in range(self.world_size)]
+    flat_us = sum(l.transfer_us(payload_bytes) for l in ring[:max(0, self.world_size-1)])
+    flat = TransportPlan("flat-ring", "flat", payload_bytes, flat_us, max(0, self.world_size-1), tuple(ring))
+    if n_nodes == 1: return flat
+    local_links, remote_links = [], []
+    for src in range(self.world_size):
+      for dst in range((src//local_size)*local_size, (src//local_size+1)*local_size):
+        if src != dst: local_links.append(self.best_link(src, dst, payload_bytes))
+    leaders = [i*local_size for i in range(n_nodes)]
+    for i, src in enumerate(leaders): remote_links.append(self.best_link(src, leaders[(i+1)%n_nodes], payload_bytes))
+    local_us = sum(l.transfer_us(payload_bytes) for l in local_links[:local_size-1]) if local_links else 0.0
+    remote_us = sum(l.transfer_us(payload_bytes) for l in remote_links[:n_nodes-1]) if remote_links else 0.0
+    hier_us = local_us * 2 + remote_us  # gather + broadcast locally, ring across node leaders
+    hier = TransportPlan("hier-local-ring", "hier", payload_bytes, hier_us, 2*(local_size-1)+max(0, n_nodes-1), tuple(local_links+remote_links))
+    return flat if flat_us <= hier_us else hier
+
 @dataclass
 class MPIComm:
   """Open MPI/MPICH-compatible ctypes transport.
@@ -142,6 +211,18 @@ class MPIComm:
       payloads.append(recv)
       send = recv
     return merge_sparse([SparseGradient.unpack(p) for p in payloads], op=op, average=average)
+
+  def topology(self, *, local_gbps:float=20.0, remote_gbps:float=1.0,
+               local_latency_us:float=2.0, remote_latency_us:float=100.0) -> TopologyGraph:
+    """Build a measured-link graph; callers can overwrite links with benchmarks."""
+    topo = TopologyGraph(self.size, self.local_size)
+    for src in range(self.size):
+      for dst in range(src+1, self.size):
+        same_node = src // self.local_size == dst // self.local_size
+        topo.add_bidirectional(src, dst, "p2p" if same_node else "net",
+                               local_gbps if same_node else remote_gbps,
+                               local_latency_us if same_node else remote_latency_us)
+    return topo
 
   def sparse_allreduce_device(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None):
     """Sparse collective from a device-backed payload.
