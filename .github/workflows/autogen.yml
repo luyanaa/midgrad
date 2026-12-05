@@ -48,6 +48,8 @@ jobs:
         python3 -c "from tinygrad.runtime.autogen import libc, kfd, io_uring, pci, vfio" &
         python3 -c "from tinygrad.runtime.autogen import llvm" &
         python3 -c "from tinygrad.runtime.autogen import webgpu" &
+        python3 -c "from tinygrad.runtime.autogen import vulkan" &
+        python3 extra/gen_capabilities.py &
         python3 -c "from tinygrad.runtime.autogen import kgsl, msm_drm, qcom_dsp" &
         python3 -c "from tinygrad.runtime.autogen import libusb, tcc" &
         python3 -c "from tinygrad.runtime.autogen import mesa" &

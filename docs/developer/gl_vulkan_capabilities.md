@@ -79,7 +79,9 @@ Vulkan: storage_buffer_8bit, storage_buffer_16bit, shader_f16, shader_i8, shader
 - `VkPhysicalDeviceProperties2` (through `VK_KHR_get_physical_device_properties2` on 1.0) for vendor/device IDs,
   driver version, subgroup size, memory budget, etc.
 - `VkPhysicalDeviceFeatures2` with a `pNext` chain for 1.1/1.2/1.3 feature structs. Chain only the structs whose
-  `sType` the instance API version or an enabled/queried extension allows.
+  `sType` the instance API version or an enabled/queried extension allows. The detector needs a features2-capable
+  instance (`VK_KHR_get_physical_device_properties2` or Vulkan 1.1); the backend passes the driver string when it has
+  enabled `VK_KHR_driver_properties`/Vulkan 1.2 properties.
 - Queue-family properties (compute queue, timestamp valid bits, queue count).
 
 ### Normalization and promotion
@@ -96,11 +98,16 @@ Feature("int64", aliases=("GL_ARB_gpu_shader_int64",))
 
 The tables should be **generated** from the Khronos registries rather than copied by hand:
 
-- `vk.xml`: extension `depends`, `promotedto`, `obsoletedby`, feature structs; generate `vulkan_features.py`.
-- `gl.xml`: `<feature>` blocks per version and `<extension>` aliases; generate `gl_features.py`.
+- `vk.xml`: extension `depends`, `promotedto`, `obsoletedby`, feature structs; generate the Vulkan table.
+- `gl.xml`: `<feature>` blocks per version and `<extension>` aliases; validate the GL aliases against it.
 
-The generated tables are pinned with the headers already used by `autogen` (`vulkan_core.h` for Vulkan) and a new
-pinned `gl.xml` fetch. A `REGEN` run regenerates them; CI checks they are up to date.
+`gl.xml` does not carry extension-promotion metadata, so GL core versions stay curated while every alias is
+validated. The generated module is `tinygrad/runtime/autogen/capabilities.py`; `extra/gen_capabilities.py` regenerates
+it from pinned `vk.xml`/`gl.xml` revisions. CI checks the generated file is up to date.
+
+GL features also carry a **minimum GLSL version**. Mesa advertises `GL_ARB_compute_shader` on a GL 4.2 context whose
+compiler still rejects `#version 430`; extension presence alone is not enough. The generated table therefore stores
+`glsl` next to `core`/`aliases`, and normalization checks the reported `GL_SHADING_LANGUAGE_VERSION`.
 
 Representative promotions (verified against the headers, not exhaustive):
 
@@ -119,7 +126,7 @@ Representative promotions (verified against the headers, not exhaustive):
 | `direct_state_access` | 4.5 | `GL_ARB_direct_state_access` |
 | `int64` | — | `GL_ARB_gpu_shader_int64` |
 | `subgroup` | — | `GL_KHR_shader_subgroup` (aliases: `GL_ARB_shader_ballot`, `GL_ARB_shader_group_vote`) |
-| `atomic_float` | — | `GL_ARB_shader_atomic_float` |
+| `atomic_float` | — | `GL_NV_shader_atomic_float` |
 
 | Vulkan feature | Core | Extension |
 |---|---|---|
