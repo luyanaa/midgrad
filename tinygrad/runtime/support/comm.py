@@ -5,7 +5,7 @@ discovery and point-to-point byte transport.  This keeps the transport
 replaceable (peer copy, RDMA, MPI) without depending on a vendor CCL.
 """
 from __future__ import annotations
-import ctypes, ctypes.util
+import ctypes, ctypes.util, struct
 from dataclasses import dataclass
 from typing import Callable
 
@@ -70,6 +70,30 @@ class MPIComm:
     recv_ptr = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(recv)))
     rc = self.lib.MPI_Sendrecv(send_ptr, send.nbytes, self._byte, dst, tag, recv_ptr, recv.nbytes, self._byte, src, tag, self.world, None)
     if rc != 0: raise RuntimeError(f"MPI_Sendrecv failed: {rc}")
+
+  def sendrecv_bytes(self, send:bytes, dst:int, src:int, tag:int=0) -> bytes:
+    """Variable-length sendrecv: a length header followed by the payload."""
+    hdr = bytearray(struct.pack("<Q", len(send)))
+    recv_hdr = bytearray(8)
+    self.sendrecv(memoryview(hdr), memoryview(recv_hdr), dst, src, tag)
+    n = struct.unpack("<Q", recv_hdr)[0]
+    send_body = bytearray(send) if send else bytearray(1)
+    recv_body = bytearray(max(n, 1))
+    self.sendrecv(memoryview(send_body), memoryview(recv_body), dst, src, tag+1)
+    return bytes(recv_body[:n])
+
+  def sparse_allreduce(self, sparse, op:str="sum", average:bool=False, tag:int=300):
+    """Ring exchange of sparse (index, value) payloads, then merge by index."""
+    from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
+    if not isinstance(sparse, SparseGradient): raise TypeError(f"expected SparseGradient, got {type(sparse)}")
+    if self.size == 1: return sparse
+    payloads = [sparse.pack()]
+    send = payloads[0]
+    for step in range(self.size-1):
+      recv = self.sendrecv_bytes(send, (self.rank+1)%self.size, (self.rank-1)%self.size, tag=tag+2*step)
+      payloads.append(recv)
+      send = recv
+    return merge_sparse([SparseGradient.unpack(p) for p in payloads], op=op, average=average)
 
   def allreduce(self, buf:memoryview, op:str|Callable="sum", dtype:str="f") -> None:
     """In-place ring allreduce over a writable contiguous buffer."""
