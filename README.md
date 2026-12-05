@@ -41,13 +41,19 @@ The distributed-training work in this tree is informed by:
   ACM SIGCOMM 2024. [DOI 10.1145/3651890.3672228](https://doi.org/10.1145/3651890.3672228)
   · [paper PDF](https://cs.stanford.edu/~keithw/sigcomm2024/sigcomm24-final168-acmpaginated.pdf)
   · [public implementation](https://github.com/luyanaa/stellatrain)
-- **TCCL**: Eric Zhang, Sage Moore, and Clive Chan. “tccl: extensible collectives library in Triton.”
-  CUDA MODE IRL, September 2024. [code](https://github.com/luyanaa/tccl)
-  · [presentation](https://github.com/luyanaa/tccl/blob/main/presentation.pdf)
-  · TCCL builds on [symm-mem-recipes](https://github.com/yifuwang/symm-mem-recipes).
+- **TCCL (Triton collectives)**: Eric Zhang, Sage Moore, and Clive Chan. “tccl: extensible
+  collectives library in Triton.” CUDA MODE IRL, September 2024.
+  [code](https://github.com/luyanaa/tccl) · [presentation](https://github.com/luyanaa/tccl/blob/main/presentation.pdf)
+  · builds on [symm-mem-recipes](https://github.com/yifuwang/symm-mem-recipes).
+- **ThunderCCL (NCCL-fork TCCL)**: Heehoon Kim, Junyeol Ryu, and Jaejin Lee.
+  “TCCL: Discovering Better Communication Paths for PCIe GPU Clusters.”
+  ASPLOS 2024, pp. 999–1015. [DOI 10.1145/3620666.3651362](https://doi.org/10.1145/3620666.3651362)
 
-TCCL is not a formal paper; it is included because its Triton symmetric-memory collectives and
-blockwise barrier directly inform the device-side design.
+The two projects share the TCCL name but are unrelated: the Triton TCCL is a device-kernel
+collective prototype, while ThunderCCL is an NCCL fork with an offline pathfinder for
+PCIe-dependent clusters. The Triton TCCL has no formal paper; it is included because its
+symmetric-memory collectives and blockwise barrier directly inform the device-side design.
+ThunderCCL informs the topology/path-planning side.
 
 ---
 
