@@ -79,10 +79,10 @@ class CUDAAllocator(Allocator['CUDADevice']):
     if buf.device.split(":")[0] == self.dev.device.split(":")[0]: return BufferStorage(buf._buf)
     if (host:=buf.get_storage().host) is None or host.addr % mmap.PAGESIZE: raise RuntimeError(f"{buf.device} memory is not page aligned host memory")
     check((api:=self.dev.api).cuCtxSetCurrent(self.dev.context))
-    if (status:=api.cuMemHostRegister_v2(host.addr, buf.nbytes, 0)) != cuda.CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED:
+    if (status:=api.cuMemHostRegister_v2(host.addr, buf.nbytes, 0)) != self.dev.host_mem_already_registered:
       check(status) # another device pinned it already
     addr = init_c_var(api.CUdeviceptr, lambda x: check(api.cuMemHostGetDevicePointer_v2(ctypes.byref(x), host.addr, 0))).value
-    return BufferStorage(addr, status == cuda.CUDA_SUCCESS)
+    return BufferStorage(addr, status == 0)
   def _unmap(self, mapping:BufferStorage):
     if mapping.meta: check(self.dev.api.cuMemHostUnregister(unwrap(mapping.host).addr))
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
@@ -90,6 +90,10 @@ class CUDAAllocator(Allocator['CUDADevice']):
 class CUDADevice(Compiled):
   api:Any = cuda
   launch_end = 0 # CU_LAUNCH_PARAM_END
+  allocator_cls = CUDAAllocator
+  stream_flags = cuda.CU_STREAM_NON_BLOCKING
+  host_fn_type = cuda.CUhostFn
+  host_mem_already_registered = cuda.CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED
   renderers = [CUDARenderer, PTXRenderer, NVCCRenderer]
 
   def __init__(self, device:str=""):
@@ -98,12 +102,12 @@ class CUDADevice(Compiled):
     self.cu_device = init_c_var(api.CUdevice, lambda x: check(api.cuDeviceGet(ctypes.byref(x), device_id)))
     self.context = init_c_var(api.CUcontext, lambda x: check(api.cuCtxCreate_v2(ctypes.byref(x), 0, self.cu_device)))
     check(api.cuCtxSetCurrent(self.context))  # unnecessary and harmless on CUDA, necessary on HIP (tested on ROCm 10.1)
-    self.streams = [init_c_var(api.CUstream, lambda x: check(api.cuStreamCreate(ctypes.byref(x), cuda.CU_STREAM_NON_BLOCKING))) for _ in range(2)]
-    super().__init__(device, CUDAAllocator(self), None, arch=self.get_arch(device_id))
+    self.streams = [init_c_var(api.CUstream, lambda x: check(api.cuStreamCreate(ctypes.byref(x), self.stream_flags))) for _ in range(2)]
+    super().__init__(device, self.allocator_cls(self), None, arch=self.get_arch(device_id))
 
     # [ctx, compute stream, copy stream], and the host function that writes a timestamp
     handles = Buffer(HCQ_RUNTIME_DEV.device, 24, initial_value=b"".join(map(bytes, (self.context, *self.streams))))
-    fn = cuda.CUhostFn(lambda slot: ctypes.memmove(slot, struct.pack("Q", time.perf_counter_ns()), 8))
+    fn = self.host_fn_type(lambda slot: ctypes.memmove(slot, struct.pack("Q", time.perf_counter_ns()), 8))
     stamp = Buffer(HCQ_RUNTIME_DEV.device, 8, opaque=BufferStorage(int.from_bytes(bytes(fn), "little"), fn))
     Compiled.link_bufs |= {to_name(self.device, "handles"): handles, to_name(self.device, "stamp"): stamp}
     Compiled.pm_link += PatternMatcher([(UPat(Ops.ALLOC, name="p").store(UPat(Ops.PROGRAM, name="prg")), lambda p, prg, d=self:

@@ -77,10 +77,23 @@ lop = {**{x:unsigned_lop for x in (dtypes.bool,)+dtypes.uints}, **{x:signed_lop 
 
 llvm_intrinsics = {Ops.SQRT: "sqrt", Ops.LOG2: "log2", Ops.EXP2: "exp2"}
 
+def _index_ptr(ctx, x:UOp) -> tuple[str, str]:
+  # typed-pointer LLVM (15 and older) needs the storage pointer cast to the access dtype
+  ptr, base = ctx[x.src[0]], x.src[0]
+  while base.op in (Ops.BITCAST, Ops.CAST) and base.src:
+    base = base.src[0]
+  if base.dtype != x.dtype:
+    cast = f"{ctx[x]}_p"
+    return f"  {cast} = bitcast {ldt(base.dtype, ptr=True)} {ptr} to {ldt(x.dtype, ptr=True)}\n", cast
+  return "", ptr
+
+def _index(ctx, x:UOp) -> str:
+  cast, ptr = _index_ptr(ctx, x)
+  return f"{cast}  {ctx[x]} = getelementptr inbounds {ldt(x.dtype)}, {ldt(x.dtype, ptr=True)} {ptr}, {ldt(x.src[1].dtype)} {ctx[x.src[1]]}"
+
 base_rewrite = PatternMatcher([
   # memory load/store
-  (UPat((Ops.INDEX, Ops.SHRINK), name="x"), lambda ctx,x: None if x.src[0].addrspace in (None, AddrSpace.ALU) else
-   f"  {ctx[x]} = getelementptr inbounds {ldt(x.dtype)}, {ldt(x.dtype, ptr=True)} {ctx[x.src[0]]}, {ldt(x.src[1].dtype)} {ctx[x.src[1]]}"),
+  (UPat((Ops.INDEX, Ops.SHRINK), name="x"), lambda ctx,x: None if x.src[0].addrspace in (None, AddrSpace.ALU) else _index(ctx, x)),
   # register index
   (UPat(Ops.INDEX, src=(UPat.var("buf"), UPat.cvar("c").cast()), name="x"), lambda ctx,buf,c,x:
    f"  {ctx[x]} = extractelement {ldt(buf.dtype, buf.max_numel())} {ctx[buf]}, i32 {c.val}" if buf.addrspace == AddrSpace.ALU else None),
@@ -196,12 +209,12 @@ class LLVMRenderer(Renderer):
         r[u] = f"%{'local' if u.addrspace == AddrSpace.LOCAL else 'reg'}_{str(u.arg.slot)}"
         size = u.max_numel()
         if u.addrspace == AddrSpace.REG:
-          kernel.append(f"  {r[u]} = alloca [{size} x {ldt(u.dtype)}]")
+          kernel.append(f"  {r[u]} = alloca {ldt(u.dtype)}, i32 {size}")
         elif self.has_local:
           local_args.append(f"@{r[u][1:]} = internal unnamed_addr addrspace(3) global [{size} x {ldt(u.dtype)}] undef, align 16")
           kernel.append(f"  {r[u]} = addrspacecast [{size} x {ldt(u.dtype)}] addrspace(3)* @{r[u][1:]} to [{size} x {ldt(u.dtype)}]*")
         else:
-          kernel.append(f"  {r[u]} = alloca [{size} x {ldt(u.dtype)}], align 16")
+          kernel.append(f"  {r[u]} = alloca {ldt(u.dtype)}, i32 {size}, align 16")
       elif u.op is Ops.BINARY: r[u] = f"@bin_{u.key.hex()}"
       elif u.op is Ops.CALL and u.body.op is Ops.PROGRAM:
         call_args = ', '.join(f'{lparam(p)} {r[u.src[p.arg.slot+1]]}' for p in u.body.arg.params)

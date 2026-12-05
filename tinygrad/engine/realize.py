@@ -95,12 +95,22 @@ def _resolve(b:UOp, inputs:tuple[UOp, ...]) -> UOp:
   return inputs[b.arg.slot] if b.op is Ops.PARAM else b
 def _buffer(b:UOp, inputs:tuple[UOp, ...]) -> Buffer: return cast(Buffer, _resolve(b, inputs).buffer)
 
+def _copy_buffers(call:UOp, ctx:ExecContext) -> list[Buffer]:
+  # body is the canonical STORE payload; linked args can have refs prepended. multi-device copies
+  # are unwrapped before exec, so only accept real single-device Buffers here.
+  for args in (call.body.src[:2], get_call_arg_uops(call)[-2:], get_call_arg_uops(call)[:2]):
+    try: bufs = [_buffer(b, ctx.input_uops) for b in args]
+    except (AttributeError, IndexError, KeyError, TypeError): continue
+    if len(bufs) == 2 and all(isinstance(b, Buffer) for b in bufs): return [b.ensure_allocated() for b in bufs]
+  raise RuntimeError(f"cannot resolve copy buffers for {call.render_uir()}")
+
 def exec_copy(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
-  dest, src = [_buffer(b, ctx.input_uops).ensure_allocated() for b in get_call_arg_uops(call)[:2]]
+  dest, src = _copy_buffers(call, ctx)
   if dest.get_storage().host is not None and src.get_storage().host is not None:
     for b in (dest, src): b.allocator.dev.synchronize()
     with cpu_profile(f"{src.device} -> {dest.device}", f"{src.device}:COPY"): dest.host[:] = src.host[:]
-  elif dest._host_mv() is not None: src.allocator._copyout(dest.as_memoryview(allow_zero_copy=True), src._buf)
+  elif (dest_mv:=dest._host_mv()) is not None: src.allocator._copyout(dest_mv, src._buf)
+  elif (src_mv:=src._host_mv()) is not None: dest.allocator._copyin(dest._buf, src_mv)
   else: dest.allocator._copyin(dest._buf, src.as_memoryview(allow_zero_copy=True))
   return []
 

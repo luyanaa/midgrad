@@ -14,8 +14,8 @@ from tinygrad.uop.ops import PatternMatcher
 
 # **************** Device ****************
 
-ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "CL", "CPU", "DSP", "WEBGPU"]
-HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL"))
+ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "MUSA", "CL", "CPU", "DSP", "WEBGPU"]
+HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "MUSA", "NULL", "METAL", "CL"))
 HOST_DEVS = frozenset(("CPU", "PYTHON"))
 UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
 
@@ -236,6 +236,12 @@ class Buffer:
       self.allocator.dev.synchronize()
       if allow_zero_copy: return mv
       with cpu_profile(f"{self.device} -> TINY", f"{self.device}:COPY"): return memoryview(bytearray(mv))
+    # MUSA readback goes straight through the driver; going through the generic NPY copy path
+    # would schedule a CPU host program just to copy into a temporary buffer.
+    if self.device.split(":")[0] == "MUSA":
+      mv = memoryview(bytearray(self.nbytes))
+      self.allocator._copyout(mv, self._buf)
+      return mv
     Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
 

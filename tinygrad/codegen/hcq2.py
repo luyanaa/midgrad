@@ -391,7 +391,12 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
     return f"COPY:{copy_of.get((c.src[1].device, c.src[2].device), 0)}"
 
-  devs = [get_enqueue_devs(c) for c in l.src]
+  def _is_musa_host_copy(c:UOp) -> bool:
+    if c.op is not Ops.CALL or c.body.op is not Ops.STORE: return False
+    devs = [b.device.split(":")[0] for b in c.body.src[:2]]
+    return "MUSA" in devs and any(d in {"CPU", "PYTHON", "NPY"} for d in devs)
+
+  devs = [() if _is_musa_host_copy(c) else get_enqueue_devs(c) for c in l.src]
   srcs:list[UOp] = []
   for hcq, grp in itertools.groupby(zip(l.src, devs), key=lambda e: bool(e[1])):
     run = list(grp)
