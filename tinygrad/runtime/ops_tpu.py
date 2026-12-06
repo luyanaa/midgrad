@@ -1,12 +1,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
-import functools, os, glob
+import functools, os, glob, hashlib
 from tinygrad.device import Compiled, Program, Allocator, BufferStorage
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.stablehlo import StableHLORenderer
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import getenv, DEBUG
+from tinygrad.helpers import getenv, DEBUG, diskcache_get, diskcache_put
 
 # Google TPU backend: tinygrad kernels are lowered to StableHLO (tinygrad/renderer/stablehlo.py)
 # and compiled/executed through the PJRT C API. PJRT is the only supported way to run code on
@@ -172,8 +172,20 @@ class TpuDevice(Compiled):
 
   def compile(self, src:bytes) -> Any:
     if (exe:=self._exe_cache.get(src)) is not None: return exe
-    if DEBUG >= 1: print(f"TPU: compiling StableHLO ({len(src)} bytes)")
-    self._exe_cache[src] = exe = self.client.compile_and_load(src, self.device_list)
+    # XLA TPU compiles are slow (~0.1-1s each). persist the serialized executable across processes;
+    # the key includes the platform version because a portable artifact is not guaranteed across versions.
+    key = {"src": hashlib.sha256(src).hexdigest(), "platform": self.client.platform,
+           "version": str(getattr(self.client, "platform_version", "")), "arch": self.arch}
+    if (blob:=diskcache_get("tpu_executable", key)) is not None:
+      try: exe = self.client.deserialize_executable(blob, self.device_list)
+      except Exception: exe = None
+    if exe is None:
+      if DEBUG >= 1: print(f"TPU: compiling StableHLO ({len(src)} bytes)")
+      exe = self.client.compile_and_load(src, self.device_list)
+      try: diskcache_put("tpu_executable", key, self.client.serialize_executable(exe))
+      except Exception: pass
+    elif DEBUG >= 1: print(f"TPU: loaded compiled StableHLO from disk cache ({len(src)} bytes)")
+    self._exe_cache[src] = exe
     return exe
 
   def synchronize(self, timeout:float|None=None):

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 import math, struct
 from tinygrad.helpers import prod, Target
-from tinygrad.dtype import DType, dtypes
+from tinygrad.dtype import DType, dtypes, least_upper_dtype
 from tinygrad.uop.ops import UOp, Ops, GroupOp, ProgramInfo, KernelInfo
 from tinygrad.renderer import Renderer
 
@@ -106,26 +106,33 @@ class StableHLOEmitter:
   def prod_shape(self, dims:tuple[UOp, ...]) -> int: return prod(self.shape_of(dims))
 
   # ***** constants and broadcasts *****
+  def const_lit(self, val:Any, dt:DType) -> str:
+    # constants live in the target dtype: weakint/weakfloat may hold values wider than the kernel dtype
+    if dtypes.is_bool(dt): return "true" if val else "false"
+    if is_float(dt):
+      f = float(dt.const(val))
+      if math.isnan(f) or math.isinf(f): return "0x" + float_bits(f, dt)
+      lit = repr(f)
+      if "e" in lit:
+        mant, exp = lit.split("e")
+        lit = (mant if "." in mant else mant + ".0") + "e" + exp
+      return lit
+    v = int(dt.const(val))
+    return str(v & ((1 << dt.bitsize) - 1)) if dtypes.is_unsigned(dt) else str(v)
   def const(self, val:Any, dt:DType) -> Val:
     name = self.fresh()
-    if dtypes.is_bool(dt): lit = "true" if val else "false"
-    elif is_float(dt):
-      f = float(val)
-      if math.isnan(f) or math.isinf(f): lit = "0x" + float_bits(f, dt)
-      else: lit = repr(f)
-    else:
-      lit = str(int(val) & ((1 << dt.bitsize) - 1)) if dtypes.is_unsigned(dt) else str(int(val))
-    self.emit(f"{name} = stablehlo.constant dense<{lit}> : tensor<{mlir_dtype(dt)}>")
+    self.emit(f"{name} = stablehlo.constant dense<{self.const_lit(val, dt)}> : tensor<{mlir_dtype(dt)}>")
     return Val(name, dt, ())
   def splat(self, val:Any, dt:DType, shape:tuple[int, ...]) -> str:
     name = self.fresh()
-    lit = "true" if (dtypes.is_bool(dt) and val) else "false" if dtypes.is_bool(dt) else \
-      ("0x" + float_bits(float(val), dt)) if is_float(dt) and not math.isfinite(float(val)) else repr(float(val)) if is_float(dt) else str(int(val))
-    self.emit(f"{name} = stablehlo.constant dense<{lit}> : {self.tstr(dt, shape)}")
+    self.emit(f"{name} = stablehlo.constant dense<{self.const_lit(val, dt)}> : {self.tstr(dt, shape)}")
     return name
   def bcast(self, v:Val, dims:tuple[UOp, ...]) -> Val:
     if v.dims == dims: return v
     assert set(v.dims) <= set(dims), f"cannot broadcast {v.dims} to {dims}"
+    # broadcast_in_dim only inserts dimensions. a pure reorder must be a transpose: XLA miscompiles
+    # a rank>=3 permutation expressed as broadcast_in_dim (rank 2 happens to work).
+    if set(v.dims) == set(dims): return self.permute(v, dims)
     name = self.fresh()
     bd = ", ".join(str(dims.index(d)) for d in v.dims)
     attr = f"array<i64: {bd}>" if bd else "array<i64>"
@@ -209,9 +216,10 @@ class StableHLOEmitter:
     if aff is not None:
       base, strides = aff
       dense = self.dense_order(dims, strides)
-      if dense is not None:
+      # a predicated out-of-bounds load is legal: fall through to the clamped gather when the
+      # affine window does not fit instead of assuming unmasked access
+      if dense is not None and base >= 0 and base + dense[1] <= buf.n:
         order, total = dense
-        assert base >= 0 and base + total <= buf.n, f"affine load out of bounds {base}+{total} > {buf.n}"
         if total == buf.n: src = buf.ssa
         else:
           src = self.fresh()
@@ -273,7 +281,7 @@ class StableHLOEmitter:
     if u.op in self.vals: return self.vals[u]
 
     if u.op is Ops.REDUCE:
-      if u.arg[0] is Ops.ADD and u.src[0].op is Ops.MUL and (dot:=self.try_dot_reduce(u)) is not None:
+      if u.arg[0] is Ops.ADD and (dot:=self.try_dot_reduce(u)) is not None:
         self.vals[u] = dot
         return dot
       v = self.as_val(self.ev(u.src[0]))
@@ -330,7 +338,8 @@ class StableHLOEmitter:
     if u.op in GroupOp.Comparison:
       a = self.as_val(self.ev(u.src[0])); b = self.as_val(self.ev(u.src[1]))
       dims = tuple(sorted(set(a.dims)|set(b.dims), key=lambda d: self.pos[d]))
-      a, b = self.cast(self.bcast(a, dims), self.dtype_of(u.src[0])), self.cast(self.bcast(b, dims), self.dtype_of(u.src[1]))
+      dt = least_upper_dtype(a.dtype, b.dtype)
+      a, b = self.cast(self.bcast(a, dims), dt), self.cast(self.bcast(b, dims), dt)
       cmp = {Ops.CMPLT: "LT", Ops.CMPNE: "NE", Ops.CMPEQ: "EQ"}[u.op]
       name = self.fresh(); t = self.tstr(a.dtype, self.shape_of(dims)); tb = self.tstr(dtypes.bool, self.shape_of(dims))
       self.emit(f'{name} = stablehlo.compare {cmp}, {a.ssa}, {b.ssa}, {cmp_type(a.dtype)} : ({t}, {t}) -> {tb}')
@@ -359,9 +368,12 @@ class StableHLOEmitter:
     axes = [s for s in u.src[1:] if s.op is Ops.RANGE]
     if len(axes) != 1: return None
     k = axes[0]
+    # mixed precision (e.g. bf16 matmul) is cast(mul(bf16, bf16)) -> f32 reduce: dot in the operand dtype
     mul = u.src[0]
+    while mul.op is Ops.CAST: mul = mul.src[0]
+    if mul.op is not Ops.MUL: return None
     a, b = self.as_val(self.ev(mul.src[0])), self.as_val(self.ev(mul.src[1]))
-    if a.dtype != b.dtype or a.dtype != self.dtype_of(u) or not is_float(a.dtype): return None
+    if a.dtype != b.dtype or not is_float(a.dtype): return None
     if k not in a.dims or k not in b.dims: return None
     # operands stay in the order the loads produced (buffer layout). dot_general takes explicit dims,
     # so no transposes are needed around the matmul: XLA folds the layouts into the convolution.
@@ -380,7 +392,8 @@ class StableHLOEmitter:
               f'{self.tstr(a.dtype, self.shape_of(res_dims))}')
     all_dims = tuple(sorted(set(a.dims)|set(b.dims), key=lambda d: self.pos[d]))
     out_dims = tuple(d for d in all_dims if d is not k)
-    return self.permute(Val(name, a.dtype, res_dims), out_dims)
+    res = self.permute(Val(name, a.dtype, res_dims), out_dims)
+    return self.cast(res, self.dtype_of(u))
 
   # ***** ALU *****
   def binop(self, op:str, a:Val, b:Val) -> Val:
@@ -490,7 +503,7 @@ class StableHLOEmitter:
         if base == 0 and total == n and all(strides.get(d, 0) != 0 for d in dims):
           # full dense write: this value is the new buffer, no scatter
           if order != list(dims):
-            perm = tuple(order.index(d) for d in dims)
+            perm = tuple(dims.index(d) for d in order)
             name = self.fresh()
             self.emit(f'{name} = "stablehlo.transpose"({val.ssa}) {{permutation = array<i64: {", ".join(map(str, perm))}>}} : '
                       f'({self.tstr(dt, self.shape_of(dims))}) -> {self.tstr(dt, tuple(self.extent[d] for d in order))}')

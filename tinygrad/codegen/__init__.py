@@ -3,7 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored
+from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored, to_tuple
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
@@ -697,6 +697,9 @@ pm_copy_from_store = PatternMatcher([
 def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src:UOp):
   """MOPS(BUFFER) → SHRINK when movement ops collapse to a contiguous range. ctx is (views mapped to their slot, storage the function writes)"""
   if not all_int(c.shape): return None
+  # TPU/PJRT buffers have no device-side pointer views: keep the movement so the kernel reads/writes
+  # the base buffer at an offset instead of getting an offset argument the runtime cannot bind
+  if any(isinstance(d, str) and d.startswith("TPU") for d in to_tuple(c.device)): return None
   # storage this function writes is never read through a view: a view is a separate arg, the writes are not ordered with it
   if ctx is not None and c.op is not Ops.STORE and src.storage_base in ctx[1]: return None
   buf = src.base

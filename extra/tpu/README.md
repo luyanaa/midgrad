@@ -60,27 +60,51 @@ The TPU memory planner exclusion in `tinygrad/codegen/memory.py` is required: PJ
 have no device-side pointer views, so the arena packing that CL/WEBGPU also disable would
 turn every kernel argument into an offset view.
 
-## Verified on Colab TPU v5e1
+## Coverage
 
-Correctness on the full StableHLO path (CPU PJRT, compared with the CPU backend, exact match
-unless noted): add, matmul, batched matmul, A.T@B / A@B.T / A.T@B.T, sum/max/mean/var, softmax,
-exp/log/pow, transpose, pad, shrink, cat, stack, flip, where, cast, int div/mod, shift, conv2d,
-threefry RNG, and a 20-step SGD training loop.
+`extra/tpu/coverage_tpu.py` is a 77-case op/dtype matrix (unary/binary/reduce/movement,
+matmul variants, conv, softmax/layernorm, indexing, assignment, RNG, backward, f16/bf16/i8/u8/
+i64/bool). Each case runs on TPU and on a reference device and compares values.
 
-On a real TPU v5e1: add, matmul, batched matmul, conv2d, softmax and the matmul benchmark below
-were verified end to end.
+- CPU PJRT, reference CPU: **77/77 pass** (`TPU_PLATFORM=cpu`).
+- Real TPU v5e1, reference PYTHON (the TPU image has no clang, so the native CPU backend
+  cannot compile): **74 pass, 1 skip, 0 fail** on the 75 cases present at run time. The skip
+  is a PYTHON-reference bitcast semantics difference, not a TPU failure. The two later
+  f16/bf16 matmul cases were validated on CPU-PJRT; bf16 matmul was also verified on the TPU
+  (35.4 TFLOPS through `TinyJit`).
 
-Matmul performance, f32, 5 warm iterations (`extra/tpu/bench_tpu.py`):
+Selected `test/runtime` suites on the single-device backend: 168 pass, 5 skip, 7 xfail.
+The remaining failures are out of scope for this backend, not op misexecution:
 
-| N | tinygrad, precompiled LINEAR replay | JAX jit | tinygrad via `Tensor.realize` |
-| --- | --- | --- | --- |
-| 512 | 1.3 TFLOPS (0.20 ms) | 1.6 TFLOPS | 0.2 TFLOPS (1.22 ms) |
-| 1024 | 10.2 TFLOPS (0.21 ms) | 11.2 TFLOPS | 1.8 TFLOPS (1.18 ms) |
-| 2048 | 43.2 TFLOPS (0.40 ms) | 59.2 TFLOPS | 12.8 TFLOPS (1.41 ms) |
+- multi-device tests (`TPU:1`, sharding/allreduce) - the prototype is single-chip;
+- `test_symbolic_partial_store` - symbolic store extents need dynamic shapes;
+- `test_range_movement.py` custom-kernel IR tests - `Tensor.custom_kernel` passes
+  hand-written UOps, including kernels whose `INDEX` base is a movement of a PARAM;
+- `GlobalCounters.global_mem` assertions - the runtime does not populate those counters;
+- tests that import torch (not installed on the TPU image).
 
-The device path is within ~15-30% of JAX. `Tensor.realize` adds ~1 ms of host-side graph
-export/link/dispatch per call, which dominates small kernels; use tinygrad's capturing/JIT
-path (or batch kernels) for latency-sensitive TPU work.
+## Performance
+
+Matmul, f32, 5 warm iterations on TPU v5e1:
+
+| N | plain `Tensor.realize` | `TinyJit` replay | precompiled LINEAR replay | JAX jit |
+| --- | --- | --- | --- | --- |
+| 512 | 1.20 ms / 0.2 TFLOPS | 0.33 ms / 0.8 | 0.205 ms / 1.3 | 0.16 ms / 1.6 |
+| 1024 | 1.26 ms / 1.8 | 0.35 ms / 6.1 | 0.208 ms / 10.3 | 0.18 ms / 11.2 |
+| 2048 | 1.39 ms / 12.8 | 0.48 ms / 35.5 | 0.380 ms / 45.2 | 0.29 ms / 59.2 |
+
+`Tensor.realize` spends ~1 ms/call in tinygrad's host-side export/link/dispatch, which
+dominates small kernels. `TinyJit` captures the same program and replays the linked LINEAR:
+at 2048 it removes ~0.9 ms and raises the user-facing rate from 12.8 to 35.5 TFLOPS. bf16
+2048 through `TinyJit` is 0.486 ms / 35.4 TFLOPS (mixed-precision `cast(mul(bf16,bf16)) ->
+f32 reduce` is detected as a bf16 `dot_general`; before that fix it fell back to an
+elementwise reduce at 1.3 TFLOPS).
+
+The remaining device-side gap is the flat 1-D parameter shape. A direct 2-D-parameter dot
+reaches 68.2 TFLOPS at 2048 while a 1-D parameter plus `reshape` reaches 48.6; tinygrad's
+scheduled kernel params are `(numel,)`, so this is the next optimization (preserve the
+logical buffer shape through `BufferSpec`, and let the emitter declare the 2-D parameter).
+The unused output parameter costs <2%.
 
 TPU f32 dot is bf16-precision by default: max abs error vs float64 on 1024x1024 random
 matmul is 0.104, exactly the same as `jax.jit` f32 (XLA does not use full f32 MXU). Tests
@@ -88,20 +112,26 @@ with tight f32 tolerances will fail on TPU; compare against a TPU reference or u
 aware tolerances. `precision_config` can be added to `dot_general` later to trade speed for
 accuracy.
 
+Compiled XLA executables are persisted with `Client.serialize_executable` and keyed by a
+hash of the StableHLO, platform version and arch, so a fresh process does not recompile
+every kernel. `CACHELEVEL=0` disables the disk cache.
+
 ## Limitations (current prototype)
 
-- Static shapes only. Symbolic `RANGE` bounds are rejected; use fixed shapes or bucket.
-- No non-zero buffer-view arguments. Views with offset 0 work (`.assign` to a full buffer);
-  offset views raise. The memory planner is disabled for TPU, which removes the usual arena
-  views, but explicit sliced views still need an offset parameter.
+- Static shapes only. Symbolic `RANGE` bounds and symbolic partial stores are rejected; use
+  fixed shapes or bucket.
+- The compiler does not create offset view arguments for TPU: `contiguous_mops_to_view` keeps
+  the movement so kernels read/write the base buffer with an offset, and the memory planner
+  does not pack buffers into an arena. A handle that still arrives with a non-zero offset
+  (constructed outside the scheduler) is rejected.
 - Kernel parameters must have the buffer's dtype. Reinterpreting a buffer inside a kernel
   (`bitcast` view) is rejected; do the bitcast as a separate tinygrad op instead.
 - Single device (`TPU:0`). Multi-chip TPU (v3-8, v5e-8, etc.) needs PJRT multi-device
   executables and `ALLREDUCE` lowering to collectives.
 - One XLA compile per distinct kernel shape at first execution (~0.1-0.9 s for matmul on
-  v5e1); compiled executables are cached in-process only. A persistent cache via
-  `Client.serialize_executable` / `deserialize_executable` is the next obvious win.
-- `Ops.IF`, `Ops.STACK`, `Ops.BARRIER` and nested `CALL`s in a kernel are not lowered.
+  v5e1); the serialized executable is cached on disk after that.
+- `Ops.IF`, `Ops.STACK`, `Ops.BARRIER`, nested `CALL`s and `Tensor.custom_kernel` bodies are
+  not lowered.
 - fp8/f64 are excluded from the renderer's supported dtypes.
 
 ## Files
@@ -112,6 +142,7 @@ accuracy.
 - `tinygrad/codegen/__init__.py`: `lower_sink` hook before linearization.
 - `tinygrad/renderer/__init__.py`: `TinyELF` carries `slots`/`outs` for functional runtimes.
 - `tinygrad/codegen/memory.py`: TPU excluded from arena planning.
+- `extra/tpu/coverage_tpu.py`: op/dtype matrix and reference comparison.
 - `tinygrad/device.py`, `tinygrad/uop/ops.py`, `tinygrad/engine/realize.py`: `BufferSpec.dtype`
   propagation.
 
@@ -121,6 +152,10 @@ accuracy.
 # off-TPU, CPU PJRT plugin
 TPU_PLATFORM=cpu DEV=TPU PARALLEL=0 python -c "from tinygrad import Tensor; print((Tensor.ones(8,8)@Tensor.ones(8,8)).numpy())"
 
+# coverage matrix (CPU PJRT, no TPU needed)
+TPU_PLATFORM=cpu DEV=TPU python extra/tpu/coverage_tpu.py
+
 # on a TPU VM
+DEV=TPU python extra/tpu/coverage_tpu.py --ref PYTHON
 DEV=TPU python extra/tpu/bench_tpu.py
 ```
