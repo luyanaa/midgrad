@@ -108,8 +108,8 @@ optional torch/safetensors dependencies that are not present in this environment
 
 The texel/float failures are the documented fragment-tier limits: non-flat store indices, reading and writing the same
 buffer in one kernel, and bool/8/16-bit memory. They are expected capability failures rather than context or dispatch
-failures. The `test/runtime/test_dtype_alu.py` suite is skipped on the local fragment tiers and is covered by the Mesa
-compute/image tiers.
+failures. The `test/runtime/test_dtype_alu.py` suite is skipped on the local fragment tiers; on the Mesa tiers it is
+`50 passed, 15 skipped, 16 subtests passed` for both compute and image.
 
 Fixes found during this coverage pass:
 - GL target archives now use `x` width/group-count separators instead of `:`; exported targets no longer fail
