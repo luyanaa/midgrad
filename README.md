@@ -174,6 +174,8 @@ the UOp core:
   - `MUSAPeerCopier` executes raw `muMemcpyPeerAsync` copies;
   - `execute_p2p_plan` runs an explicit P2P plan with that copier;
   - `MusaP2PTransport` maps runtime IPC handles for cross-process sparse P2P;
+  - device-native D2D staging for `DeviceSparseGradient` (indices/values copied directly into the
+    runtime IPC buffer), with host packing fallback;
   - measures raw MUSA peer-copy and pinned-staging paths;
   - measures all directed GPU pairs into a local `TopologyGraph`.
 - `tinygrad/runtime/support/trainer.py`
@@ -189,15 +191,14 @@ python -m pytest test/device/musa/test_musa_comm.py test/device/musa/test_musa_m
 
 Current limitations:
 
-- The sparse MPI transport uses pinned host staging rather than zero-copy GPU-aware MPI. Direct
-  device-pointer exchange still requires MUSA/CUDA MPI validation.
+- Cross-process MUSA P2P now does device-native D2D staging for sparse indices/values; the merge
+  remains on the host. Zero-copy GPU-aware MPI and device-side merge are still pending.
 - The topology planner is static: callers currently provide measured or default link
   bandwidth/latency; automatic link discovery and dynamic feedback are not implemented yet.
 - All-pair MPI link measurement is O(P²) and intended for topology setup, not every iteration.
 - Two-GPU MUSA validation covers direct peer copy, pinned staging, all-pair planning, and
-  cross-process runtime IPC P2P for the 2-rank sparse runtime. The sparse payload is still packed
-  through host memory and merged on the host; multi-node MUSA and hierarchical MUSA merge remain
-  pending.
+  cross-process runtime IPC P2P for the 2-rank sparse runtime. Sparse payloads are merged on the
+  host; multi-node MUSA and hierarchical MUSA merge remain pending.
 - `TensorSparseCodec` uses an exact bitonic top-k, so very large gradients will need a threshold-v
   or custom CPU/UOp kernel.
 

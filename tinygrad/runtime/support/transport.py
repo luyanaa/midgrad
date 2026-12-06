@@ -45,7 +45,7 @@ def measure_copy(device_src:str, device_dst:str, *, numel:int=1<<20, repeats:int
   return CopyMeasurement(kind, device_src, device_dst, numel * 4, bandwidth_gbps, latency_us)
 
 def _device_ptr(t:Tensor) -> int:
-  buf = t.realize().uop.buffer
+  buf = t._buffer()
   ptr = buf.get_buf(t.device)
   return int(ptr.value if hasattr(ptr, "value") else ptr)
 
@@ -187,6 +187,7 @@ class MusaP2PTransport:
     self.lib.musaIpcCloseMemHandle.argtypes=[ctypes.c_void_p]; self.lib.musaIpcCloseMemHandle.restype=ctypes.c_int
     self.cur = int(self.device.split(":")[-1])
     self._src = None; self._src_n = 0; self._src_handle = None
+    self._device_d2d_ok = True
     self._peers: dict[int, dict] = {}
     self.lib.musaSetDevice(self.cur)
 
@@ -208,6 +209,9 @@ class MusaP2PTransport:
   def _h2d(self, ptr, data:bytes) -> None:
     buf = self.ctypes.create_string_buffer(data)
     if (rc:=self.lib.musaMemcpy(ptr, buf, len(data), 1)) != 0: raise RuntimeError(f"musa H2D failed: {rc}")
+
+  def _d2d(self, dst, src, n:int) -> None:
+    if (rc:=self.lib.musaMemcpy(dst, src, n, 3)) != 0: raise RuntimeError(f"musa D2D failed: {rc}")
 
   def _d2h(self, data:bytearray, ptr) -> None:
     buf = self.ctypes.create_string_buffer(len(data))
@@ -249,17 +253,14 @@ class MusaP2PTransport:
     self._peers.clear()
     if self._src is not None: self.lib.musaFree(self._src); self._src = None; self._src_n = 0; self._src_handle = None
 
-  def allreduce(self, sparse, op:str="sum", average:bool=False):
+  def _exchange(self, wire:bytes) -> list[bytes]:
     import pickle
-    from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
-    if self.comm.size == 1: return sparse.to_host()
-    payload = (sparse.to_host() if hasattr(sparse, "to_host") else sparse).pack()
     self._set(self.cur)
-    src, src_handle = self._ensure_src(len(payload))
-    self._h2d(src, payload)
-    meta = pickle.dumps((src_handle, len(payload), self.comm.rank))
+    src, src_handle = self._ensure_src(len(wire))
+    self._h2d(src, wire)
+    meta = pickle.dumps((src_handle, len(wire), self.comm.rank))
     metas = [pickle.loads(x) for x in self.comm._gather_payloads(meta, list(range(self.comm.size)), tag=1500)]
-    received = [payload]
+    received = [wire]
     for hb, n, peer in metas:
       if peer == self.comm.rank: continue
       ent = self._ensure_peer(peer, hb, n)
@@ -267,4 +268,46 @@ class MusaP2PTransport:
         raise RuntimeError(f"musaMemcpyPeerAsync failed: {rc}")
       if (rc:=self.lib.musaStreamSynchronize(ent["stream"])) != 0: raise RuntimeError(f"musaStreamSynchronize failed: {rc}")
       out = bytearray(n); self._d2h(out, ent["dst"]); received.append(bytes(out))
-    return merge_sparse([SparseGradient.unpack(x) for x in received], op=op, average=average)
+    return received
+
+  def _allreduce_device(self, sparse, op:str, average:bool):
+    from tinygrad.runtime.support import sparse as sp
+    idx = sparse.indices.clone().contiguous().realize(); vals = sparse.values.clone().contiguous().realize()
+    count, numel = int(idx.numel()), int(sparse.numel)
+    flags = (sp._FLAG_IDX16 if idx.dtype.itemsize == 2 else 0) | (sp._FLAG_VAL16 if vals.dtype.itemsize == 2 else 0)
+    hdr = sp._HEADER.pack(flags, 0, count, numel)
+    idx_bytes, val_bytes = count * idx.dtype.itemsize, count * vals.dtype.itemsize
+    total = len(hdr) + idx_bytes + val_bytes
+    self._set(self.cur); src, _ = self._ensure_src(total)
+    self._h2d(src, hdr)
+    if self._device_d2d_ok:
+      try:
+        self._d2d(self.ctypes.c_void_p(src.value + len(hdr)), _device_ptr(idx), idx_bytes)
+        self._d2d(self.ctypes.c_void_p(src.value + len(hdr) + idx_bytes), _device_ptr(vals), val_bytes)
+      except Exception:
+        self._device_d2d_ok = False
+    if not self._device_d2d_ok: return self._allreduce_host(sparse.to_host(), op, average)
+    # The source handle is stable for the cached runtime buffer; exchange metadata and peer-copy it.
+    handle = self._src_handle
+    import pickle
+    meta = pickle.dumps((handle, total, self.comm.rank))
+    metas = [pickle.loads(x) for x in self.comm._gather_payloads(meta, list(range(self.comm.size)), tag=1500)]
+    received = [sparse.to_host()]
+    for hb, n, peer in metas:
+      if peer == self.comm.rank: continue
+      ent = self._ensure_peer(peer, hb, n)
+      if (rc:=self.lib.musaMemcpyPeerAsync(ent["dst"], self.cur, ent["remote"], peer, n, ent["stream"])) != 0:
+        raise RuntimeError(f"musaMemcpyPeerAsync failed: {rc}")
+      if (rc:=self.lib.musaStreamSynchronize(ent["stream"])) != 0: raise RuntimeError(f"musaStreamSynchronize failed: {rc}")
+      out = bytearray(n); self._d2h(out, ent["dst"]); received.append(sp.SparseGradient.unpack(out))
+    return sp.merge_sparse(received, op=op, average=average)
+
+  def _allreduce_host(self, sparse, op:str, average:bool):
+    from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
+    payload = (sparse.to_host() if hasattr(sparse, "to_host") else sparse).pack()
+    return merge_sparse([SparseGradient.unpack(x) for x in self._exchange(payload)], op=op, average=average)
+
+  def allreduce(self, sparse, op:str="sum", average:bool=False):
+    if self.comm.size == 1: return sparse.to_host() if hasattr(sparse, "to_host") else sparse
+    if hasattr(sparse, "indices") and hasattr(sparse, "values"): return self._allreduce_device(sparse, op, average)
+    return self._allreduce_host(sparse, op, average)

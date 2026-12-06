@@ -39,6 +39,7 @@ if __name__ == "__main__":
     rt.step("w", Tensor(np.full(16, float(comm.rank+1), dtype=np.float32), device=dev).realize())
     assert rt.version("w") == 2
     assert abs(param[0].item() - (-1.5)) < 1e-5, (comm.rank, param[0].item())
+    assert comm._musa_p2p_transport._device_d2d_ok, "device-native D2D should be active on S4000"
     links = comm.measure_ring_links(nbytes=1 << 20, repeats=2)
     assert links[(comm.rank, (comm.rank+1)%comm.size)].bandwidth_gbps > 0
     comm.barrier()
