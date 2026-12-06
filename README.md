@@ -164,18 +164,20 @@ the UOp core:
   - hierarchical sparse allreduce: merge local ranks first, ring node leaders, then broadcast;
   - one-shot and explicit P2P sparse exchange modes;
   - `TopologyGraph`/`TransportPlan` with `measure_link`/`measure_ring_links`;
-  - `DeviceSparseGradient` pinned-staging path for device-resident payloads.
+  - `DeviceSparseGradient` device-resident path, with pinned-staging fallback.
 - `tinygrad/runtime/support/sparse.py`
   - top-k and cache-line block compression with residual compensation;
   - NumPy codec used by host-side tests;
   - `TensorSparseCodec` and `TensorSparseSGD` for tinygrad-native compression/update;
-  - `SparseSGD`/`TensorSparseSGD` sparse optimizer paths.
+  - `SparseSGD`/`TensorSparseSGD` sparse optimizer paths;
+  - `merge_sparse_device` with a MUSA atomic scatter-add kernel for dense-bounded sums and a
+    segmented sort path for larger index spaces.
 - `tinygrad/runtime/support/transport.py`
   - `MUSAPeerCopier` executes raw `muMemcpyPeerAsync` copies;
   - `execute_p2p_plan` runs an explicit P2P plan with that copier;
   - `MusaP2PTransport` maps runtime IPC handles for cross-process sparse P2P;
-  - device-native D2D staging for `DeviceSparseGradient` (indices/values copied directly into the
-    runtime IPC buffer), with host packing fallback;
+  - device-native D2D staging and on-device merge for `DeviceSparseGradient`; indices/values stay
+    on the MUSA device, with host packing fallback;
   - measures raw MUSA peer-copy and pinned-staging paths;
   - measures all directed GPU pairs into a local `TopologyGraph`.
 - `tinygrad/runtime/support/trainer.py`
@@ -191,14 +193,18 @@ python -m pytest test/device/musa/test_musa_comm.py test/device/musa/test_musa_m
 
 Current limitations:
 
-- Cross-process MUSA P2P now does device-native D2D staging for sparse indices/values; the merge
-  remains on the host. Zero-copy GPU-aware MPI and device-side merge are still pending.
+- Cross-process MUSA P2P now does device-native D2D staging and on-device merge for sparse
+  indices/values. Sums with `numel <= 1<<24` use an atomic scatter-add kernel and only return a
+  dense-bounded sparse view; larger index spaces use the segmented path, which synchronizes one
+  scalar unique-count to allocate the result shape. Zero-copy GPU-aware MPI is still pending.
 - The topology planner is static: callers currently provide measured or default link
   bandwidth/latency; automatic link discovery and dynamic feedback are not implemented yet.
 - All-pair MPI link measurement is O(P²) and intended for topology setup, not every iteration.
 - Two-GPU MUSA validation covers direct peer copy, pinned staging, all-pair planning, and
-  cross-process runtime IPC P2P for the 2-rank sparse runtime. Sparse payloads are merged on the
-  host; multi-node MUSA and hierarchical MUSA merge remain pending.
+  cross-process runtime IPC P2P for the 2-rank sparse runtime. Device merge covers the atomic
+  dense-bounded path and the segmented path; multi-node MUSA and hierarchical MUSA merge remain
+  pending. On 2x MTT S4000, 2M sparse indices/rank merged in about 0.018 s/step versus about
+  0.20 s/step for pinned-host merge.
 - `TensorSparseCodec` uses an exact bitonic top-k, so very large gradients will need a threshold-v
   or custom CPU/UOp kernel.
 

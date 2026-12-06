@@ -357,8 +357,8 @@ class MPIComm:
   def sparse_allreduce_device(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None, mode:str|None=None):
     """Sparse collective from a device-backed payload.
 
-    The payload uses pinned host staging on the current backend and can be
-    switched to direct device pointers once a GPU-aware MPI is verified.
+    The MUSA P2P path keeps the payload device-resident and merges on-device.
+    Other backends use pinned host staging until GPU-aware MPI is verified.
     """
     from tinygrad.runtime.support.sparse import DeviceSparseGradient
     if not isinstance(sparse, DeviceSparseGradient): raise TypeError(f"expected DeviceSparseGradient, got {type(sparse)}")

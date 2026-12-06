@@ -164,8 +164,9 @@ class MusaP2PTransport:
 
   Each rank stages its wire payload in a runtime-owned device buffer, exports
   the IPC handle, then imported peer buffers are copied with
-  musaMemcpyPeerAsync into local runtime buffers.  Host merge still happens
-  after D2H, but the inter-process transfer is direct.
+  musaMemcpyPeerAsync into local runtime buffers.  Device-backed payloads are
+  copied into local tinygrad buffers and merged on the device; host packing is
+  retained as a fallback for older hardware or unsupported D2D paths.
   """
   _RUNTIME = os.path.join(os.getenv("MUSA_HOME", "/usr/local/musa"), "lib", "libmusart.so")
 
@@ -271,6 +272,7 @@ class MusaP2PTransport:
     return received
 
   def _allreduce_device(self, sparse, op:str, average:bool):
+    from tinygrad import Tensor
     from tinygrad.runtime.support import sparse as sp
     idx = sparse.indices.clone().contiguous().realize(); vals = sparse.values.clone().contiguous().realize()
     count, numel = int(idx.numel()), int(sparse.numel)
@@ -280,27 +282,36 @@ class MusaP2PTransport:
     total = len(hdr) + idx_bytes + val_bytes
     self._set(self.cur); src, _ = self._ensure_src(total)
     self._h2d(src, hdr)
-    if self._device_d2d_ok:
-      try:
-        self._d2d(self.ctypes.c_void_p(src.value + len(hdr)), _device_ptr(idx), idx_bytes)
-        self._d2d(self.ctypes.c_void_p(src.value + len(hdr) + idx_bytes), _device_ptr(vals), val_bytes)
-      except Exception:
-        self._device_d2d_ok = False
+    try:
+      self._d2d(self.ctypes.c_void_p(src.value + len(hdr)), _device_ptr(idx), idx_bytes)
+      self._d2d(self.ctypes.c_void_p(src.value + len(hdr) + idx_bytes), _device_ptr(vals), val_bytes)
+    except Exception:
+      self._device_d2d_ok = False
     if not self._device_d2d_ok: return self._allreduce_host(sparse.to_host(), op, average)
     # The source handle is stable for the cached runtime buffer; exchange metadata and peer-copy it.
     handle = self._src_handle
     import pickle
-    meta = pickle.dumps((handle, total, self.comm.rank))
+    meta = pickle.dumps((handle, total, self.comm.rank, count, numel, flags))
     metas = [pickle.loads(x) for x in self.comm._gather_payloads(meta, list(range(self.comm.size)), tag=1500)]
-    received = [sparse.to_host()]
-    for hb, n, peer in metas:
+    grads = [sparse]
+    for hb, n, peer, peer_count, peer_numel, peer_flags in metas:
       if peer == self.comm.rank: continue
       ent = self._ensure_peer(peer, hb, n)
       if (rc:=self.lib.musaMemcpyPeerAsync(ent["dst"], self.cur, ent["remote"], peer, n, ent["stream"])) != 0:
         raise RuntimeError(f"musaMemcpyPeerAsync failed: {rc}")
       if (rc:=self.lib.musaStreamSynchronize(ent["stream"])) != 0: raise RuntimeError(f"musaStreamSynchronize failed: {rc}")
-      out = bytearray(n); self._d2h(out, ent["dst"]); received.append(sp.SparseGradient.unpack(out))
-    return sp.merge_sparse(received, op=op, average=average)
+      idx_dt = "uint16" if peer_flags & sp._FLAG_IDX16 else "uint32"
+      val_dt = "float16" if peer_flags & sp._FLAG_VAL16 else "float32"
+      idx_t = Tensor.empty(peer_count, dtype=idx_dt, device=sparse.device).realize()
+      val_t = Tensor.empty(peer_count, dtype=val_dt, device=sparse.device).realize()
+      idx_off, idx_n = sp._HEADER.size, peer_count * idx_t.dtype.itemsize
+      val_off, val_n = idx_off + idx_n, peer_count * val_t.dtype.itemsize
+      self._d2d(_device_ptr(idx_t), self.ctypes.c_void_p(ent["dst"].value + idx_off), idx_n)
+      self._d2d(_device_ptr(val_t), self.ctypes.c_void_p(ent["dst"].value + val_off), val_n)
+      grads.append(sp.DeviceSparseGradient(idx_t, val_t, peer_numel))
+    # All ranks finish reading peer source buffers before any rank reuses its staging buffer.
+    self.comm.barrier()
+    return sp.merge_sparse_device(grads, op=op, average=average)
 
   def _allreduce_host(self, sparse, op:str, average:bool):
     from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
@@ -308,6 +319,6 @@ class MusaP2PTransport:
     return merge_sparse([SparseGradient.unpack(x) for x in self._exchange(payload)], op=op, average=average)
 
   def allreduce(self, sparse, op:str="sum", average:bool=False):
-    if self.comm.size == 1: return sparse.to_host() if hasattr(sparse, "to_host") else sparse
+    if self.comm.size == 1: return sparse
     if hasattr(sparse, "indices") and hasattr(sparse, "values"): return self._allreduce_device(sparse, op, average)
     return self._allreduce_host(sparse, op, average)

@@ -12,6 +12,7 @@ import numpy as np
 _FLAG_IDX16 = 0x01
 _FLAG_VAL16 = 0x02
 _HEADER = struct.Struct("<BBQQ")  # flags, reserved, count, numel
+DENSE_MERGE_MAX = 1 << 24
 _IDX32 = np.dtype("<u4")
 _IDX16 = np.dtype("<u2")
 _VAL32 = np.dtype("<f4")
@@ -148,6 +149,93 @@ def merge_sparse(grads:list[SparseGradient], op:str="sum", average:bool=False) -
   else: raise ValueError(f"unknown sparse merge op {op!r}")
   return SparseGradient(uniq, out, numel)
 
+
+def _use_dense_merge(numel:int, op:str) -> bool:
+  return op == "sum" and numel <= DENSE_MERGE_MAX
+
+
+def _dense_merge_musa(idx, vals, numel:int, count:int, average:bool, divisor:int):
+  """Atomic scatter-add into a dense buffer, compiled as a MUSA source kernel.
+
+  This is the fast path for sparse payloads whose numel fits the dense merge
+  bound; the kernel does one atomicAdd per input entry and never stages the
+  payload on the host.
+  """
+  from tinygrad import Tensor, Device
+  from tinygrad.uop.ops import UOp, KernelInfo, Ops
+  from tinygrad.runtime.support.compiler_musa import MTRTCCompiler
+  threads = 256
+  grid = (count + threads - 1) // threads
+  src = f"""
+#include <musa_runtime.h>
+extern "C" __global__ void sparse_atomic_merge(float* __restrict__ out, const int* __restrict__ idx, const float* __restrict__ vals) {{
+  int i = blockIdx.x * {threads} + threadIdx.x;
+  if (i < {count}) atomicAdd(&out[idx[i]], vals[i]);
+}}
+"""
+  arch = Device[idx.device].renderer.target.arch
+  lib = MTRTCCompiler(arch, f"sparse_atomic_merge_{count}").compile_cached(src)
+  def fxn(out:UOp, idxv:UOp, valsv:UOp) -> UOp:
+    sink = UOp.sink(UOp.special(grid, "gidx0"), UOp.special(threads, "lidx0"), out, idxv, valsv,
+                    arg=KernelInfo(name="sparse_atomic_merge"))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+  out = Tensor.zeros(numel, dtype="float32", device=idx.device).custom_kernel(idx, vals, fxn=fxn)[0]
+  if average: out = out / divisor
+  return DeviceSparseGradient(Tensor.arange(numel, dtype="int32").to(idx.device), out, numel)
+
+def _merge_sparse_device(grads:list["DeviceSparseGradient"], op:str="sum", average:bool=False) -> "DeviceSparseGradient":
+  """Merge device-backed sparse gradients without a payload round trip.
+
+  Dense-bounded sums use scatter-add (a MUSA atomic source kernel on device,
+  or a tinygrad scatter on CPU).  The general path sorts by index and performs
+  a segmented scatter-reduce; only a scalar unique-count is synchronized to
+  choose the result's static shape.  Indices and values never leave the device.
+  """
+  from tinygrad import Tensor
+  if not grads: raise ValueError("need at least one sparse gradient")
+  numel, device = grads[0].numel, grads[0].device
+  if any(g.numel != numel for g in grads): raise ValueError(f"device sparse gradients must share numel: {numel} vs {[g.numel for g in grads]}")
+  if op not in ("sum", "max", "min"): raise ValueError(f"unknown sparse merge op {op!r}")
+  idxs, vals = [g.indices.cast("int32") for g in grads], [g.values.cast("float32") for g in grads]
+  idx = (idxs[0] if len(idxs) == 1 else Tensor.cat(*idxs)).contiguous().realize()
+  vals = (vals[0] if len(vals) == 1 else Tensor.cat(*vals)).contiguous().realize()
+  total = int(idx.numel())
+  if total == 0: return DeviceSparseGradient(Tensor.empty(0, dtype="int32", device=device), Tensor.empty(0, dtype="float32", device=device), numel)
+  if _use_dense_merge(numel, op):
+    if str(device).startswith("MUSA"): return _dense_merge_musa(idx, vals, numel, total, average, len(grads))
+    dense = Tensor.zeros(numel, dtype="float32", device=device).scatter_reduce(0, idx, vals, "sum", include_self=True)
+    if average: dense = dense / len(grads)
+    return DeviceSparseGradient(Tensor.arange(numel, dtype="int32").to(device), dense, numel)
+  sidx, order = idx.sort()
+  svals = vals.gather(0, order)
+  starts = Tensor([1], dtype="bool", device=device).cat(sidx[1:] != sidx[:-1])
+  seg = starts.cast("int32").cumsum(0) - 1
+  count = int(seg[-1].item()) + 1  # scalar control sync only; no payload leaves the device
+  uniq = Tensor.zeros(count, dtype="int32", device=device).scatter(0, seg, sidx)
+  if op == "sum":
+    out = Tensor.zeros(count, dtype="float32", device=device).scatter_reduce(0, seg, svals, "sum", include_self=True)
+    if average: out = out / len(grads)
+  elif op == "max":
+    out = Tensor.full((count,), float("-inf"), dtype="float32", device=device).scatter_reduce(0, seg, svals, "amax", include_self=True)
+  else:
+    out = Tensor.full((count,), float("inf"), dtype="float32", device=device).scatter_reduce(0, seg, svals, "amin", include_self=True)
+  return DeviceSparseGradient(uniq, out, numel)
+
+def merge_sparse_device(grads:list["DeviceSparseGradient"], op:str="sum", average:bool=False) -> "DeviceSparseGradient":
+  """Public device merge entry point.
+
+  The segmented path builds a large sort/scatter graph.  Keep lowering in the
+  parent process: multiprocessing pickling of that graph can exceed Python's
+  recursion limit under MPI.
+  """
+  from tinygrad import Context
+  # Keep lowering in the parent: multiprocessing pickling of the scatter/sort graph can exceed
+  # Python's recursion limit under MPI.  Result kernels are cached after the first step.
+  with Context(PARALLEL=0):
+    out = _merge_sparse_device(grads, op=op, average=average)
+    out.indices.realize(); out.values.realize()
+    return out
+
 class SparseSGD:
   """Stateful sparse SGD with residual compensation.
 
@@ -254,9 +342,8 @@ class DeviceSparseGradient:
   """Sparse payload backed by tinygrad Tensors.
 
   Selection/scatter stay on the device.  `pack()` uses the backend's pinned
-  host staging (`Tensor.data()`), so MPI fallback does not allocate a NumPy
-  array or copy element-by-element; a GPU-aware transport can consume the
-  device buffers directly when the MPI library supports it.
+  host staging (`Tensor.data()`) for the generic fallback; the MUSA runtime
+  transport consumes the device buffers directly and merges them on-device.
   """
   def __init__(self, indices, values, numel:int):
     from tinygrad import Tensor
@@ -265,7 +352,7 @@ class DeviceSparseGradient:
     self.indices, self.values, self.numel = indices, values, int(numel)
 
   @property
-  def device(self) -> str: return self.indices.device
+  def device(self) -> str: return self.indices.realize().device or self.values.realize().device
 
   @classmethod
   def from_sparse(cls, sparse:SparseGradient, device:str) -> "DeviceSparseGradient":

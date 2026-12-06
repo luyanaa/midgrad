@@ -1,7 +1,8 @@
 import unittest
 import numpy as np
 from tinygrad import Tensor
-from tinygrad.runtime.support.sparse import DeviceSparseGradient, SparseGradient, SparseSGD, TensorSparseCodec, TensorSparseSGD, compress_topk, compress_blocks, merge_sparse
+from tinygrad.runtime.support.sparse import (DeviceSparseGradient, SparseGradient, SparseSGD, TensorSparseCodec, TensorSparseSGD,
+                                            compress_topk, compress_blocks, merge_sparse, merge_sparse_device)
 from tinygrad.runtime.support.comm import TopologyGraph
 from tinygrad.runtime.support.trainer import SparseTrainingRuntime
 
@@ -157,6 +158,20 @@ class TestTensorSparseCodec(unittest.TestCase):
     np.testing.assert_array_equal(host.indices, [2, 7])
     np.testing.assert_array_equal(host.values, [1.5, -2.0])
     self.assertEqual(host.numel, 100)
+
+  def test_merge_sparse_device_dense_and_segmented(self):
+    a = DeviceSparseGradient(Tensor([0, 2, 5], dtype="int32"), Tensor([1.0, 2.0, 3.0]), 8)
+    b = DeviceSparseGradient(Tensor([2, 5, 7], dtype="int32"), Tensor([4.0, 5.0, 6.0]), 8)
+    merged = merge_sparse_device([a, b], average=True)
+    dense = np.zeros(8, dtype=np.float32)
+    dense[merged.indices.numpy()] = merged.values.numpy()
+    np.testing.assert_allclose(dense, [0.5, 0, 3, 0, 0, 4, 0, 3])
+    # Force the segmented path: numel is above the dense-merge bound, indices are not.
+    a, b = (DeviceSparseGradient(Tensor([0, 2, 5], dtype="int32"), Tensor([1.0, 2.0, 3.0]), 20_000_000),
+            DeviceSparseGradient(Tensor([2, 5, 7], dtype="int32"), Tensor([4.0, 5.0, 6.0]), 20_000_000))
+    merged = merge_sparse_device([a, b])
+    np.testing.assert_array_equal(merged.indices.numpy(), [0, 2, 5, 7])
+    np.testing.assert_array_equal(merged.values.numpy(), [1, 6, 8, 6])
 
   def test_tensor_sparse_sgd_momentum(self):
     sgd = TensorSparseSGD(lr=0.1, momentum=0.9, ratio=0.0)

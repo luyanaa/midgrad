@@ -64,8 +64,11 @@ class SparseTrainingRuntime:
         merged = self.comm.sparse_allreduce_musa_p2p(dev_sparse, average=True)
       else:
         merged = self.comm.sparse_allreduce_device(dev_sparse, average=True, mode=plan.kind if plan is not None else None)
-      idx = Tensor(merged.indices.tolist(), dtype=idx.dtype, device=slot.param.device)
-      vals = Tensor(merged.values.tolist(), dtype=slot.param.dtype, device=slot.param.device)
+      if isinstance(merged, DeviceSparseGradient):
+        idx, vals = merged.indices.cast(idx.dtype), merged.values.cast(slot.param.dtype)
+      else:
+        idx = Tensor(merged.indices.tolist(), dtype=idx.dtype, device=slot.param.device)
+        vals = Tensor(merged.values.tolist(), dtype=slot.param.dtype, device=slot.param.device)
     self.sgd.apply(name, slot.param, idx, vals)
     with self._cond:
       slot.version += 1
