@@ -109,7 +109,7 @@ class VulkanRenderer(CStyleLanguage):
     self.feats = {p for p in parts[1:] if "=" not in p and p}
     for p in parts[1:]:
       if p.startswith("wg="):
-        try: self.local_max = tuple(int(x) for x in p[3:].split(":"))
+        try: self.local_max = tuple(int(x) for x in p[3:].replace("x", ":").split(":"))
         except ValueError: pass
       if p.startswith("smem="):
         try: self.shared_max = int(p[5:])

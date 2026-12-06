@@ -173,6 +173,8 @@ class GLContext:
     self.glUniform1ui = optfn("glUniform1ui", None, ctypes.c_int, ctypes.c_uint)
     self.glUniform1f = fn("glUniform1f", None, ctypes.c_int, ctypes.c_float)
     self.glUniform1d = optfn("glUniform1d", None, ctypes.c_int, ctypes.c_double)
+    self.glUniform1i64ARB = opt_none("glUniform1i64ARB", None, ctypes.c_int, ctypes.c_int64)
+    self.glUniform1ui64ARB = opt_none("glUniform1ui64ARB", None, ctypes.c_int, ctypes.c_uint64)
     self.glUniform3i = fn("glUniform3i", None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
     self.glUniform3ui = optfn("glUniform3ui", None, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
     self.glGenBuffers = fn("glGenBuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
@@ -292,12 +294,12 @@ class GLContext:
   def arch(self) -> str:
     if self.tier == "compute":
       feats = ["compute"] + (["i64"] if self.has_int64 else []) + (["f64"] if self.has_fp64 else [])
-      return f"gl,{self.version[0]}.{self.version[1]},{','.join(feats)},wg={':'.join(map(str, self.max_wg))},smem={self.max_smem},gcount={':'.join(map(str, self.max_wg_count))}"
+      return f"gl,{self.version[0]}.{self.version[1]},{','.join(feats)},wg={'x'.join(map(str, self.max_wg))},smem={self.max_smem},gcount={'x'.join(map(str, self.max_wg_count))}"
     if self.tier == "image":
       feats = ["image"] + (["i64"] if self.has_int64 else []) + (["f64"] if self.has_fp64 else [])
-      return f"gl,{self.version[0]}.{self.version[1]},{','.join(feats)},wg=1:1:1,smem=0,texmax={self.max_texture_size},imgs={self.max_image_units},tw={self.tex_width}"
+      return f"gl,{self.version[0]}.{self.version[1]},{','.join(feats)},wg=1x1x1,smem=0,texmax={self.max_texture_size},imgs={self.max_image_units},tw={self.tex_width}"
     token = "texel" if self.tier == "texel" else "float21"
-    return f"gl,{self.version[0]}.{self.version[1]},{token},wg=1:1:1,smem=0,texmax={self.max_texture_size},tw={self.tex_width}"
+    return f"gl,{self.version[0]}.{self.version[1]},{token},wg=1x1x1,smem=0,texmax={self.max_texture_size},tw={self.tex_width}"
 
 _CTX: GLContext|None = None
 def gl_context() -> GLContext:
@@ -324,8 +326,10 @@ class GLAllocator(Allocator['GLDevice']):
     ctx, dev, size = self.dev.ctx, self.dev, max(size, 1)
     if dev.tier == "compute":
       b = ctypes.c_uint(); ctx.glGenBuffers(1, ctypes.byref(b)); ctx.glBindBuffer(GL_SHADER_STORAGE_BUFFER, b.value)
-      ctx.glBufferData(GL_SHADER_STORAGE_BUFFER, size, None, GL_DYNAMIC_DRAW)
-      check_gl(ctx); return BufferStorage(GLBuffer("ssbo", b.value, 0, size))
+      # narrow dtypes use 32-bit atomic read-modify-write; the backing SSBO must contain the whole word
+      alloc_size = (size + 3) // 4 * 4
+      ctx.glBufferData(GL_SHADER_STORAGE_BUFFER, alloc_size, None, GL_DYNAMIC_DRAW)
+      check_gl(ctx); return BufferStorage(GLBuffer("ssbo", b.value, 0, alloc_size))
     t = ctypes.c_uint(); ctx.glGenTextures(1, ctypes.byref(t)); ctx.glBindTexture(GL_TEXTURE_2D, t.value)
     if dev.tier == "float":
       n, width = (size + 3) // 4, ctx.tex_width
@@ -470,10 +474,18 @@ class GLProgram(Program['GLDevice']):
       if a is AddrSpace.ALU:
         loc = self.loc[("alu", i)]
         if dt == dtypes.bool: ctx.glUniform1i(loc, int(bool(args[i])))
-        elif dt in (dtypes.int8, dtypes.int16, dtypes.int32): ctx.glUniform1i(loc, int(args[i]))
+        elif dt in (dtypes.int8, dtypes.int16, dtypes.int32):
+          if os.environ.get("GL_UNIFORM_DEBUG"): print("uniform", dt, loc, args[i])
+          ctx.glUniform1i(loc, int(args[i]))
         elif dt in (dtypes.uint8, dtypes.uint16, dtypes.uint32): ctx.glUniform1ui(loc, int(args[i]))
         elif dt == dtypes.float: ctx.glUniform1f(loc, float(args[i]))
         elif dt == dtypes.float64: ctx.glUniform1d(loc, float(args[i]))
+        elif dt == dtypes.int64:
+          if ctx.glUniform1i64ARB is None: raise RuntimeError("int64 uniforms need GL_ARB_gpu_shader_int64")
+          ctx.glUniform1i64ARB(loc, int(args[i]))
+        elif dt == dtypes.uint64:
+          if ctx.glUniform1ui64ARB is None: raise RuntimeError("uint64 uniforms need GL_ARB_gpu_shader_int64")
+          ctx.glUniform1ui64ARB(loc, int(args[i]))
         else: raise RuntimeError(f"can't pass {dt} as a GL uniform")
       else:
         b:GLBuffer = args[i]

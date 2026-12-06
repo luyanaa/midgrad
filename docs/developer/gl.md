@@ -91,3 +91,37 @@ Measured locally on the Apple A18 Pro (GL 4.1, texel tier):
 (4096 reached ~0.94 ms for the 1M add in one run), but increased the 512 matmul time in the same sweep; 1024 is the
 balanced default and remains overridable for specific workloads. The remaining texel ceiling is the fragment-shader
 execution model: one invocation per output word, no local workgroups, and a flat store index requirement.
+
+## Coverage matrix
+
+Coverage was checked with the local Apple GL 4.1 context, and with Mesa GL 4.2/4.5 on the Linux test machine for the
+tiers the Apple context cannot create. The shared runtime subset is the 12 files around arange/assign/buffer/call/
+const-folding/export/function/jit/pickle/setitem/tensor-variable/symbolic-ops; the full `test/runtime` collection needs
+optional torch/safetensors dependencies that are not present in this environment.
+
+| tier | environment | `test_tiny.py` + `test/device/gl` | shared runtime subset | example |
+|---|---|---:|---:|---|
+| compute | llvmpipe GL 4.5 (`LIBGL_ALWAYS_SOFTWARE=1 GL_TIER=compute`) | 25 passed, 3 skipped | 410 passed, 0 failed, 23 skipped, 9 xfailed | `beautiful_mnist.py STEPS=1` passed |
+| image | hasvk GL 4.2 (`DEV=GL`) | 25 passed, 3 skipped | 408 passed, 0 failed, 25 skipped, 9 xfailed | `beautiful_mnist.py STEPS=1` passed |
+| texel | Apple GL 4.1 | 21 passed, 7 skipped | 228 passed, 204 failed, 25 skipped, 9 xfailed | `beautiful_mnist.py` fails at the flat-store check |
+| float | Apple GL 2.1 | 18 passed, 10 skipped | 151 passed, 283 failed, 25 skipped, 9 xfailed | not suitable (float32-only) |
+
+The texel/float failures are the documented fragment-tier limits: non-flat store indices, reading and writing the same
+buffer in one kernel, and bool/8/16-bit memory. They are expected capability failures rather than context or dispatch
+failures. The `test/runtime/test_dtype_alu.py` suite is skipped on the local fragment tiers and is covered by the Mesa
+compute/image tiers.
+
+Fixes found during this coverage pass:
+- GL target archives now use `x` width/group-count separators instead of `:`; exported targets no longer fail
+  `Target.parse` with "too many ':'".
+- GL compute SSBO allocations round the backing size up to a 32-bit word, fixing 8/16-bit atomic stores for buffers
+  whose length is not a multiple of four.
+- GL compute now passes int64/uint64 scalars through `glUniform1i64ARB`/`glUniform1ui64ARB` when available.
+- Per-texture FBO caching covers texel/float output and avoids per-dispatch attachment/check overhead.
+
+Remaining coverage limits:
+- The full `test/runtime` collection is blocked by missing optional dependencies (torch CUBLAS and safetensors), not
+  by GL.
+- Native Apple OpenGL 4.1 cannot create compute or image tier contexts; those paths are covered on Mesa.
+- Fragment tiers cannot cover arbitrary scatter/multi-dimensional store kernels; those tests should be considered
+  unsupported rather than missing tests in the fragment path.
