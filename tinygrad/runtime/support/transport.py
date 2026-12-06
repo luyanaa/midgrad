@@ -49,6 +49,30 @@ def _device_ptr(t:Tensor) -> int:
   ptr = buf.get_buf(t.device)
   return int(ptr.value if hasattr(ptr, "value") else ptr)
 
+class MUSAPeerCopier:
+  """Direct muMemcpyPeerAsync copy between two live device Tensors."""
+  def __init__(self, src:str, dst:str):
+    self.src, self.dst = src, dst
+    self.src_dev, self.dst_dev = Device[src], Device[dst]
+    self.stream = self.dst_dev.streams[1]
+    try:
+      from tinygrad.runtime.ops_musa import muCtxEnablePeerAccess, muCtxSetCurrent
+      muCtxSetCurrent(self.src_dev.context); muCtxEnablePeerAccess(self.dst_dev.context, 0)
+      muCtxSetCurrent(self.dst_dev.context); muCtxEnablePeerAccess(self.src_dev.context, 0)
+    except Exception: pass
+
+  def copy(self, src_t:Tensor, dst_t:Tensor) -> Tensor:
+    from tinygrad.runtime.ops_musa import muCtxSetCurrent, muMemcpyPeerAsync, muStreamSynchronize
+    with Context(ALLOW_DEVICE_USAGE=1):
+      src_t, dst_t = src_t.realize(), dst_t.realize()
+      nbytes = src_t.numel() * src_t.dtype.itemsize
+      if dst_t.numel() * dst_t.dtype.itemsize != nbytes: raise ValueError("peer copy size mismatch")
+      muCtxSetCurrent(self.dst_dev.context)
+      rc = muMemcpyPeerAsync(_device_ptr(dst_t), self.dst_dev.context, _device_ptr(src_t), self.src_dev.context, nbytes, self.stream)
+      if rc != 0: raise RuntimeError(f"muMemcpyPeerAsync failed: {rc}")
+      muStreamSynchronize(self.stream)
+      return dst_t
+
 def measure_musa_raw_p2p(src:str="MUSA:0", dst:str="MUSA:1", *, numel:int=1<<20, repeats:int=3) -> CopyMeasurement:
   """Measure muMemcpyPeerAsync directly, without tinygrad graph dispatch."""
   from tinygrad.runtime.ops_musa import muCtxEnablePeerAccess, muCtxSetCurrent, muMemcpyPeerAsync, muStreamSynchronize
@@ -78,6 +102,19 @@ def measure_musa_raw_p2p(src:str="MUSA:0", dst:str="MUSA:1", *, numel:int=1<<20,
                            max((numel * 4 * 8.0) / max(large, 1e-9) / 1e9, 1e-9),
                            small * 1e6)
 
+def measure_musa_direct_p2p(*, src:str="MUSA:0", dst:str="MUSA:1", numel:int=1<<20, repeats:int=3) -> CopyMeasurement:
+  copier = MUSAPeerCopier(src, dst)
+  with Context(ALLOW_DEVICE_USAGE=1):
+    src_t = Tensor.ones(numel, dtype="float32", device=src).realize()
+    dst_t = Tensor.empty(numel, dtype="float32", device=dst).realize()
+    def run(n:int) -> float:
+      t0 = time.perf_counter()
+      for _ in range(repeats): copier.copy(src_t, dst_t)
+      return (time.perf_counter() - t0) / repeats
+    large, small = run(numel), run(8)
+  return CopyMeasurement("p2p-direct", src, dst, numel * 4,
+                         max((numel * 4 * 8.0) / max(large, 1e-9) / 1e9, 1e-9), small * 1e6)
+
 def measure_musa_transports(*, src:str="MUSA:0", dst:str="MUSA:1", numel:int=1<<20,
                             repeats:int=3, raw_p2p:bool=True) -> dict[str, CopyMeasurement]:
   """Measure MUSA peer copy and pinned staging between two devices."""
@@ -88,7 +125,9 @@ def measure_musa_transports(*, src:str="MUSA:0", dst:str="MUSA:1", numel:int=1<<
     "p2p": measure_copy(src, dst, numel=numel, repeats=repeats, kind="p2p"),
     "pinned": measure_copy(src, dst, numel=numel, repeats=repeats, kind="pinned", via_cpu=True),
   }
-  if raw_p2p: out["p2p-raw"] = measure_musa_raw_p2p(src, dst, numel=numel, repeats=repeats)
+  if raw_p2p:
+    out["p2p-raw"] = measure_musa_raw_p2p(src, dst, numel=numel, repeats=repeats)
+    out["p2p-direct"] = measure_musa_direct_p2p(src=src, dst=dst, numel=numel, repeats=repeats)
   return out
 
 def measure_musa_topology(*, numel:int=1<<16, repeats:int=2) -> "TopologyGraph":
@@ -114,3 +153,8 @@ def write_measurements(graph, measurements:dict[str, CopyMeasurement], src_rank:
   m = measurements[kind]
   graph.add_link(src_rank, dst_rank, m.kind, m.bandwidth_gbps, m.latency_us)
   return m
+
+def execute_p2p_plan(plan, src:Tensor, dst:Tensor) -> Tensor:
+  """Execute an explicit P2P plan with a direct raw peer copy."""
+  if plan.kind not in ("p2p", "p2p-ring"): raise ValueError(f"plan kind {plan.kind!r} is not P2P")
+  return MUSAPeerCopier(src.device, dst.device).copy(src, dst)
