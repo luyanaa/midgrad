@@ -128,6 +128,12 @@ def merge_sparse(grads:list[SparseGradient], op:str="sum", average:bool=False) -
   if any(g.numel != numel for g in grads): raise ValueError("cannot merge sparse gradients with different numel")
   idx = np.concatenate([g.indices for g in grads]).astype(np.uint32, copy=False)
   vals = np.concatenate([g.values for g in grads]).astype(np.float32, copy=False)
+  if op == "sum" and numel <= max(1 << 20, 4 * idx.size):
+    # Dense bincount beats unique+add.at when the union is a large fraction of numel.
+    dense = np.bincount(idx.astype(np.intp, copy=False), weights=vals, minlength=numel).astype(np.float32, copy=False)
+    if average: dense /= len(grads)
+    nz = np.flatnonzero(dense).astype(np.uint32)
+    return SparseGradient(nz, dense[nz], numel)
   uniq, inverse = np.unique(idx, return_inverse=True)
   if op == "sum":
     out = np.zeros((uniq.size,), dtype=np.float32)
