@@ -146,9 +146,10 @@ TPU kernels are lowered to StableHLO and compiled/executed through the PJRT C AP
 `TPU_PLATFORM=cpu DEV=TPU` runs the same StableHLO path on the CPU PJRT plugin, so it can be
 developed and tested without a TPU.
 
-MUSA support is functional for the single-device backend. The Mp22 tensor-core path is currently
-disabled on MTT S4000 because the installed `mtrtc`/LLVM toolchain cannot select the required
-`ffmma` intrinsic; see `tinygrad/renderer/musa.py` for the guard.
+MUSA support is functional, including two-device peer copy/pinned-staging probes and a 2-rank
+sparse training smoke test on MTT S4000. The Mp22 tensor-core path is currently disabled because
+the installed `mtrtc`/LLVM toolchain cannot select the required `ffmma` intrinsic; see
+`tinygrad/renderer/musa.py` for the guard.
 
 ## Multi-device and distributed training
 
@@ -190,8 +191,8 @@ Current limitations:
 - The topology planner is static: callers currently provide measured or default link
   bandwidth/latency; automatic link discovery and dynamic feedback are not implemented yet.
 - All-pair MPI link measurement is O(P²) and intended for topology setup, not every iteration.
-- GPU-aware hierarchical merge and MUSA real-hardware validation are pending; local testing uses
-  CPU:1/CPU:2 and a simulated 2-node × 2-rank MPI topology.
+- Two-GPU MUSA validation covers peer copy, pinned staging, and a 2-rank sparse runtime smoke test.
+  Multi-node MUSA, zero-copy GPU-aware MPI, and hierarchical MUSA merge remain pending.
 - `TensorSparseCodec` uses an exact bitonic top-k, so very large gradients will need a threshold-v
   or custom CPU/UOp kernel.
 

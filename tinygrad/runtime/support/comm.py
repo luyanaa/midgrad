@@ -237,7 +237,7 @@ class MPIComm:
       for _ in range(repeats): self.sendrecv(memoryview(send[:size]), memoryview(recv[:size]), peer, peer, tag=tag)
       return (time.perf_counter() - t) / repeats * 1e6
     small_us, large_us = run(8, 700 + src * self.size + dst), run(nbytes, 800 + src * self.size + dst)
-    bandwidth_gbps = max((nbytes * 8.0) / (max(large_us - small_us, 1e-9) * 1e6) / 1e9, 1e-6)
+    bandwidth_gbps = max((nbytes * 8.0) / max(large_us, 1e-9) / 1e3, 1e-6)
     kind = "p2p" if src // self.local_size == dst // self.local_size else "net"
     return Link(src, dst, kind, bandwidth_gbps, small_us)
 
@@ -252,7 +252,7 @@ class MPIComm:
       for _ in range(repeats): self.sendrecv(memoryview(send[:size]), memoryview(recv[:size]), next_rank, prev_rank, tag=tag)
       return (time.perf_counter() - t) / repeats * 1e6
     small_us, large_us = run(8, 900), run(nbytes, 901)
-    bandwidth_gbps = max((nbytes * 8.0) / (max(large_us - small_us, 1e-9) * 1e6) / 1e9, 1e-6)
+    bandwidth_gbps = max((nbytes * 8.0) / max(large_us, 1e-9) / 1e3, 1e-6)
     kind = "p2p" if self.rank // self.local_size == next_rank // self.local_size else "net"
     return {(self.rank, next_rank): Link(self.rank, next_rank, kind, bandwidth_gbps, small_us)}
 

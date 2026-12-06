@@ -132,9 +132,13 @@ def _copy_op(ctx:str, dst:UOp, src:UOp, nbytes:int) -> tuple:
   if _is_host(dst.device) and not _is_host(src.device): return (muMemcpyDtoHAsync, dst.getaddr(ctx), src.getaddr(ctx), nbytes, None)
   if _is_host(src.device) and not _is_host(dst.device): return (muMemcpyHtoDAsync, dst.getaddr(ctx), src.getaddr(ctx), nbytes, None)
   if dst.device != src.device:
-    dst_dev, src_dev = Device[dst.device], Device[src.device]
-    dst_ctx = UOp.const(dst_dev.context.value if hasattr(dst_dev.context, "value") else dst_dev.context, dtypes.uint64)
-    src_ctx = UOp.const(src_dev.context.value if hasattr(src_dev.context, "value") else src_dev.context, dtypes.uint64)
+    # peer copies legitimately reference two device contexts; Tensor.compile enters
+    # ALLOW_DEVICE_USAGE=0 while lowering this copy, so opt back in for this lookup.
+    from tinygrad.helpers import Context
+    with Context(ALLOW_DEVICE_USAGE=1):
+      dst_dev, src_dev = Device[dst.device], Device[src.device]
+      dst_ctx = UOp.const(dst_dev.context.value if hasattr(dst_dev.context, "value") else dst_dev.context, dtypes.uint64)
+      src_ctx = UOp.const(src_dev.context.value if hasattr(src_dev.context, "value") else src_dev.context, dtypes.uint64)
     return (muMemcpyPeerAsync, dst.getaddr(dst.device), dst_ctx, src.getaddr(src.device), src_ctx, nbytes, None)
   return (muMemcpyAsync, dst.getaddr(ctx), src.getaddr(ctx), nbytes, None)
 
