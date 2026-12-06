@@ -59,8 +59,11 @@ class SparseTrainingRuntime:
       plan = self.plan
       if plan is None and self.topology is not None:
         plan = self.topology.plan(int(idx.numel()) * 8)
-      merged = self.comm.sparse_allreduce_device(DeviceSparseGradient(idx, vals, int(slot.param.numel())),
-                                                 average=True, mode=plan.kind if plan is not None else None)
+      dev_sparse = DeviceSparseGradient(idx, vals, int(slot.param.numel()))
+      if plan is not None and plan.kind in ("p2p", "p2p-ring") and str(slot.param.device).startswith("MUSA"):
+        merged = self.comm.sparse_allreduce_musa_p2p(dev_sparse, average=True)
+      else:
+        merged = self.comm.sparse_allreduce_device(dev_sparse, average=True, mode=plan.kind if plan is not None else None)
       idx = Tensor(merged.indices.tolist(), dtype=idx.dtype, device=slot.param.device)
       vals = Tensor(merged.values.tolist(), dtype=slot.param.dtype, device=slot.param.device)
     self.sgd.apply(name, slot.param, idx, vals)

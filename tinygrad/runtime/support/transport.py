@@ -6,7 +6,7 @@ that can be inserted into TopologyGraph.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-import time
+import os, time
 from tinygrad import Context, Device, Tensor
 from tinygrad.runtime.support.comm import Link
 
@@ -158,3 +158,113 @@ def execute_p2p_plan(plan, src:Tensor, dst:Tensor) -> Tensor:
   """Execute an explicit P2P plan with a direct raw peer copy."""
   if plan.kind not in ("p2p", "p2p-ring"): raise ValueError(f"plan kind {plan.kind!r} is not P2P")
   return MUSAPeerCopier(src.device, dst.device).copy(src, dst)
+
+class MusaP2PTransport:
+  """Cross-process sparse transport using MUSA runtime IPC + peer copies.
+
+  Each rank stages its wire payload in a runtime-owned device buffer, exports
+  the IPC handle, then imported peer buffers are copied with
+  musaMemcpyPeerAsync into local runtime buffers.  Host merge still happens
+  after D2H, but the inter-process transfer is direct.
+  """
+  _RUNTIME = os.path.join(os.getenv("MUSA_HOME", "/usr/local/musa"), "lib", "libmusart.so")
+
+  def __init__(self, comm, device:str|None=None):
+    import ctypes
+    self.ctypes, self.comm = ctypes, comm
+    self.device = device or f"MUSA:{comm.rank}"
+    self.lib = ctypes.CDLL(self._RUNTIME)
+    self.lib.musaSetDevice.argtypes=[ctypes.c_int]; self.lib.musaSetDevice.restype=ctypes.c_int
+    self.lib.musaMalloc.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_size_t]; self.lib.musaMalloc.restype=ctypes.c_int
+    self.lib.musaFree.argtypes=[ctypes.c_void_p]; self.lib.musaFree.restype=ctypes.c_int
+    self.lib.musaMemcpy.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int]; self.lib.musaMemcpy.restype=ctypes.c_int
+    self.lib.musaMemcpyPeerAsync.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_void_p,ctypes.c_int,ctypes.c_size_t,ctypes.c_void_p]
+    self.lib.musaMemcpyPeerAsync.restype=ctypes.c_int
+    self.lib.musaStreamCreate.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_uint]; self.lib.musaStreamCreate.restype=ctypes.c_int
+    self.lib.musaStreamSynchronize.argtypes=[ctypes.c_void_p]; self.lib.musaStreamSynchronize.restype=ctypes.c_int
+    self.lib.musaIpcGetMemHandle.argtypes=[ctypes.POINTER(self._handle_t()),ctypes.c_void_p]; self.lib.musaIpcGetMemHandle.restype=ctypes.c_int
+    self.lib.musaIpcOpenMemHandle.argtypes=[ctypes.POINTER(ctypes.c_void_p),self._handle_t(),ctypes.c_uint]; self.lib.musaIpcOpenMemHandle.restype=ctypes.c_int
+    self.lib.musaIpcCloseMemHandle.argtypes=[ctypes.c_void_p]; self.lib.musaIpcCloseMemHandle.restype=ctypes.c_int
+    self.cur = int(self.device.split(":")[-1])
+    self._src = None; self._src_n = 0; self._src_handle = None
+    self._peers: dict[int, dict] = {}
+    self.lib.musaSetDevice(self.cur)
+
+  def _handle_t(self):
+    import ctypes
+    if not hasattr(self, "_H"):
+      self._H = type("H", (ctypes.Structure,), {"_fields_": [("reserved", ctypes.c_char*64)]})
+    return self._H
+
+  def _set(self, dev:int) -> None:
+    rc = self.lib.musaSetDevice(dev)
+    if rc != 0: raise RuntimeError(f"musaSetDevice({dev}) failed: {rc}")
+
+  def _malloc(self, n:int) -> "object":
+    p = self.ctypes.c_void_p()
+    if (rc:=self.lib.musaMalloc(self.ctypes.byref(p), n)) != 0: raise RuntimeError(f"musaMalloc failed: {rc}")
+    return p
+
+  def _h2d(self, ptr, data:bytes) -> None:
+    buf = self.ctypes.create_string_buffer(data)
+    if (rc:=self.lib.musaMemcpy(ptr, buf, len(data), 1)) != 0: raise RuntimeError(f"musa H2D failed: {rc}")
+
+  def _d2h(self, data:bytearray, ptr) -> None:
+    buf = self.ctypes.create_string_buffer(len(data))
+    if (rc:=self.lib.musaMemcpy(buf, ptr, len(data), 2)) != 0: raise RuntimeError(f"musa D2H failed: {rc}")
+    data[:] = buf.raw
+
+  def _ensure_src(self, n:int):
+    if self._src is None or self._src_n < n:
+      if self._src is not None: self.lib.musaFree(self._src)
+      self._src = self._malloc(n); self._src_n = n; self._src_handle = None
+    if self._src_handle is None:
+      h = self._handle_t()()
+      if (rc:=self.lib.musaIpcGetMemHandle(self.ctypes.byref(h), self._src)) != 0: raise RuntimeError(f"musaIpcGetMemHandle failed: {rc}")
+      self._src_handle = self.ctypes.string_at(self.ctypes.addressof(h), 64)
+    return self._src, self._src_handle
+
+  def _ensure_peer(self, peer:int, hb:bytes, n:int):
+    ent = self._peers.get(peer)
+    if ent is not None and ent["handle"] == hb:
+      if ent["dst_n"] < n:
+        self.lib.musaFree(ent["dst"]); ent["dst"] = self._malloc(n); ent["dst_n"] = n
+      return ent
+    if ent is not None:
+      self.lib.musaIpcCloseMemHandle(ent["remote"]); self.lib.musaFree(ent["dst"])
+    self._set(peer)
+    remote = self.ctypes.c_void_p()
+    if (rc:=self.lib.musaIpcOpenMemHandle(self.ctypes.byref(remote), self._handle_t().from_buffer_copy(hb), 1)) != 0:
+      raise RuntimeError(f"musaIpcOpenMemHandle({peer}) failed: {rc}")
+    self._set(self.cur)
+    dst = self._malloc(n); stream = self.ctypes.c_void_p()
+    if (rc:=self.lib.musaStreamCreate(self.ctypes.byref(stream), 0)) != 0: raise RuntimeError(f"musaStreamCreate failed: {rc}")
+    ent = {"handle": hb, "remote": remote, "dst": dst, "dst_n": n, "stream": stream}
+    self._peers[peer] = ent
+    return ent
+
+  def close(self) -> None:
+    for ent in self._peers.values():
+      self.lib.musaIpcCloseMemHandle(ent["remote"]); self.lib.musaFree(ent["dst"])
+    self._peers.clear()
+    if self._src is not None: self.lib.musaFree(self._src); self._src = None; self._src_n = 0; self._src_handle = None
+
+  def allreduce(self, sparse, op:str="sum", average:bool=False):
+    import pickle
+    from tinygrad.runtime.support.sparse import SparseGradient, merge_sparse
+    if self.comm.size == 1: return sparse.to_host()
+    payload = (sparse.to_host() if hasattr(sparse, "to_host") else sparse).pack()
+    self._set(self.cur)
+    src, src_handle = self._ensure_src(len(payload))
+    self._h2d(src, payload)
+    meta = pickle.dumps((src_handle, len(payload), self.comm.rank))
+    metas = [pickle.loads(x) for x in self.comm._gather_payloads(meta, list(range(self.comm.size)), tag=1500)]
+    received = [payload]
+    for hb, n, peer in metas:
+      if peer == self.comm.rank: continue
+      ent = self._ensure_peer(peer, hb, n)
+      if (rc:=self.lib.musaMemcpyPeerAsync(ent["dst"], self.cur, ent["remote"], peer, n, ent["stream"])) != 0:
+        raise RuntimeError(f"musaMemcpyPeerAsync failed: {rc}")
+      if (rc:=self.lib.musaStreamSynchronize(ent["stream"])) != 0: raise RuntimeError(f"musaStreamSynchronize failed: {rc}")
+      out = bytearray(n); self._d2h(out, ent["dst"]); received.append(bytes(out))
+    return merge_sparse([SparseGradient.unpack(x) for x in received], op=op, average=average)

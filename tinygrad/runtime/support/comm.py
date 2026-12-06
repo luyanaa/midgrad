@@ -347,6 +347,13 @@ class MPIComm:
                                local_latency_us if same_node else remote_latency_us)
     return topo
 
+  def sparse_allreduce_musa_p2p(self, sparse, op:str="sum", average:bool=False):
+    """Cross-process MUSA sparse allreduce over runtime IPC peer copies."""
+    from tinygrad.runtime.support.transport import MusaP2PTransport
+    if (transport:=getattr(self, "_musa_p2p_transport", None)) is None:
+      transport = self._musa_p2p_transport = MusaP2PTransport(self)
+    return transport.allreduce(sparse, op=op, average=average)
+
   def sparse_allreduce_device(self, sparse, op:str="sum", average:bool=False, tag:int=300, hierarchical:bool|None=None, mode:str|None=None):
     """Sparse collective from a device-backed payload.
 

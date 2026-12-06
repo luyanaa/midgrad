@@ -24,12 +24,13 @@ class TestMUSAMPI(unittest.TestCase):
 if __name__ == "__main__":
   if "--worker" in sys.argv:
     import numpy as np
-    from tinygrad.runtime.support.comm import MPIComm
+    from tinygrad.runtime.support.comm import MPIComm, TransportPlan
     from tinygrad.runtime.support.trainer import SparseTrainingRuntime
     comm = MPIComm(local_size=2)
     dev = f"MUSA:{comm.rank}"
     param = Tensor(np.arange(16, dtype=np.float32), device=dev).realize()
-    rt = SparseTrainingRuntime(comm=comm, lr=0.5, ratio=0.0, staleness=1)
+    rt = SparseTrainingRuntime(comm=comm, lr=0.5, ratio=0.0, staleness=1,
+                               plan=TransportPlan("p2p-test", "p2p", 128, 0.0, 1))
     rt.register("w", param)
     rt.step("w", Tensor(np.full(16, float(comm.rank+1), dtype=np.float32), device=dev).realize())
     assert rt.version("w") == 1
