@@ -79,7 +79,7 @@ class GLContext:
 
   def __init__(self):
     self.lock, self.current_tid = threading.Lock(), None
-    self.tex_width = 1024
+    self.tex_width = int(os.environ.get("GL_TEX_WIDTH", 1024))
     forced = os.environ.get("GL_TIER", "").lower()
     e = self.egl_lib = _load_lib("EGL")
     if e is None:
@@ -135,8 +135,9 @@ class GLContext:
       if f is None:
         p = self.proc(name.encode())
         if not p:
-          alts = {"glGenFramebuffers":"glGenFramebuffersEXT", "glBindFramebuffer":"glBindFramebufferEXT",
-                  "glFramebufferTexture2D":"glFramebufferTexture2DEXT", "glCheckFramebufferStatus":"glCheckFramebufferStatusEXT"}
+          alts = {"glGenFramebuffers":"glGenFramebuffersEXT", "glDeleteFramebuffers":"glDeleteFramebuffersEXT",
+                  "glBindFramebuffer":"glBindFramebufferEXT", "glFramebufferTexture2D":"glFramebufferTexture2DEXT",
+                  "glCheckFramebufferStatus":"glCheckFramebufferStatusEXT"}
           if name in alts and (p := self.proc(alts[name].encode())): name = alts[name]
         if not p: raise RuntimeError(f"GL function {name} not found")
         return ctypes.CFUNCTYPE(restype, *argtypes)(p)
@@ -191,6 +192,7 @@ class GLContext:
     self.glDeleteTextures = fn("glDeleteTextures", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
     self.glBindImageTexture = optfn("glBindImageTexture", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_ubyte, ctypes.c_int, ctypes.c_uint, ctypes.c_uint)
     self.glGenFramebuffers = fn("glGenFramebuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
+    self.glDeleteFramebuffers = fn("glDeleteFramebuffers", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
     self.glBindFramebuffer = fn("glBindFramebuffer", None, ctypes.c_uint, ctypes.c_uint)
     self.glFramebufferTexture2D = fn("glFramebufferTexture2D", None, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_int)
     self.glCheckFramebufferStatus = fn("glCheckFramebufferStatus", ctypes.c_uint, ctypes.c_uint)
@@ -311,6 +313,7 @@ class GLBuffer:
   size:int
   width:int=0
   height:int=0
+  fbo:int=0
 
 def check_gl(ctx:GLContext):
   if (err:=ctx.glGetError()): raise RuntimeError(f"GL Error {hex(err)}")
@@ -330,20 +333,34 @@ class GLAllocator(Allocator['GLDevice']):
       if height > ctx.max_texture_size: raise MemoryError(f"buffer of {size} bytes needs a {width}x{height} GL image")
       ctx.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F_ARB, width, height, 0, GL_RGBA, GL_FLOAT, None)
       ctx.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); ctx.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-      check_gl(ctx); return BufferStorage(GLBuffer("tex", t.value, 0, size, width, height))
+      fbo = self._make_fbo(t.value); check_gl(ctx)
+      return BufferStorage(GLBuffer("tex", t.value, 0, size, width, height, fbo))
     words = (size + 3) // 4
     width = ctx.tex_width if dev.tier == "texel" else min(ctx.max_texture_size, max(1, words))
     height = (words + width - 1) // width
     if height > ctx.max_texture_size: raise MemoryError(f"buffer of {size} bytes needs a {width}x{height} GL image")
     ctx.glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, width, height, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, None)
     ctx.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); ctx.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-    check_gl(ctx); return BufferStorage(GLBuffer("tex", t.value, 0, size, width, height))
+    fbo = self._make_fbo(t.value); check_gl(ctx)
+    return BufferStorage(GLBuffer("tex", t.value, 0, size, width, height, fbo))
+
+  def _make_fbo(self, tex:int) -> int:
+    ctx = self.dev.ctx; fbo = ctypes.c_uint()
+    ctx.glGenFramebuffers(1, ctypes.byref(fbo)); ctx.glBindFramebuffer(GL_FRAMEBUFFER, fbo.value)
+    ctx.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0)
+    ctx.glDrawBuffers(1, (ctypes.c_uint * 1)(GL_COLOR_ATTACHMENT0))
+    if ctx.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+      raise RuntimeError("GL texture framebuffer incomplete")
+    ctx.glBindFramebuffer(GL_FRAMEBUFFER, 0)
+    return fbo.value
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.synchronize(); b, ctx = storage.buf, self.dev.ctx
     arr = (ctypes.c_uint * 1)(b.id)
     if b.kind == "ssbo": ctx.glDeleteBuffers(1, arr)
-    else: ctx.glDeleteTextures(1, arr)
+    else:
+      if b.fbo: ctx.glDeleteFramebuffers(1, (ctypes.c_uint * 1)(b.fbo))
+      ctx.glDeleteTextures(1, arr)
 
   def _copyin(self, dest:GLBuffer, src:memoryview):
     self.dev.synchronize(); ctx = self.dev.ctx; data = bytes(src.cast('B'))
@@ -392,7 +409,7 @@ class GLAllocator(Allocator['GLDevice']):
     ctx.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dest.width, dest.height, GL_RED_INTEGER, GL_UNSIGNED_INT, (ctypes.c_ubyte * full).from_buffer_copy(raw))
 
   def _offset(self, buf:GLBuffer, size:int, offset:int) -> GLBuffer:
-    return GLBuffer(buf.kind, buf.id, buf.offset + offset, buf.size, buf.width, buf.height)
+    return GLBuffer(buf.kind, buf.id, buf.offset + offset, buf.size, buf.width, buf.height, buf.fbo)
 
 class GLProgram(Program['GLDevice']):
   def __init__(self, dev:'GLDevice', obj:TinyELF, links=None):
@@ -481,8 +498,7 @@ class GLProgram(Program['GLDevice']):
       total = global_size[0] * global_size[1] * global_size[2]
       if total:
         ctx.glUniform3ui(self.loc["grid"], *global_size); ctx.glUniform1ui(self.loc["n"], total)
-        ctx.glBindFramebuffer(GL_FRAMEBUFFER, ctx.fbo.value)
-        ctx.glBindVertexArray(ctx.vao.value)
+        ctx.glBindFramebuffer(GL_FRAMEBUFFER, ctx.fbo.value); ctx.glBindVertexArray(ctx.vao.value)
         TILE, base = 1024, 0
         while base < total:
           w = min(TILE, total - base); h = min(TILE, (total - base + w - 1) // w)
@@ -496,17 +512,14 @@ class GLProgram(Program['GLDevice']):
       if total and self.out_slot >= 0:
         out = args[self.out_idx]
         ctx.glUniform3i(self.loc["grid"], *global_size); ctx.glUniform1i(self.loc["n"], total)
-        ctx.glBindFramebuffer(GL_FRAMEBUFFER, ctx.fbo.value)
-        ctx.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out.id, 0)
-        att = (ctypes.c_uint * 1)(GL_COLOR_ATTACHMENT0); ctx.glDrawBuffers(1, att)
-        if ctx.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
-          raise RuntimeError("GL output framebuffer incomplete")
+        ctx.glBindFramebuffer(GL_FRAMEBUFFER, out.fbo or ctx.fbo.value)
         W, H = out.width, out.height
+        if self.tier == "texel": ctx.glBindVertexArray(ctx.vao.value)
         y0 = 0
         while y0 < H:
           h = min(16384, H - y0); ctx.glViewport(0, y0, W, h)
           if self.tier == "texel":
-            ctx.glBindVertexArray(ctx.vao.value); ctx.glDrawArrays(GL_TRIANGLES, 0, 3)
+            ctx.glDrawArrays(GL_TRIANGLES, 0, 3)
           else:
             if ctx.glBegin is None: raise RuntimeError("fixed-function GL is unavailable in this context")
             ctx.glBegin(GL_QUADS); ctx.glVertex2f(-1,-1); ctx.glVertex2f(1,-1); ctx.glVertex2f(1,1); ctx.glVertex2f(-1,1); ctx.glEnd()

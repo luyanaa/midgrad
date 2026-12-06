@@ -74,3 +74,20 @@ GL_TIER=texel DEV=GL python3 -m pytest test/test_tiny.py       # 3.3 path
 GL_TIER=float DEV=GL python3 -m pytest test/test_tiny.py       # 2.1 path
 GL_TIER=compute DEV=GL python3 -m pytest test/test_tiny.py     # 4.3 path
 ```
+
+## Texel performance tuning
+
+The texel tier now creates one framebuffer object per texture at allocation time instead of attaching the output
+texture, setting draw buffers, and checking completeness on every dispatch. The VAO is also bound once per draw.
+Measured locally on the Apple A18 Pro (GL 4.1, texel tier):
+
+| workload | before | after |
+|---|---:|---:|
+| 1M float add | 1.21 ms | 1.13 ms |
+| 100×1K add, one sync | 0.43 ms/op | 0.385 ms/op |
+| 512 matmul | 5.70 ms / 47 GFLOPS | 3.02 ms / 89 GFLOPS |
+
+`GL_TEX_WIDTH` selects the texture row width (default 1024). Wider rows can help bandwidth-bound elementwise work
+(4096 reached ~0.94 ms for the 1M add in one run), but increased the 512 matmul time in the same sweep; 1024 is the
+balanced default and remains overridable for specific workloads. The remaining texel ceiling is the fragment-shader
+execution model: one invocation per output word, no local workgroups, and a flat store index requirement.
