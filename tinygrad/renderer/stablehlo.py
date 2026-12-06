@@ -1,6 +1,6 @@
 # ruff: noqa: E702,E731
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 import math, struct
 from tinygrad.helpers import prod, Target
@@ -86,6 +86,8 @@ class StableHLOEmitter:
     self.views: dict[tuple[int, DType], Flat] = {}
     self.cur: dict[int, Flat] = {}
     self.stores: list[tuple[Ptr, Val]] = []
+    self.inferred: dict[int, tuple[int, ...]] = {}
+    self.flat_slots: set[int] = set()
     self.argnames = {slot: f"%p{slot}" for slot in self.params}
 
   # ***** emission *****
@@ -150,20 +152,30 @@ class StableHLOEmitter:
     return name
 
   # ***** flat typed buffers *****
-  # params are typed PJRT buffers: typed params keep the dot on the fast layout path in XLA
+  # params are typed PJRT buffers. the declared type uses the logical storage shape, so a matmul keeps
+  # its 2-D operands. accesses that need flat indexing reshape the (free) parameter view.
+  def param_shape(self, slot:int) -> tuple[int, ...]:
+    p = self.params[slot]
+    shp = tuple(p.arg.shape) if p.arg.shape is not None else self.inferred.get(slot, (p.max_numel(),))
+    assert prod(shp) == p.max_numel(), f"param shape {shp} does not hold {p.max_numel()} elements"
+    return shp
   def flat(self, slot:int, dt:DType) -> Flat:
     """this slot's buffer as a flat tensor of dt"""
     key = (slot, dt)
     if key in self.views: return self.views[key]
     p = self.params[slot]
-    n = p.max_numel()
-    if dt == p.dtype:
-      out = Flat(self.argnames[slot], dt, n)
+    self.flat_slots.add(slot)
+    n, shp = p.max_numel(), self.param_shape(slot)
+    if dt == p.dtype: name = self.argnames[slot]
     else:
       assert dt.itemsize == p.dtype.itemsize, f"cannot view {p.dtype} buffer as {dt}"
       name = self.fresh()
-      self.emit(f'{name} = "stablehlo.bitcast_convert"({self.argnames[slot]}) : (tensor<{n}x{mlir_dtype(p.dtype)}>) -> tensor<{n}x{mlir_dtype(dt)}>')
-      out = Flat(name, dt, n)
+      self.emit(f'{name} = "stablehlo.bitcast_convert"({self.argnames[slot]}) : ({self.tstr(p.dtype, shp)}) -> {self.tstr(dt, shp)}')
+    if shp != (n,):
+      flat = self.fresh()
+      self.emit(f'{flat} = "stablehlo.reshape"({name}) : ({self.tstr(dt, shp)}) -> {self.tstr(dt, (n,))}')
+      name = flat
+    out = Flat(name, dt, n)
     self.views[key] = out
     return out
 
@@ -211,20 +223,34 @@ class StableHLOEmitter:
     if u in self.vals: return self.vals[u]
     dt = self.dtype_of(u)
     dims = tuple(sorted(ptr.offset.ranges, key=lambda r: self.pos[r]))
-    buf = self.flat(ptr.slot, dt)
+    p = self.params[ptr.slot]
+    n, pshape = p.max_numel(), self.param_shape(ptr.slot)
     aff = self.affine(ptr.offset)
     if aff is not None:
       base, strides = aff
       dense = self.dense_order(dims, strides)
       # a predicated out-of-bounds load is legal: fall through to the clamped gather when the
       # affine window does not fit instead of assuming unmasked access
-      if dense is not None and base >= 0 and base + dense[1] <= buf.n:
+      if dense is not None and base >= 0 and base + dense[1] <= n:
         order, total = dense
-        if total == buf.n: src = buf.ssa
+        # a full dense access tells us the logical storage shape when the buffer metadata did not.
+        # matmul operands are the important case: the parameter becomes 2-D and needs no reshape.
+        if total == n and base == 0 and dt == p.dtype:
+          cand = tuple(self.extent[d] for d in order)
+          if len(cand) > 1 and ptr.slot not in self.inferred and ptr.slot not in self.flat_slots: self.inferred[ptr.slot] = cand
+          pshape = self.param_shape(ptr.slot)
+        # the whole storage is read as the dense tile the parameter already is: no reshape, so a
+        # matmul operand reaches dot_general with its 2-D type and XLA's fast layout
+        if total == n and base == 0 and dt == p.dtype and pshape == tuple(self.extent[d] for d in order):
+          out = Val(self.argnames[ptr.slot], dt, tuple(order))
+          self.vals[u] = out
+          return out
+        buf = self.flat(ptr.slot, dt)
+        if total == n: src = buf.ssa
         else:
           src = self.fresh()
           self.emit(f'{src} = "stablehlo.slice"({buf.ssa}) {{start_indices = array<i64: {base}>, limit_indices = array<i64: {base+total}>, '
-                    f'strides = array<i64: 1>}} : (tensor<{buf.n}x{mlir_dtype(dt)}>) -> tensor<{total}x{mlir_dtype(dt)}>')
+                    f'strides = array<i64: 1>}} : (tensor<{n}x{mlir_dtype(dt)}>) -> tensor<{total}x{mlir_dtype(dt)}>')
         # the slice is flat in buffer order (largest stride first). keep that dim order: it is what
         # dot_general and XLA want, and elementwise ops realign through broadcast_in_dim.
         shaped = self.fresh()
@@ -236,6 +262,7 @@ class StableHLOEmitter:
         self.vals[u] = out
         return out
     # general gather: one element per lane, clamped so predicated loads never read out of bounds
+    buf = self.flat(ptr.slot, dt)
     idx = self.as_val(self.ev(ptr.offset))
     if idx.dims != dims: idx = self.bcast(idx, dims)
     m = self.prod_shape(dims)
@@ -501,6 +528,8 @@ class StableHLOEmitter:
       if dense is not None:
         order, total = dense
         if base == 0 and total == n and all(strides.get(d, 0) != 0 for d in dims):
+          cand = tuple(self.extent[d] for d in order)
+          if len(cand) > 1 and ptr.slot not in self.inferred and ptr.slot not in self.flat_slots: self.inferred[ptr.slot] = cand
           # full dense write: this value is the new buffer, no scatter
           if order != list(dims):
             perm = tuple(dims.index(d) for d in order)
@@ -543,17 +572,23 @@ class StableHLOEmitter:
         name = self.fresh()
         self.emit(f'{name} = "stablehlo.bitcast_convert"({f.ssa}) : (tensor<{f.n}x{mlir_dtype(f.dtype)}>) -> tensor<{f.n}x{mlir_dtype(p.dtype)}>')
         f = Flat(name, p.dtype, f.n)
-      rets.append(f)
+      pshape = self.param_shape(slot)
+      if pshape != (f.n,):
+        name = self.fresh()
+        self.emit(f'{name} = "stablehlo.reshape"({f.ssa}) : ({self.tstr(f.dtype, (f.n,))}) -> {self.tstr(f.dtype, pshape)}')
+        rets.append((name, f.dtype, pshape))
+      else: rets.append((f.ssa, f.dtype, pshape))
     args = []
     for slot, p in sorted(self.params.items()):
       if str(p.addrspace) == "AddrSpace.ALU": args.append(f"{self.argnames[slot]}: {self.tstr(self.dtype_of(p), ())}")
-      else: args.append(f"{self.argnames[slot]}: tensor<{p.max_numel()}x{mlir_dtype(p.dtype)}>")
-    ret_types = ", ".join(self.tstr(self.params[s].dtype, (self.params[s].max_numel(),)) for s in outs)
+      else: args.append(f"{self.argnames[slot]}: {self.tstr(p.dtype, self.param_shape(slot))}")
+    ret_types = ", ".join(self.tstr(dt, shp) for _, dt, shp in rets)
     lines = ["module {", f"  func.func @main({', '.join(args)}) -> ({ret_types}) {{"]
     lines += ["    " + l for l in self.lines]
-    lines += ["    return " + ", ".join(r.ssa for r in rets) + " : " + ret_types]
+    lines += ["    return " + ", ".join(ssa for ssa, _, _ in rets) + " : " + ret_types]
     lines += ["  }", "}"]
-    return "\n".join(lines), self.info
+    shapes = tuple((self.param_shape(p.arg.slot) if str(p.addrspace) != "AddrSpace.ALU" else None) for p in self.info.params)
+    return "\n".join(lines), replace(self.info, param_shapes=shapes)
 
 class StableHLORenderer(Renderer):
   has_local = False

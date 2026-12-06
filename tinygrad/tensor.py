@@ -206,7 +206,7 @@ class Tensor(Mixin):
     tensor_map:dict[UOp, UOp] = {}
     for x in sink.toposort():
       u = x.replace(src=tuple(tensor_map.get(s, s) for s in x.src))
-      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype)
+      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype, shape=x.max_shard_shape)
       elif x in bases and u.needs_storage():
         # unwrap the rebuilt output to the compute; a STAGE means a contiguous view was requested
         src, contiguous = u, False
@@ -217,7 +217,8 @@ class Tensor(Mixin):
         elif src.op is Ops.AFTER and (src.src[1].op is Ops.STORE or (not contiguous and src.storage_base.has_buffer_identity())): u = src
         elif contiguous and (view := contiguous_mops_to_view(None, u, src)) is not None: u = view
         else:  # allocate fresh storage and store the compute into it
-          buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype).reshape(src.max_shard_shape).shrink_to(src.shard_shape)
+          buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype, shape=src.max_shard_shape) \
+            .reshape(src.max_shard_shape).shrink_to(src.shard_shape)
           if isinstance(src.device, tuple) and src.axis is not None: buf = buf.unshard(src.axis)
           u = buf.after(buf.store(src))
       if u is not x: tensor_map[x] = u

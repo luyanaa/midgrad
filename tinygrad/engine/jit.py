@@ -72,7 +72,7 @@ class CapturedJit(Generic[ReturnType]):
     # aliased inputs
     if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")
-      staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype) for u in aliased}
+      staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype, shape=u.max_shard_shape) for u in aliased}
       self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
 
     copies, staging = self._copies[aliased]

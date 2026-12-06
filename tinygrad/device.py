@@ -103,8 +103,10 @@ class BufferSpec:
   host: bool = False
   nolru: bool = False
   external_ptr: int|None = None
-  # the dtype the buffer is allocated as. runtimes that need typed buffers (TPU/PJRT) use it, the rest ignore it
+  # the dtype and logical shape the buffer is allocated as. runtimes that need typed buffers (TPU/PJRT) use
+  # them, the rest ignore them. None shape means flat (nbytes // dtype.itemsize,).
   dtype: DType|None = None
+  shape: tuple[int, ...]|None = None
   # (height, width) for an image-backed buffer; Vulkan allocates a storage image instead of a linear buffer
   image: tuple[int, int]|None = None
 
@@ -149,7 +151,7 @@ class Buffer:
   def __repr__(self):
     return f"<buf real:{self.is_allocated()} device:{self.device} nbytes:{self.nbytes}" + \
            (f" offset:{self.offset}" if self._base is not None else "") + \
-           (f" {self.options=}" if replace(self.options, dtype=None) != BufferSpec() else "") + ">"
+           (f" {self.options=}" if replace(self.options, dtype=None, shape=None) != BufferSpec() else "") + ">"
 
   @property
   def base(self) -> Buffer: return self._base if self._base is not None else self

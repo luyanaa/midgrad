@@ -68,12 +68,10 @@ i64/bool). Each case runs on TPU and on a reference device and compares values.
 
 - CPU PJRT, reference CPU: **77/77 pass** (`TPU_PLATFORM=cpu`).
 - Real TPU v5e1, reference PYTHON (the TPU image has no clang, so the native CPU backend
-  cannot compile): **74 pass, 1 skip, 0 fail** on the 75 cases present at run time. The skip
-  is a PYTHON-reference bitcast semantics difference, not a TPU failure. The two later
-  f16/bf16 matmul cases were validated on CPU-PJRT; bf16 matmul was also verified on the TPU
-  (35.4 TFLOPS through `TinyJit`).
+  cannot compile): **76 pass, 1 skip, 0 fail**. The skip is a PYTHON-reference bitcast
+  semantics difference, not a TPU failure.
 
-Selected `test/runtime` suites on the single-device backend: 168 pass, 5 skip, 7 xfail.
+Selected `test/runtime` suites on the single-device backend: 269 pass, 3 skip, 8 xfail.
 The remaining failures are out of scope for this backend, not op misexecution:
 
 - multi-device tests (`TPU:1`, sharding/allreduce) - the prototype is single-chip;
@@ -89,22 +87,26 @@ Matmul, f32, 5 warm iterations on TPU v5e1:
 
 | N | plain `Tensor.realize` | `TinyJit` replay | precompiled LINEAR replay | JAX jit |
 | --- | --- | --- | --- | --- |
-| 512 | 1.20 ms / 0.2 TFLOPS | 0.33 ms / 0.8 | 0.205 ms / 1.3 | 0.16 ms / 1.6 |
-| 1024 | 1.26 ms / 1.8 | 0.35 ms / 6.1 | 0.208 ms / 10.3 | 0.18 ms / 11.2 |
-| 2048 | 1.39 ms / 12.8 | 0.48 ms / 35.5 | 0.380 ms / 45.2 | 0.29 ms / 59.2 |
+| 512 | 1.226 ms / 0.2 TFLOPS | 0.344 ms / 0.8 | 0.234 ms / 1.1 | 0.16 ms / 1.6 |
+| 1024 | 1.250 ms / 1.7 | 0.454 ms / 4.7 | 0.268 ms / 8.0 | 0.18 ms / 11.2 |
+| 2048 | 1.323 ms / 12.7 | 0.449 ms / 38.3 | 0.296 ms / 58.1 | 0.29 ms / 59.2 |
 
 `Tensor.realize` spends ~1 ms/call in tinygrad's host-side export/link/dispatch, which
 dominates small kernels. `TinyJit` captures the same program and replays the linked LINEAR:
-at 2048 it removes ~0.9 ms and raises the user-facing rate from 12.8 to 35.5 TFLOPS. bf16
-2048 through `TinyJit` is 0.486 ms / 35.4 TFLOPS (mixed-precision `cast(mul(bf16,bf16)) ->
+at 2048 it removes ~0.9 ms and raises the user-facing rate from 12.7 to 38.3 TFLOPS. bf16
+2048 through `TinyJit` is 0.448 ms / 38.4 TFLOPS (mixed-precision `cast(mul(bf16,bf16)) ->
 f32 reduce` is detected as a bf16 `dot_general`; before that fix it fell back to an
 elementwise reduce at 1.3 TFLOPS).
 
-The remaining device-side gap is the flat 1-D parameter shape. A direct 2-D-parameter dot
-reaches 68.2 TFLOPS at 2048 while a 1-D parameter plus `reshape` reaches 48.6; tinygrad's
-scheduled kernel params are `(numel,)`, so this is the next optimization (preserve the
-logical buffer shape through `BufferSpec`, and let the emitter declare the 2-D parameter).
-The unused output parameter costs <2%.
+Logical storage shapes are propagated instead of flattening every parameter. `BufferSpec.shape`
+is carried from buffer creation (`UOp.new_buffer`, `bufferize_buf`, export), `ParamArg.shape`
+rides on the kernel parameter, and the StableHLO emitter also infers the shape from a full
+dense access when metadata is absent. The parameter is declared as its real type (e.g.
+`tensor<2048x2048xf32>`) and `dot_general` consumes it directly. A cell that is still flat is
+reshaped once on first use by the runtime. This removes the 1-D `reshape` before the dot:
+direct 2-D dot was 68.2 TFLOPS at 2048 vs 48.6 with a 1-D parameter, so it is the main
+device-side win. The precompiled LINEAR replay went from 45.2 to **58.1 TFLOPS**, within 2%
+of `jax.jit` (59.2) at 2048. The unused output parameter costs <2%.
 
 TPU f32 dot is bf16-precision by default: max abs error vs float64 on 1024x1024 random
 matmul is 0.104, exactly the same as `jax.jit` f32 (XLA does not use full f32 MXU). Tests

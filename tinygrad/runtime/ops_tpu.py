@@ -23,6 +23,7 @@ class _Cell:
   array: Any
   nbytes: int
   dtype: DType
+  shape: tuple[int, ...]
 
 @dataclass(frozen=True)
 class TpuBuf:
@@ -79,20 +80,22 @@ class TpuAllocator(Allocator):
     self.live: dict[int, _Cell] = {}
     # PJRT buffers are immutable handles. a freed buffer is reused as-is: an output kernel overwrites it,
     # and an input is copied in before use, so there is no need to re-zero or re-upload on every allocate.
-    self.pool: dict[tuple[int, DType], list[_Cell]] = {}
+    self.pool: dict[tuple[int, DType, tuple[int, ...]], list[_Cell]] = {}
 
   def _alloc(self, size:int, options) -> BufferStorage:
     dt = options.dtype or dtypes.uint8
     assert size % dt.itemsize == 0, f"{size} bytes is not a whole number of {dt}"
-    c = self.pool.get((size, dt))
-    cell = c.pop() if c else _Cell(self.dev.put(_np().zeros(size // dt.itemsize, _np_dtype(dt))), size, dt)
+    shape = tuple(options.shape) if options.shape is not None else (size // dt.itemsize,)
+    assert _np().prod(shape) * dt.itemsize == size, f"shape {shape} does not hold {size} bytes of {dt}"
+    c = self.pool.get((size, dt, shape))
+    cell = c.pop() if c else _Cell(self.dev.put(_np().zeros(shape, _np_dtype(dt))), size, dt, shape)
     self.live[id(cell)] = cell
     return BufferStorage(TpuBuf(cell), None, None)
 
   def _free(self, storage:BufferStorage, options):
     cell = storage.buf.cell
     self.live.pop(id(cell), None)
-    if storage.buf.offset == 0 and options.external_ptr is None: self.pool.setdefault((cell.nbytes, cell.dtype), []).append(cell)
+    if storage.buf.offset == 0 and options.external_ptr is None: self.pool.setdefault((cell.nbytes, cell.dtype, cell.shape), []).append(cell)
 
   def _copyin(self, dest:TpuBuf, src:memoryview):
     np = _np()
@@ -100,12 +103,12 @@ class TpuAllocator(Allocator):
     assert dest.offset % dt.itemsize == 0 and len(src) % dt.itemsize == 0, "unaligned TPU copyin"
     buf = np.frombuffer(src, _np_dtype(dt))
     if dest.offset == 0 and buf.size == dest.cell.nbytes // dt.itemsize:
-      dest.cell.array = self.dev.put(np.array(buf))
+      dest.cell.array = self.dev.put(np.array(buf).reshape(dest.cell.shape))
       return
-    cur = np.asarray(dest.cell.array).copy()
+    cur = np.asarray(dest.cell.array).reshape(-1).copy()
     off = dest.offset // dt.itemsize
     cur[off:off+buf.size] = buf
-    dest.cell.array = self.dev.put(cur)
+    dest.cell.array = self.dev.put(cur.reshape(dest.cell.shape))
 
   def _copyout(self, dest:memoryview, src:TpuBuf):
     np = _np()
@@ -120,6 +123,7 @@ class TpuProgram(Program['TpuDevice']):
   def __init__(self, dev:TpuDevice, obj:TinyELF, links:dict[str, TpuProgram]):
     self.dev, self.lib, self.signature = dev, obj.lib, obj.signature
     self.slots, self.outs, self.name = obj.slots, obj.outs, obj.name
+    self.param_shapes = obj.param_shapes
     self.exe: Any = None
     self.scalars: dict[tuple, Any] = {}
 
@@ -132,13 +136,20 @@ class TpuProgram(Program['TpuDevice']):
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None) -> float|None:
     if self.exe is None: self.exe = self.dev.compile(self.lib)
     pjrt_args, handles = [], {}
-    for slot, (_, addrspace, dt, shape), a in zip(self.slots, self.signature, args):
+    for i, (slot, (_, addrspace, dt, shape), a) in enumerate(zip(self.slots, self.signature, args)):
       if addrspace is AddrSpace.ALU: pjrt_args.append(self._scalar(dt, a))
       else:
         if not isinstance(a, TpuBuf): raise RuntimeError(f"TPU kernel expects a device buffer, got {type(a).__name__}")
         if a.offset != 0: raise RuntimeError(f"TPU backend does not support buffer views yet (offset {a.offset})")
         if a.cell.dtype != dt:
           raise RuntimeError(f"TPU kernel reads slot {slot} as {dt}, the buffer is {a.cell.dtype}; dtype-reinterpreting kernels are not supported")
+        exp = tuple((self.param_shapes[i] if i < len(self.param_shapes) else None) or shape)
+        if tuple(a.cell.array.shape) != exp:
+          assert _np().prod(a.cell.array.shape) == _np().prod(exp), f"cannot reshape {a.cell.array.shape} to {exp}"
+          # a flat input buffer becomes the logical tensor shape on first use. one host round trip,
+          # then the cell and the pjrt pool keep the shape.
+          a.cell.array = self.dev.put(_np().asarray(a.cell.array).reshape(exp))
+          a.cell.shape = exp
         pjrt_args.append(a.cell.array)
         handles[slot] = a
     res = self.exe.execute_sharded(pjrt_args).disassemble_into_single_device_arrays()
@@ -146,7 +157,11 @@ class TpuProgram(Program['TpuDevice']):
     for i, slot in enumerate(self.outs):
       out = res[i][0]
       if wait: out.block_until_ready()
-      handles[slot].cell.array = out
+      cell = handles[slot].cell
+      if tuple(out.shape) != cell.shape:
+        assert _np().prod(out.shape) == _np().prod(cell.shape), f"output {out.shape} does not fit {cell.shape}"
+        out = self.dev.put(_np().asarray(out).reshape(cell.shape))
+      cell.array = out
     return None
 
 class TpuDevice(Compiled):

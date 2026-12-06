@@ -39,13 +39,16 @@ class TinyELF:
   # the param slots and the slots this program writes, for runtimes that return new buffer values instead of storing in place
   slots: tuple[int, ...] = ()
   outs: tuple[int, ...] = ()
+  # logical storage shape per param (None = flat), for runtimes with typed multidimensional buffers
+  param_shapes: tuple[tuple[int, ...]|None, ...] = ()
 
   @staticmethod
   def from_program(prg:UOp) -> TinyELF:
     params = prg.kernel_params
     sig = tuple((p.arg.name, p.arg.addrspace, p.dtype, p._shape) for p in params)
     return TinyELF(prg.src[3].arg, prg.src[0].arg.function_name, prg.arg.target, sig, prg.key,
-                   tuple(p.arg.slot for p in params), tuple(prg.arg.outs))
+                   tuple(p.arg.slot for p in params), tuple(prg.arg.outs),
+                   prg.arg.param_shapes or tuple(p.arg.shape for p in params))
 
   @staticmethod
   def iter_sig(signature:tuple[tuple[str|None, AddrSpace, DType, tuple], ...], offset:int=0) -> Generator[tuple[int, DType], None, None]:

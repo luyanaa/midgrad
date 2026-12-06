@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 import itertools
 from tinygrad.dtype import dtypes, AddrSpace, Invalid
@@ -259,6 +259,12 @@ def add_buf(ctx:LocalAddBufferContext, buf:UOp):
 
 def debuf(slot:int, buf:UOp):
   param = UOp.param(slot, buf.dtype, buf.max_numel(), addrspace=buf.addrspace, device=buf.device)
+  # carry the logical storage shape for graph-target runtimes. the flat PARAM keeps the existing index math.
+  # the allocation spec is the source of truth (a new_buffer carries it); the UOp shape may already be flattened.
+  spec = getattr(buf.arg, "spec", None)
+  sbuf = getattr(buf.arg, "buffer", None)
+  shp = (sbuf.options.shape if sbuf is not None else None) or (spec.shape if spec is not None else None) or buf.max_shard_shape
+  if len(shp) > 1: param = param.replace(arg=replace(param.arg, shape=tuple(shp)))
   return param.reshape(buf.max_shape).view_as(buf.shape)
 
 def handle_after(ctx:LocalAddBufferContext, after:UOp):
