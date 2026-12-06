@@ -1,0 +1,41 @@
+import os, shutil, subprocess, sys, unittest
+from tinygrad import Device, Tensor
+
+class TestMUSAMPI(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    try:
+      if Device["MUSA"].count() < 2: raise unittest.SkipTest("need two MUSA devices")
+    except unittest.SkipTest: raise
+    except Exception as e: raise unittest.SkipTest(f"MUSA unavailable: {e}")
+    if (mpirun:=shutil.which("mpirun")) is None: raise unittest.SkipTest("mpirun not found")
+    cls.mpirun = mpirun
+
+  def test_two_rank_sparse_runtime(self):
+    env = {**os.environ, "PYTHONPATH": os.getcwd(), "DEV": "MUSA", "OMPI_ALLOW_RUN_AS_ROOT": "1",
+           "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1"}
+    if os.path.isdir("/usr/local/openmpi/lib"):
+      env["LD_LIBRARY_PATH"] = "/usr/local/openmpi/lib" + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    cmd = [self.mpirun, "-n", "2", "--bind-to", "none", sys.executable, __file__, "--worker"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertIn("MUSA_MPI_OK", r.stdout)
+
+if __name__ == "__main__":
+  if "--worker" in sys.argv:
+    import numpy as np
+    from tinygrad.runtime.support.comm import MPIComm
+    from tinygrad.runtime.support.trainer import SparseTrainingRuntime
+    comm = MPIComm(local_size=2)
+    dev = f"MUSA:{comm.rank}"
+    param = Tensor(np.arange(16, dtype=np.float32), device=dev).realize()
+    rt = SparseTrainingRuntime(comm=comm, lr=0.5, ratio=0.0, staleness=1)
+    rt.register("w", param)
+    rt.step("w", Tensor(np.full(16, float(comm.rank+1), dtype=np.float32), device=dev).realize())
+    assert rt.version("w") == 1
+    assert abs(param[0].item() - (-0.75)) < 1e-5, (comm.rank, param[0].item())
+    links = comm.measure_ring_links(nbytes=1 << 20, repeats=2)
+    assert links[(comm.rank, (comm.rank+1)%comm.size)].bandwidth_gbps > 0
+    comm.barrier()
+    if comm.rank == 0: print("MUSA_MPI_OK")
+  else: unittest.main()

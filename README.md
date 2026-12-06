@@ -181,7 +181,7 @@ Local verification (CPU multi-device and 4-rank MPI):
 ```sh
 python -m pytest test/null/test_sparse.py test/runtime/test_mpi_comm.py -q
 # On a machine with at least two MUSA GPUs:
-python -m pytest test/device/musa/test_musa_comm.py -q
+python -m pytest test/device/musa/test_musa_comm.py test/device/musa/test_musa_mpi.py -q
 ```
 
 Current limitations:
