@@ -15,7 +15,10 @@ def ldt(dt:DType, count=1, ptr=False):
           dtypes.uint8: "i8", dtypes.uint16: "i16", dtypes.uint32: "i32", dtypes.uint64: "i64", **{d: "i8" for d in dtypes.fp8s},
           dtypes.float16: "half", dtypes.bfloat16: "bfloat", dtypes.float32: "float", dtypes.float64: "double"}[dt]
 
-def lparam(u:UOp) -> str: return ldt(u.dtype, ptr=u.addrspace not in (None, AddrSpace.ALU)) # an external function's arg, an index is its address
+def lparam(u:UOp) -> str:
+  # an external function's arg; an index is its address, a register value keeps its vector width
+  is_ptr = u.addrspace not in (None, AddrSpace.ALU) or (u.addrspace is None and u.op is Ops.PARAM)
+  return ldt(u.dtype, 1 if is_ptr else u.max_numel(), ptr=is_ptr)
 
 def lconst(x, dtype:DType):
   if dtype in dtypes.floats:
@@ -164,7 +167,7 @@ base_rewrite = PatternMatcher([
 
   # calls
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
-   f"  {'' if x.dtype == dtypes.void else ctx[x] + ' = '}call {ldt(x.dtype)} @{f.arg.code}({', '.join(f'{lparam(y)} {ctx[y]}' for y in x.src[1:])})"),
+   f"  {'' if x.dtype == dtypes.void else ctx[x] + ' = '}call {ldt(x.dtype, x.max_numel())} @{f.arg.code}({', '.join(f'{lparam(y)} {ctx[y]}' for y in x.src[1:])})"),
 ])
 
 pm_widen_uidx = PatternMatcher([
@@ -184,7 +187,7 @@ class LLVMRenderer(Renderer):
       pm_manual_bf16_cast+pm_widen_uidx if target.arch != "gfx950" else pm_widen_uidx
   def _render_fn(self, name:str, args:list[tuple[str,UOp]], kernel:list[str], prefix:list[str]|None=None) -> str:
     # Buffer views may start at an offset from the aligned allocation.
-    tys = [ldt(u.dtype, ptr=u.addrspace != AddrSpace.ALU) for _,u in args]
+    tys = [ldt(u.dtype, u.max_numel() if u.addrspace is AddrSpace.ALU else 1, ptr=u.addrspace is not AddrSpace.ALU) for _,u in args]
     sargs = ", ".join(f"{t}{' noalias' if u.addrspace == AddrSpace.GLOBAL else ''} {name}" for t,(name,u) in zip(tys, args))
     return "\n".join((prefix or []) + [f"define{' ' + self.abi if self.abi else ''} void @{name}({sargs}) #0", "{"] + kernel + ["  ret void\n}"])
   def _render_kernel(self, uops: list[UOp], prefix:list[str]|None=None, name="test") -> tuple[tuple[str, ...], str]:
@@ -232,6 +235,7 @@ class LLVMRenderer(Renderer):
         if l is None:
           raise RuntimeError(f"failed to render {u.op} with {u.dtype} srcs {[x.dtype for x in u.src]}")
         kernel.append(l)
+    self._last_args, self._last_name = tuple(args), name
     return tuple(local_args), self._render_fn(name, args, kernel, prefix)
 
 class CPULLVMRenderer(LLVMRenderer):
@@ -242,7 +246,7 @@ class CPULLVMRenderer(LLVMRenderer):
   string_rewrite = base_rewrite
   def render(self, uops: list[UOp]) -> str: return "\n".join((k:=self._render_kernel(uops))[0] + (k[1], self._render_footer(uops)))
   def _render_footer(self, uops: list[UOp]) -> str:
-    decls = {x.body.arg.code: f"declare {ldt(x.dtype)} @{x.body.arg.code}({', '.join(map(lparam, x.src[1:]))})"
+    decls = {x.body.arg.code: f"declare {ldt(x.dtype, x.max_numel())} @{x.body.arg.code}({', '.join(map(lparam, x.src[1:]))})"
              for x in uops if x.op is Ops.CALL and x.body.op is Ops.NATIVE}
     decls |= {x.body.src[0].arg.function_name: f"declare void @{x.body.src[0].arg.function_name}({', '.join(map(lparam, x.body.arg.params))})"
               for x in uops if x.op is Ops.CALL and x.body.op is Ops.PROGRAM}

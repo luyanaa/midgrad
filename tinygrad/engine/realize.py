@@ -19,7 +19,7 @@ def get_call_kernels(call:UOp) -> list[tuple[str, UOp, tuple|None]]:
     kernels:list[tuple[str, UOp, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, call, None)]
     return kernels + [(d, call, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
   ast = call.body
-  if ast.op is Ops.NATIVE and ast.arg.code == "validate": return []
+  if ast.op is Ops.NATIVE and (ast.arg.code == "validate" or ast.arg.code.startswith("plan_")): return []
   return [(d, call, None) for d in to_tuple(call.device if ast.op is Ops.STORE else get_call_arg_uops(call)[0].device)]
 
 # **************** Stat ****************
@@ -88,6 +88,7 @@ class ExecContext:
   wait: bool = False
   timeout: int|None = None
   cache: bool = True
+  plan_tags: set[int] = field(default_factory=set)
 
 def _resolve(b:UOp, inputs:tuple[UOp, ...]) -> UOp:
   if b.op in (Ops.MSELECT, Ops.SHRINK, Ops.BITCAST, Ops.GETADDR): return b.replace(src=(_resolve(b.src[0], inputs), *b.src[1:]))
@@ -161,12 +162,47 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
     return float(en-st) / Device[device].timestamp_divider / 1e6
   return ets + [_prof_tm(d, prof) if ctx.wait else None for d, _, _, prof, *_ in info.kernels if prof]
 
+def _plan_const(ctx:ExecContext, x:UOp) -> int:
+  return int(_resolve(x, ctx.input_uops).val)
+
+def _plan_view(ctx:ExecContext, u:UOp) -> memoryview:
+  r = _resolve(u, ctx.input_uops)
+  if r.op is Ops.BINARY: return memoryview(r.arg)
+  b = _buffer(u, ctx.input_uops)
+  if b.get_storage().host is None:
+    raise RuntimeError("plan_dma requires host-visible buffers")
+  return b.host.view(fmt='B')
+
+def exec_plan_dma(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
+  nbytes, src_off, dst_off, tag = (_plan_const(ctx, call.src[i]) for i in range(3, 7))
+  src_mv, dst_mv = _plan_view(ctx, call.src[1]), _plan_view(ctx, call.src[2])
+  if nbytes > src_mv.nbytes - src_off or nbytes > dst_mv.nbytes - dst_off:
+    raise RuntimeError(f"plan_dma out of bounds: {nbytes=} {src_off=} {dst_off=}")
+  dst_mv[dst_off:dst_off+nbytes] = src_mv[src_off:src_off+nbytes]
+  if tag: ctx.plan_tags.add(tag)
+  return []
+
+def exec_plan_lock(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
+  kind = ast.arg.code.removeprefix("plan_lock_")
+  lock_id, count = _plan_const(ctx, call.src[1]), _plan_const(ctx, call.src[2])
+  if kind == "signal": ctx.plan_tags.add(lock_id)
+  elif kind == "wait":
+    if lock_id not in ctx.plan_tags:
+      raise RuntimeError(f"plan_lock_wait on unsignaled tag {lock_id}")
+  elif kind in ("acquire", "release", "barrier"):
+    pass
+  else:
+    raise RuntimeError(f"unknown plan lock kind {kind!r}")
+  return []
+
 pm_exec = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="ast"),), name="call", allow_any_len=True), exec_copy),
   (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="ast"),), name="call", allow_any_len=True),
    lambda ctx, call, ast: exec_hcq(ctx, call, ast) if call.arg.hcq is not None else exec_kernel(ctx, call, ast)),
   (UPat(Ops.CALL, src=(UPat.native("validate", name="ast"),), name="call", allow_any_len=True), exec_validate),
-])
+  (UPat(Ops.CALL, src=(UPat.native("plan_dma", name="ast"),), name="call", allow_any_len=True), exec_plan_dma),
+] + [(UPat(Ops.CALL, src=(UPat.native(f"plan_lock_{kind}", name="ast"),), name="call", allow_any_len=True), exec_plan_lock)
+     for kind in ("acquire", "release", "barrier", "wait", "signal")])
 
 def devices_of(linear:UOp) -> list[str]:
   return sorted({d for u in linear.toposort() if u.op in {Ops.BUFFER, Ops.PARAM, Ops.ALLOC, Ops.EXTERN} for d in to_tuple(u.device) if d is not None})

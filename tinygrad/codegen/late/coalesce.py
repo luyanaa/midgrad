@@ -142,7 +142,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     # allowed lengths (copied in)
     lengths = []
     must_divide = True
-    if ctx.target.device == "DSP":
+    if ctx.vector_bytes > 0:
+      # TODO: these lengths are still lane counts; vector_bytes is the capability flag that selects the vector path
       lengths = [128,64,32,16,8,4]
       must_divide = False
     elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:

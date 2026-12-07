@@ -67,6 +67,19 @@ cuda_sm89: list[TensorCore] = cuda_sm80 + cuda_81632_f8
 
 def get_cuda(arch): return cuda_sm89 if (ver:=int(arch[3:])) >= 89 else cuda_sm80 if ver >= 80 else cuda_sm75 if ver >= 75 else []
 
+# ***** DSP *****
+
+# (N=1, M=32, K=4): one HVX vrmpybv is 32 independent signed-byte dot4 operations.
+# Qualcomm Hexagon V73 HVX PRM 80-N2040-54 Rev. AB, 6.8, p.161-162:
+#   Vx.w += vrmpy(Vu.b, Vv.b) =>
+#   Vx.w[i] += sum(j=0..3) Vu.w[i].b[j] * Vv.w[i].b[j]
+# LLVM: llvm.hexagon.V6.vrmpybv.acc.128B(<32 x i32>, <32 x i32>, <32 x i32>)
+# The low two element bits are k0/k1 so each 32-bit lane is four contiguous bytes.
+dsp_int8_dot4 = TensorCore(dtype_in=dtypes.int8, dtype_out=dtypes.int32,
+  frag_a=((), ("k0", "k1", "m0", "m1", "m2", "m3", "m4")),
+  frag_b=((), ("k0", "k1")),
+  frag_c=((), ("m0", "m1", "m2", "m3", "m4")))
+
 # ***** AMD *****
 
 # https://gpuopen.com/learn/wmma_on_rdna3/
