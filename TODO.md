@@ -40,6 +40,8 @@
 
 ## TilePlanner
 
+- [x] Add remote qemu validation for segmented/non-contiguous DevicePlan execution.
+
 - [x] Support segmented DMA for non-contiguous tiles when `segmented=True`.
 - [x] Extend the tile optimizer to search non-contiguous tile shapes; `non_contiguous=True`
   expands to N-D axis splits with a bounded fallback.

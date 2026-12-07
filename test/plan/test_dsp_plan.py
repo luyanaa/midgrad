@@ -41,6 +41,24 @@ class TestDSPPlan(unittest.TestCase):
     self.assertIn("_t1_", rt.prefetch_log[2])
     self.assertEqual(list(out["g_out"].cast("i")), [10 + i for i in range(10)])
 
+  def test_dsp_segmented_plan_mock(self):
+    if shutil.which("qemu-hexagon-static") is None:
+      self.skipTest("qemu-hexagon-static not available")
+    plan = SimpleTilePlanner(TargetProfile(device="DSP", local_memory=1 << 20), (2, 2),
+                             double_buffer=False, segmented=True).plan(
+      (3, 4), dtypes.int32, (pack(range(12)), pack([10] * 12)), kernel_body=add_body,
+    )
+    self.assertTrue(any(d.segments for d in plan.dmas))
+    os.environ["MOCKDSP"] = "1"
+    getenv.cache_clear()
+    try:
+      with Context(DEV="DSP:LLVM"):
+        out = DSPPlanRuntime(mock=True).run(plan)
+    finally:
+      os.environ.pop("MOCKDSP", None)
+      getenv.cache_clear()
+    self.assertEqual(list(out["g_out"].cast("i")), [10 + i for i in range(12)])
+
 
 if __name__ == "__main__":
   unittest.main()
