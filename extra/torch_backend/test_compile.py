@@ -1,6 +1,8 @@
 # https://pytorch.org/tutorials/intermediate/torch_compile_tutorial.html
 import torch
 import torch._dynamo
+from tinygrad.nn.torch import enable_torch_backend
+enable_torch_backend(set_default=False)
 from extra.torch_backend.backend import unwrap, wrap
 
 from torch._dynamo.backends.registry import register_backend

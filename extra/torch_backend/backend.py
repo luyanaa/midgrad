@@ -9,7 +9,11 @@ import torch.lib
 TORCH_DEBUG = getenv("TORCH_DEBUG")
 import torch, pathlib, operator, functools, weakref
 torch.autograd.grad_mode.set_multithreading_enabled(False)
-from tinygrad.dtype import _from_torch_dtype, _to_torch_dtype
+from tinygrad.dtype import _from_torch_dtype as _raw_from_torch_dtype, _to_torch_dtype
+
+def _from_torch_dtype(torch_dtype):
+  try: return _raw_from_torch_dtype(torch_dtype)
+  except KeyError as e: raise TypeError(f"tinygrad torch backend does not support torch dtype {torch_dtype}") from e
 
 # https://pytorch.org/docs/stable/torch.compiler_ir.html
 
@@ -18,16 +22,35 @@ def _to_torch_device(device: str): return torch.device("tiny", int(device.partit
 
 import torch.utils.cpp_extension
 mod = torch.utils.cpp_extension.load(name="custom_device_extension", sources=[str(pathlib.Path(__file__).parent / "wrapped_tensor.cpp")])
-# TODO: this assumes a contiguous source, so PERMUTE/EXPAND/PAD/FLIP are wrong. UOp.contiguous_view_offset does it
-# properly, but it needs a device (these are deviceless)
+mod.set_device_count(getenv("GPUS", 1))
+# PERMUTE/EXPAND/PAD/FLIP have no single storage offset (see UOp.contiguous_view_offset), so they stay approximate.
 alias_ops = GroupOp.Movement | {Ops.BITCAST, Ops.DETACH, Ops.AFTER}
-def calculate_storage_offset(x: Tensor) -> int:
+def _legacy_storage_offset(x: Tensor) -> int:
   offset, u = 0, x.uop
   while u.op in alias_ops:
     if u.op is Ops.SHRINK:
       u_strides = strides_for_shape(u.src[0].shape)
       for i, (start, _) in enumerate(u.marg): offset += start * u_strides[i]
     u = u.src[0]
+  return offset
+
+def calculate_storage_offset(x: Tensor) -> int:
+  # replay the view chain from the base: each SHRINK must use the base-relative strides, otherwise nested
+  # shrinks double-count (e.g. arange(100).reshape(10,10)[2:8,2:8][1:3,1:3] starts at 33, not 29)
+  chain, u = [], x.uop
+  while u.op in alias_ops:
+    chain.append(u)
+    u = u.src[0]
+  shape, strides, offset = tuple(u.shape), strides_for_shape(u.shape), 0
+  for v in reversed(chain):
+    if v.op is Ops.SHRINK:
+      offset += sum(start * stride for start, stride in zip((m[0] for m in v.marg), strides))
+      shape = tuple(end - start for start, end in v.marg)
+    elif v.op is Ops.RESHAPE:
+      if strides != strides_for_shape(shape): return _legacy_storage_offset(x)
+      shape, strides = tuple(v.shape), strides_for_shape(v.shape)
+    elif v.op in {Ops.AFTER, Ops.DETACH, Ops.BITCAST}: pass
+    else: return _legacy_storage_offset(x)
   return offset
 def wrap(x: Tensor, dev: torch.device|None=None) -> torch.Tensor:
   x._strides = strides_for_shape(x.shape) # always recalculate
@@ -49,7 +72,7 @@ class TinyBackend:
   def current_device(self): return 0
   def _is_in_bad_fork(self): return False
   def manual_seed_all(self, seed: int): Tensor.manual_seed(seed)
-  def device_count(self): return getenv("GPUS", 1) # TODO: device count in tiny?
+  def device_count(self): return mod.get_device_count()
 torch.utils.rename_privateuse1_backend("tiny")
 torch._register_device_module("tiny", TinyBackend())
 torch.utils.generate_methods_for_privateuse1_backend()

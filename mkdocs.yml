@@ -8,6 +8,7 @@ nav:
   - Quickstart: quickstart.md
   - Showcase: showcase.md
   - MNIST Tutorial: mnist.md
+  - PyTorch compatibility: torch_backend.md
   - API Reference:
     - Tensor:
       - tensor/index.md

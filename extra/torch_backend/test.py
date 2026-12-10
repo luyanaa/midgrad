@@ -963,6 +963,11 @@ class TestBackendHelpers(unittest.TestCase):
     t = t.reshape(100)
     assert extra.torch_backend.backend.calculate_storage_offset(t) == orig_offset
 
+  def test_calculate_storage_offset_nested_shrinks(self):
+    # strides must be relative to the base: 3*10 + 3 = 33, not 29 from recomputing at each shrink
+    t = Tensor.arange(100).reshape(10, 10)[2:8, 2:8][1:3, 1:3]
+    assert extra.torch_backend.backend.calculate_storage_offset(t) == 33
+
   def test_slice_values_match_torch(self):
     torch_cpu = torch.arange(100, dtype=torch.float32).reshape(10, 10)
     torch_tiny = torch_cpu.to(device)

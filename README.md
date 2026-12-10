@@ -64,6 +64,7 @@ ThunderCCL informs the topology/path-planning side.
 - ✅ Similar: eager `Tensor` API, autograd, `optim`, basic datasets and layers.
 - ✅ You can write familiar training loops.
 - 🔁 Unlike PyTorch, the entire compiler and IR are visible and hackable.
+- ✅ PyTorch compatibility mode: run PyTorch code with tinygrad as the `tiny` device via `tinygrad.nn.torch.enable_torch_backend()` (see [docs/torch_backend.md](docs/torch_backend.md)).
 
 **JAX**
 

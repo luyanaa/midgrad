@@ -2,7 +2,8 @@ from PIL import Image
 from tinygrad.helpers import getenv, GlobalCounters
 import torch, torchvision, pathlib, warnings
 import torchvision.transforms as transforms
-import extra.torch_backend.backend
+from tinygrad.nn.torch import enable_torch_backend
+enable_torch_backend()
 device = "tiny"
 torch.set_default_device(device)
 

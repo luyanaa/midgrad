@@ -4,6 +4,11 @@
 #include <torch/csrc/PyInterpreter.h>
 #include <ATen/OpaqueTensorImpl.h>
 
+// the python device module owns the device count (GPUS), the C++ guard has to report the same value
+static int64_t tiny_device_count = 1;
+void set_device_count(int64_t count) { tiny_device_count = count; }
+int64_t get_device_count() { return tiny_device_count; }
+
 // register guard
 namespace at {
 namespace detail {
@@ -54,7 +59,7 @@ struct CustomNoOpDeviceGuardImpl : public c10::impl::DeviceGuardImplInterface
     return Stream(Stream::DEFAULT, Device(D, 0));
   }
   DeviceIndex deviceCount() const noexcept override {
-    return 1;
+    return tiny_device_count;
   }
   // Event-related functions
   void record(
@@ -147,4 +152,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wrap", &wrap_tensor);
   m.def("unwrap", &unwrap_tensor);
   m.def("update_metadata", &update_metadata);
+  m.def("set_device_count", &set_device_count);
+  m.def("get_device_count", &get_device_count);
 }

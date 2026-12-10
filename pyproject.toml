@@ -40,13 +40,15 @@ packages = [
   'tinygrad.runtime.support',
   'tinygrad.runtime.support.am',
   'tinygrad.runtime.support.rdma',
-  'tinygrad.runtime.support.nv',
   'tinygrad.uop',
   'tinygrad.viz',
+  'extra',
+  'extra.torch_backend',
 ]
 
 [tool.setuptools.package-data]
 tinygrad = ["py.typed"]
+"extra.torch_backend" = ["*.cpp"]
 "tinygrad.llm" = ["chat.html", "kernels/*.uir"]
 "tinygrad.viz" = ["index.html", "assets/**/*", "js/*"]
 
