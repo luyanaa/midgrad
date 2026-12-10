@@ -5,7 +5,7 @@ discovery and point-to-point byte transport.  This keeps the transport
 replaceable (peer copy, RDMA, MPI) without depending on a vendor CCL.
 """
 from __future__ import annotations
-import ctypes, ctypes.util, os, pickle, struct, time
+import atexit, ctypes, ctypes.util, os, pickle, struct, time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -15,6 +15,23 @@ def _mpi_lib():
     try: return ctypes.CDLL(name)
     except OSError: pass
   raise RuntimeError("no MPI shared library found")
+
+# dense collectives draw tags from a high range so they cannot match the fixed tags of the sparse paths
+_DENSE_TAG_BASE, _DENSE_TAG_SPAN = 1 << 22, 1 << 24
+_REDUCE_UFS = {"sum": "add", "max": "maximum", "min": "minimum", "prod": "multiply"}
+# the op a scheduled collective passes as a const: a call can only carry consts, never a python object
+REDUCE_OPS: tuple[str, ...] = tuple(_REDUCE_UFS)
+
+# A scheduled collective is a NATIVE call, and a call can only carry consts and buffers. Process groups register
+# their communicator here and pass the id, so the exec rule can find the transport without the graph holding it.
+_COMMS: dict[int, MPIComm] = {}
+def register_comm(comm:"MPIComm") -> int:
+  cid = max(_COMMS, default=-1) + 1
+  _COMMS[cid] = comm
+  return cid
+def comm_by_id(cid:int) -> "MPIComm":
+  if (comm:=_COMMS.get(cid)) is None: raise RuntimeError(f"no communicator is registered with id {cid}")
+  return comm
 
 
 @dataclass(frozen=True)
@@ -99,8 +116,9 @@ class TopologyGraph:
 class MPIComm:
   """Open MPI/MPICH-compatible ctypes transport.
 
-  Only sendrecv, barrier and rank/size are used.  allreduce is implemented as
-  reduce-scatter + allgather over sendrecv.
+  Only sendrecv, nonblocking p2p, barrier, rank/size and communicator splitting are used: every collective is
+  built here out of those, so the transport stays replaceable without depending on a vendor CCL.  Reductions
+  run as whole-buffer numpy ufuncs, never per element.
   """
   lib: ctypes.CDLL | None = None
   world: int | None = None
@@ -109,6 +127,10 @@ class MPIComm:
   _initialized: bool = False
   _byte: int | None = None
   local_size: int | None = None
+  # a communicator made by split(): it has a handle already and must not re-init MPI or finalize it
+  parent: "MPIComm | None" = None
+  world_rank: int | None = None
+  world_size: int | None = None
 
   def __post_init__(self):
     if self.lib is None: self.lib = _mpi_lib()
@@ -138,30 +160,78 @@ class MPIComm:
     lib.MPI_Waitall.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
     lib.MPI_Waitall.restype = ctypes.c_int
     lib.MPI_Barrier.argtypes = [ctypes.c_void_p]; lib.MPI_Barrier.restype = ctypes.c_int
+    for name, extra in (("MPI_Send", ()), ("MPI_Recv", (ctypes.c_void_p,))):
+      getattr(lib, name).argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, *extra]
+      getattr(lib, name).restype = ctypes.c_int
+    lib.MPI_Comm_split.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    lib.MPI_Comm_split.restype = ctypes.c_int
+    lib.MPI_Comm_free.argtypes = [ctypes.c_void_p]; lib.MPI_Comm_free.restype = ctypes.c_int
+    lib.MPI_Finalized.argtypes = [ctypes.POINTER(ctypes.c_int)]; lib.MPI_Finalized.restype = ctypes.c_int
     lib.MPI_Finalize.argtypes = []; lib.MPI_Finalize.restype = ctypes.c_int
-    self.world = lib.MPI_Comm_f2c(0)
+    if self.world is None: self.world = lib.MPI_Comm_f2c(0)
     rank, size = ctypes.c_int(), ctypes.c_int()
     lib.MPI_Comm_rank(self.world, ctypes.byref(rank)); lib.MPI_Comm_size(self.world, ctypes.byref(size))
     self.rank, self.size, self._byte = rank.value, size.value, lib.MPI_Type_f2c(1)
+    if self.parent is None: self.world_rank, self.world_size = self.rank, self.size
+    else: self.world_rank, self.world_size = self.parent.world_rank, self.parent.world_size
     env_local = os.getenv("MPI_LOCAL_SIZE") or os.getenv("OMPI_COMM_WORLD_LOCAL_SIZE")
     self.local_size = int(self.local_size if self.local_size is not None else (env_local or self.size))
     if self.local_size <= 0 or self.size % self.local_size: raise ValueError(f"local_size={self.local_size} does not divide world size={self.size}")
     self.num_nodes, self.node_id, self.local_rank = self.size // self.local_size, self.rank // self.local_size, self.rank % self.local_size
+    self._seq = 0
+    # the process group registry keeps the initializing communicator alive past the last reference, so __del__
+    # would run during module teardown, too late for MPI to accept the finalize. Hook shutdown directly instead.
+    if self._initialized: atexit.register(self.finalize)
+
+  def finalize(self) -> None:
+    """End MPI once, from the communicator that started it. Safe to call more than once."""
+    if self.lib is None or self.parent is not None or not self._initialized: return
+    done = ctypes.c_int()
+    self.lib.MPI_Finalized(ctypes.byref(done))
+    if not done.value: self.lib.MPI_Finalize()
 
   def __del__(self):
-    if self._initialized and self.lib is not None:
-      try: self.lib.MPI_Finalize()
-      except Exception: pass
+    try: self.finalize()
+    except Exception: pass
+
+  def split(self, color:int, key:int|None=None, local_size:int|None=None) -> "MPIComm":
+    """Split this communicator into disjoint sub-communicators, one per `color`.
+
+    `color` < 0 leaves the rank out of every new communicator (MPI_UNDEFINED). Ranks with the same color are
+    ordered by `key` (their rank in this communicator by default), which is what makes a sub-communicator's
+    rank ordering the caller's responsibility rather than MPI's.
+
+    `local_size` defaults to 1 for a sub-communicator: the number of group ranks per node is only uniform for
+    the world, so a sub-group cannot assume a hierarchy and falls back to the flat algorithms.
+    """
+    new = ctypes.c_void_p()
+    if (rc:=self.lib.MPI_Comm_split(self.world, color, self.rank if key is None else key, ctypes.byref(new))) != 0:
+      raise RuntimeError(f"MPI_Comm_split failed: {rc}")
+    return MPIComm(lib=self.lib, world=new.value, parent=self, local_size=1 if local_size is None else local_size)
 
   def barrier(self) -> None:
     if (rc:=self.lib.MPI_Barrier(self.world)) != 0: raise RuntimeError(f"MPI_Barrier failed: {rc}")
 
+  _empty_byte = bytearray(1)  # a pointer MPI may pass with count 0; from_buffer rejects zero-sized views
+  @classmethod
+  def _ptr(cls, mv:memoryview) -> ctypes.c_void_p:
+    return ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mv if mv.nbytes else cls._empty_byte)))
+
   def sendrecv(self, send:memoryview, recv:memoryview, dst:int, src:int, tag:int=0) -> None:
     if not send.c_contiguous or not recv.c_contiguous: raise ValueError("send/recv buffers must be contiguous")
-    send_ptr = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(send)))
-    recv_ptr = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(recv)))
-    rc = self.lib.MPI_Sendrecv(send_ptr, send.nbytes, self._byte, dst, tag, recv_ptr, recv.nbytes, self._byte, src, tag, self.world, None)
+    rc = self.lib.MPI_Sendrecv(self._ptr(send), send.nbytes, self._byte, dst, tag, self._ptr(recv), recv.nbytes, self._byte,
+                               src, tag, self.world, None)
     if rc != 0: raise RuntimeError(f"MPI_Sendrecv failed: {rc}")
+
+  def send(self, buf:memoryview, dst:int, tag:int=0) -> None:
+    """One-way blocking send of a contiguous buffer."""
+    if not buf.c_contiguous: raise ValueError("send buffer must be contiguous")
+    if (rc:=self.lib.MPI_Send(self._ptr(buf), buf.nbytes, self._byte, dst, tag, self.world)) != 0: raise RuntimeError(f"MPI_Send failed: {rc}")
+
+  def recv(self, buf:memoryview, src:int, tag:int=0) -> None:
+    """One-way blocking receive into a contiguous buffer."""
+    if not buf.c_contiguous: raise ValueError("recv buffer must be contiguous")
+    if (rc:=self.lib.MPI_Recv(self._ptr(buf), buf.nbytes, self._byte, src, tag, self.world, None)) != 0: raise RuntimeError(f"MPI_Recv failed: {rc}")
 
   def sendrecv_bytes(self, send:bytes, dst:int, src:int, tag:int=0) -> bytes:
     """Variable-length sendrecv: a length header followed by the payload."""
@@ -173,9 +243,6 @@ class MPIComm:
     recv_body = bytearray(max(n, 1))
     self.sendrecv(memoryview(send_body), memoryview(recv_body), dst, src, tag+1)
     return bytes(recv_body[:n])
-
-  def _ptrs(self, mvs:list[memoryview]) -> list[ctypes.c_void_p]:
-    return [ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mv))) for mv in mvs]
 
   def _waitall(self, reqs) -> None:
     arr = (ctypes.c_void_p * len(reqs))(*reqs)
@@ -385,27 +452,144 @@ class MPIComm:
     self.allreduce(data, op=op, dtype=dtype)
     return data
 
-  def allreduce(self, buf:memoryview, op:str|Callable="sum", dtype:str="f") -> None:
-    """In-place ring allreduce over a writable contiguous buffer."""
-    flat = buf.cast("B").cast(dtype)
-    n = len(flat)
-    if n % self.size: raise ValueError(f"allreduce requires element count divisible by world size ({n} % {self.size})")
+  # ***** dense collectives *****
+  # every collective below is in-place over writable contiguous memoryviews and reduces with a whole-buffer
+  # numpy ufunc. tags come from a per-communicator counter rather than a fixed base: SPMD guarantees every rank
+  # reaches the collectives in the same order, so the counter stays in sync and two interleaved collectives on
+  # the same communicator cannot match each other's messages.
+
+  def _bounds(self, n:int) -> list[tuple[int, int]]:
+    """Chunk boundaries of `n` elements over this communicator, at most one element of remainder."""
     sizes = [n//self.size + (1 if i < n % self.size else 0) for i in range(self.size)]
-    starts = [sum(sizes[:i]) for i in range(self.size+1)]
-    chunks = [flat[starts[i]:starts[i+1]] for i in range(self.size)]
-    import operator
-    red = {"sum": operator.add, "max": max, "min": min}[op] if isinstance(op, str) else op
-    # reduce-scatter; after this rank r owns chunk (r+1) % size
+    starts = [0]
+    for s in sizes: starts.append(starts[-1]+s)
+    return [(starts[i], starts[i+1]) for i in range(self.size)]
+
+  def _next_tag(self) -> int:
+    """A tag base for one collective: the stride leaves room for every step and every peer tag of a single call."""
+    self._seq += 1
+    return _DENSE_TAG_BASE + ((self._seq * 4 * self.size) % _DENSE_TAG_SPAN)
+
+  @staticmethod
+  def _reduce(op:str|Callable, dtype):
+    """(reduction, numpy dtype) for a buffer: a numpy ufunc for the named ops, element-wise for a python callable."""
+    import numpy as np
+    dt = np.dtype(dtype)
+    if isinstance(op, str):
+      if op not in _REDUCE_UFS: raise ValueError(f"unknown reduce op {op!r}, expected one of {sorted(_REDUCE_UFS)}")
+      return getattr(np, _REDUCE_UFS[op]), dt
+    return (lambda a, b, out: np.fromiter((op(x, y) for x, y in zip(a, b)), dtype=dt, count=a.size)), dt
+
+  def _reduce_scatter_ring(self, arr, red, tag:int) -> None:
+    """In-place ring reduce-scatter over `arr`: afterwards rank r holds the reduced chunk (r+1) % size."""
+    import numpy as np
+    bounds = self._bounds(arr.size)
+    nxt, prv = (self.rank+1) % self.size, (self.rank-1) % self.size
+    tmp = np.empty(max(e-s for s, e in bounds), dtype=arr.dtype)
     for step in range(self.size-1):
-      send_idx = (self.rank - step) % self.size
-      recv_idx = (self.rank - step - 1) % self.size
-      recv_chunk = memoryview(bytearray(chunks[recv_idx].nbytes)).cast(dtype)
-      self.sendrecv(chunks[send_idx], recv_chunk, (self.rank+1)%self.size, (self.rank-1)%self.size, 100+step)
-      for j, v in enumerate(recv_chunk): chunks[recv_idx][j] = red(chunks[recv_idx][j], v)
-    # allgather
+      s0, s1 = bounds[(self.rank-step) % self.size]
+      r0, r1 = bounds[(self.rank-step-1) % self.size]
+      recv = tmp[:r1-r0]
+      self.sendrecv(arr[s0:s1].data, recv.data, nxt, prv, tag+step)
+      red(arr[r0:r1], recv, out=arr[r0:r1])
+
+  def _allgather_ring(self, arr, off:int, tag:int) -> None:
+    """In-place ring allgather into `arr`; rank r already holds the fully reduced block at `(r+off) % size`.
+
+    `off` is 0 when every rank starts from its own block (a plain allgather) and 1 after a ring reduce-scatter,
+    which leaves the reduced block one position ahead.
+    """
+    import numpy as np
+    bounds = self._bounds(arr.size)
+    nxt, prv = (self.rank+1) % self.size, (self.rank-1) % self.size
+    tmp = np.empty(max(e-s for s, e in bounds), dtype=arr.dtype)
     for step in range(self.size-1):
-      send_idx = (self.rank - step + 1) % self.size
-      recv_idx = (self.rank - step) % self.size
-      recv_chunk = memoryview(bytearray(chunks[recv_idx].nbytes)).cast(dtype)
-      self.sendrecv(chunks[send_idx], recv_chunk, (self.rank+1)%self.size, (self.rank-1)%self.size, 200+step)
-      chunks[recv_idx][:] = recv_chunk
+      s0, s1 = bounds[(self.rank+off-step) % self.size]
+      r0, r1 = bounds[(self.rank+off-step-1) % self.size]
+      recv = tmp[:r1-r0]
+      self.sendrecv(arr[s0:s1].data, recv.data, nxt, prv, tag+step)
+      arr[r0:r1] = recv
+
+  def allreduce(self, buf:memoryview, op:str|Callable="sum", dtype:str="f") -> None:
+    """In-place allreduce over a writable contiguous buffer (ring reduce-scatter then ring allgather)."""
+    import numpy as np
+    if self.size == 1: return
+    flat = buf.cast("B").cast(dtype)
+    red, dt = self._reduce(op, dtype)
+    arr = np.frombuffer(flat, dtype=dt, count=len(flat))
+    if arr.size == 0: return
+    tag = self._next_tag()
+    self._reduce_scatter_ring(arr, red, tag)
+    self._allgather_ring(arr, 1, tag+self.size)
+
+  def reduce_scatter(self, sendbuf:memoryview, recvbuf:memoryview, op:str|Callable="sum", dtype:str="f") -> None:
+    """Reduce over the group and keep only this rank's chunk: `sendbuf` is reduced in place, `recvbuf` gets the slice."""
+    import numpy as np
+    send = sendbuf.cast("B").cast(dtype)
+    recv = recvbuf.cast("B").cast(dtype)
+    if self.size == 1:
+      recv[:] = send
+      return
+    red, dt = self._reduce(op, dtype)
+    arr = np.frombuffer(send, dtype=dt, count=len(send))
+    if arr.size: self._reduce_scatter_ring(arr, red, self._next_tag())
+    s0, s1 = self._bounds(arr.size)[(self.rank+1) % self.size]
+    np.frombuffer(recv, dtype=dt, count=len(recv))[:] = arr[s0:s1]
+
+  def allgather(self, sendbuf:memoryview, recvbuf:memoryview, dtype:str="f") -> None:
+    """Gather this rank's block into `recvbuf` on every rank, ordered by rank."""
+    import numpy as np
+    send = sendbuf.cast("B").cast(dtype)
+    recv = recvbuf.cast("B").cast(dtype)
+    dt = np.dtype(dtype)
+    arr = np.frombuffer(recv, dtype=dt, count=len(recv))
+    s0, s1 = self._bounds(arr.size)[self.rank]
+    if self.size == 1:
+      recv[:] = send
+      return
+    arr[s0:s1] = np.frombuffer(send, dtype=dt, count=len(send))
+    self._allgather_ring(arr, 0, self._next_tag())
+
+  def broadcast(self, buf:memoryview, root:int=0, dtype:str="f") -> None:
+    """In-place broadcast from `root` over a binomial tree (log2(size) rounds, one message per rank per round)."""
+    import numpy as np
+    if self.size == 1: return
+    if not 0 <= root < self.size: raise ValueError(f"root {root} out of range for size {self.size}")
+    flat = buf.cast("B").cast(dtype)
+    arr = np.frombuffer(flat, dtype=np.dtype(dtype), count=len(flat))
+    tag, rel, step = self._next_tag(), (self.rank-root) % self.size, 1
+    # recursive halving: rel < step already has the data and forwards to rel+step, the next `step` ranks receive
+    while step < self.size:
+      if rel < step:
+        if rel+step < self.size: self.send(arr.data, (rel+step+root) % self.size, tag+step)
+      elif rel < 2*step:
+        self.recv(arr.data, (rel-step+root) % self.size, tag+step)
+      step <<= 1
+
+  def alltoall(self, sendbuf:memoryview, recvbuf:memoryview, dtype:str="f") -> None:
+    """Equal-size all-to-all: block j of `sendbuf` goes to rank j, block i of `recvbuf` comes from rank i."""
+    import numpy as np
+    if self.size == 1:
+      recvbuf[:] = sendbuf
+      return
+    send, recv = sendbuf.cast("B").cast(dtype), recvbuf.cast("B").cast(dtype)
+    dt = np.dtype(dtype)
+    sarr, rarr = np.frombuffer(send, dtype=dt, count=len(send)), np.frombuffer(recv, dtype=dt, count=len(recv))
+    if sarr.size % self.size or rarr.size % self.size: raise ValueError("alltoall needs both buffers divisible by world size")
+    sn, rn = sarr.size//self.size, rarr.size//self.size
+    tag = self._next_tag()
+    peers = [p for p in range(self.size) if p != self.rank]
+    reqs = []
+    # the tag identifies the destination, not the peer: a receiver only ever posts one source per tag, so
+    # keying on the destination lets both sides compute the same tag without a symmetric pair function
+    for p in peers:
+      req = ctypes.c_void_p(); reqs.append(req)
+      if (rc:=self.lib.MPI_Irecv(rarr[p*rn:(p+1)*rn].ctypes.data_as(ctypes.c_void_p), rn*dt.itemsize, self._byte, p,
+                                  tag+self.rank, self.world, ctypes.byref(reqs[-1]))) != 0: raise RuntimeError(f"MPI_Irecv failed: {rc}")
+    for p in peers:
+      req = ctypes.c_void_p(); reqs.append(req)
+      if (rc:=self.lib.MPI_Isend(sarr[p*sn:(p+1)*sn].ctypes.data_as(ctypes.c_void_p), sn*dt.itemsize, self._byte, p,
+                                  tag+p, self.world, ctypes.byref(reqs[-1]))) != 0: raise RuntimeError(f"MPI_Isend failed: {rc}")
+    self._waitall(reqs)
+    rarr[self.rank*rn:(self.rank+1)*rn] = sarr[self.rank*sn:(self.rank+1)*sn]
+

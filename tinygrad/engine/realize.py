@@ -195,6 +195,33 @@ def exec_plan_lock(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
     raise RuntimeError(f"unknown plan lock kind {kind!r}")
   return []
 
+def _pg_view(ctx:ExecContext, u:UOp) -> memoryview:
+  """The bytes of a collective argument. The transport runs in this process, so the storage must be mapped here."""
+  b = _buffer(u, ctx.input_uops)
+  if b.get_storage().host is None: raise RuntimeError(f"a process group collective needs host-visible storage, {u.device} is not")
+  mv = b.host.view(fmt='B')
+  return mv.mv if hasattr(mv, "mv") else mv  # MMIOInterface wraps the memoryview
+
+def exec_pg(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
+  """Run one cross-process collective on its group's communicator.
+
+  Args are `(comm_id, buf[, buf2][, op_or_root])`: the buffers are host-visible, so the transport moves them in
+  place, and the buffers are the call's dependencies, so the scheduler orders it after their producers. Every
+  rank runs the same collectives.
+  """
+  from tinygrad.runtime.support.comm import REDUCE_OPS, comm_by_id
+  kind, comm = ast.arg.code.removeprefix("pg_"), comm_by_id(_plan_const(ctx, call.src[1]))
+  if kind == "identity": return []  # a graph marker: no transport, its backward carries the collective
+  a, fmt = _pg_view(ctx, call.src[2]), call.src[2].dtype.fmt
+  if fmt is None: raise RuntimeError(f"pg_{kind} cannot move {call.src[2].dtype}: no struct format")
+  if kind == "allreduce": comm.allreduce(a, REDUCE_OPS[_plan_const(ctx, call.src[3])], fmt)
+  elif kind == "broadcast": comm.broadcast(a, _plan_const(ctx, call.src[3]), fmt)
+  elif kind == "allgather": comm.allgather(a, _pg_view(ctx, call.src[3]), fmt)
+  elif kind == "reduce_scatter": comm.reduce_scatter(a, _pg_view(ctx, call.src[3]), REDUCE_OPS[_plan_const(ctx, call.src[4])], fmt)
+  elif kind == "alltoall": comm.alltoall(a, _pg_view(ctx, call.src[3]), fmt)
+  else: raise RuntimeError(f"unknown process group collective {ast.arg.code!r}")
+  return []
+
 pm_exec = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="ast"),), name="call", allow_any_len=True), exec_copy),
   (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="ast"),), name="call", allow_any_len=True),
@@ -202,7 +229,9 @@ pm_exec = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat.native("validate", name="ast"),), name="call", allow_any_len=True), exec_validate),
   (UPat(Ops.CALL, src=(UPat.native("plan_dma", name="ast"),), name="call", allow_any_len=True), exec_plan_dma),
 ] + [(UPat(Ops.CALL, src=(UPat.native(f"plan_lock_{kind}", name="ast"),), name="call", allow_any_len=True), exec_plan_lock)
-     for kind in ("acquire", "release", "barrier", "wait", "signal")])
+     for kind in ("acquire", "release", "barrier", "wait", "signal")] + \
+    [(UPat(Ops.CALL, src=(UPat.native(f"pg_{kind}", name="ast"),), name="call", allow_any_len=True), exec_pg)
+     for kind in ("allreduce", "allgather", "reduce_scatter", "broadcast", "alltoall", "identity")])
 
 def devices_of(linear:UOp) -> list[str]:
   return sorted({d for u in linear.toposort() if u.op in {Ops.BUFFER, Ops.PARAM, Ops.ALLOC, Ops.EXTERN} for d in to_tuple(u.device) if d is not None})

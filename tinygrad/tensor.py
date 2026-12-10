@@ -4,6 +4,7 @@ import time, functools, sys, inspect, pathlib, hashlib, weakref
 from dataclasses import dataclass, field, replace
 from typing import Callable, cast, ParamSpec, TypeVar, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
+if TYPE_CHECKING: from tinygrad.runtime.support.group import ProcessGroup
 from tinygrad.dtype import DType, DTypeLike, dtypes, ConstType, least_upper_dtype, to_dtype, _from_np_dtype, _to_np_dtype, PyConst, AddrSpace
 from tinygrad.helpers import all_int, getenv, fetch, PROFILE, TracingKey, is_numpy_ndarray, prod, canonicalize_device_name, VALIDATE_WITH_CPU
 from tinygrad.helpers import Context, cpu_profile, disable_gc, VIZ, CAPTURING, is_disk_device, canonicalize_device
@@ -409,9 +410,12 @@ class Tensor(Mixin):
     if self.grad is not None and real.grad is not None: self.grad.replace(real.grad)
     return self.replace(real)
 
-  def shard(self, devices:tuple[str, ...], axis:int|None=None) -> Tensor:
+  def shard(self, devices:tuple[str, ...]|ProcessGroup, axis:int|None=None) -> Tensor:
     """
     Shards the tensor across the given devices. Optionally specify which axis to shard on.
+
+    A `ProcessGroup` shards across processes instead: this rank keeps its slice of a tensor every rank holds
+    whole, so the shard loads a full checkpoint into a tensor-parallel run.
 
     ```python exec="true" source="above" session="tensor" result="python"
     t = Tensor.empty(2, 4)
@@ -419,6 +423,7 @@ class Tensor(Mixin):
     ```
     """
     if self.uop.device is None: return self
+    if not isinstance(devices, tuple): return devices.shard(self, axis)
     if not isinstance(self.device, str): raise RuntimeError("can't shard a multi-device tensor")
     if len(devices) == 1: return self.to(devices[0])
     devices = tuple(canonicalize_device_name(d) for d in devices)
