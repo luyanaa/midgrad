@@ -32,7 +32,10 @@ def _storage(t:Tensor|UOp, what:str, device:str) -> Tensor:
   return t
 
 def _is_storage(u:UOp) -> bool:
-  return u.op in (Ops.BUFFER, Ops.ALLOC, Ops.PARAM, Ops.RESHAPE) and u.buf_uop.numel() == u.numel()
+  # a reshape is only storage when it views storage: treating a lazy value under a reshape as storage would
+  # let `_storage` realize it in place, splicing the graph and severing the gradient path to its producer
+  if u.op is Ops.RESHAPE: return _is_storage(u.src[0])
+  return u.op in (Ops.BUFFER, Ops.ALLOC, Ops.PARAM) and u.buf_uop.numel() == u.numel()
 
 def _capture(t:Tensor, what:str, device:str) -> Tensor:
   """`t` as a tensor the transport can take, with autograd intact either way.

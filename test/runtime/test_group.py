@@ -35,6 +35,12 @@ class TestProcessGroup(unittest.TestCase):
     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
     self.assertIn("EP_OK", r.stdout)
 
+  def test_ep_trainer(self):
+    env = {**os.environ, "PYTHONPATH": os.getcwd()}
+    r = subprocess.run(["mpirun", "-n", "2", sys.executable, __file__, "--ep-train"], capture_output=True, text=True, env=env, timeout=300)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertIn("EP_TRAIN_OK", r.stdout)
+
 if __name__ == "__main__":
   if "--worker" in sys.argv:
     import numpy as np
@@ -310,5 +316,74 @@ if __name__ == "__main__":
 
     comm.barrier()
     if comm.world_rank == 0: print("EP_OK")
+
+  elif "--ep-train" in sys.argv:
+    import numpy as np
+    from tinygrad import Tensor, dtypes, Context
+    from tinygrad.runtime.support.comm import MPIComm
+    from tinygrad.runtime.support.group import ProcessGroup
+    from tinygrad.nn.state import get_parameters, get_state_dict
+    from extra.sft.model import PackedTransformer
+    from extra.sft.ep import ep_shard_state_dict, ep_merge_state_dict
+    from extra.sft.dataloader import pack_batch
+    from extra.sft.trainer import SFTConfig, SFTTrainer
+
+    comm = MPIComm()
+    grp = ProcessGroup.world(comm, ["CPU"] * comm.size)
+    r, n = grp.rank, comm.size
+
+    def piece(k, start=0, mask_from=None):
+      tokens = np.arange(start, start + k, dtype=np.int32)
+      loss_mask = np.zeros(k, dtype=np.float32)
+      if mask_from is not None: loss_mask[mask_from:] = 1.0
+      return {"tokens": tokens, "loss_mask": loss_mask}
+
+    batch = pack_batch([piece(4, mask_from=2), piece(3, start=10, mask_from=1)], seq_len=8)
+
+    class Repeat:
+      def __next__(self): return batch
+
+    def mk_model(ep=None):
+      return PackedTransformer(dim=16, hidden_dim=32, n_heads=4, n_kv_heads=2, n_layers=1, norm_eps=1e-5,
+                               vocab_size=32, max_context=8, dtype=dtypes.float32, ep=ep, n_experts=4, top_k=2,
+                               moe_capacity_factor=float(n))
+
+    with Context(DEV="CPU"):
+      # the reference weights are rank independent: same seed, the local dispatcher for every expert
+      ref_model = mk_model()
+      Tensor.realize(*get_parameters(ref_model))
+      sd = {k: t.numpy().copy() for k, t in get_state_dict(ref_model).items()}
+
+      # the numpy layout roundtrips before any training
+      shards = ep_shard_state_dict(sd, n)
+      merged = ep_merge_state_dict(shards)
+      for k in sd: np.testing.assert_array_equal(merged[k], sd[k], err_msg=k)
+
+      # clipping is part of the comparison: a small clip_norm forces the global-norm path on both sides
+      cfg = SFTConfig(seq_len=8, grad_acc=2, lr=1e-3, warmup_steps=1, decay_steps=10, clip_norm=0.05)
+
+      # reference: the same step on one process, experts not sharded
+      ref = SFTTrainer(ref_model, Repeat(), cfg)
+      m_ref = ref.step()
+      ref_sd = {k: t.numpy().copy() for k, t in get_state_dict(ref_model).items()}
+
+      # expert parallel: same weights sliced per rank, the model runs the collectives itself
+      ep_model = mk_model(grp)
+      for k, t in get_state_dict(ep_model).items(): t.assign(Tensor(shards[r][k]))
+      ep = SFTTrainer(ep_model, Repeat(), cfg)
+      m_ep = ep.step()
+
+    assert np.isfinite(m_ep["loss"]) and np.isfinite(m_ep["grad_norm"]), (r, m_ep)
+    # the norm includes the expert weights: it exceeds the clip, so both sides scaled their grads by the same factor
+    assert m_ref["grad_norm"] > cfg.clip_norm, m_ref["grad_norm"]
+    assert np.isclose(m_ref["loss"], m_ep["loss"], rtol=1e-5), (r, m_ref["loss"], m_ep["loss"])
+    assert np.isclose(m_ref["grad_norm"], m_ep["grad_norm"], rtol=1e-5), (r, m_ref["grad_norm"], m_ep["grad_norm"])
+    # every parameter of every rank matches its slice of the single-process reference after the step
+    ref_shards = ep_shard_state_dict(ref_sd, n)
+    for k, t in get_state_dict(ep_model).items():
+      np.testing.assert_allclose(t.numpy(), ref_shards[r][k], rtol=1e-5, atol=1e-6, err_msg=f"rank {r} {k}")
+
+    comm.barrier()
+    if comm.world_rank == 0: print("EP_TRAIN_OK")
 
   else: unittest.main()

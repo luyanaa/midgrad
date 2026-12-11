@@ -39,11 +39,18 @@ class SFTTrainer:
     self.model, self.dataloader, self.cfg = model, dataloader, cfg
     # a group of one is just local training; keep None so the step has one code path
     self.group = group if group is not None and group.size > 1 else None
-    # tensor parallelism lives inside the model; the trainer only needs the group to norm the sharded gradients
+    # model parallelism lives inside the model; the trainer only needs the group to norm the per-rank pieces
     self.tp = getattr(model, "tp", None)
     if self.tp is not None and self.tp.size == 1: self.tp = None
     self.tp_sharded_ids = getattr(model, "tp_sharded_ids", frozenset())
     self.tp_grad_sum_ids = getattr(model, "tp_grad_sum_ids", frozenset())
+    # expert parallelism: sharded expert weights and the replicated router with per-rank partial gradients
+    self.ep = getattr(model, "ep", None)
+    if self.ep is not None and self.ep.size == 1: self.ep = None
+    self.ep_sharded_ids = getattr(model, "ep_sharded_ids", frozenset())
+    self.ep_grad_sum_ids = getattr(model, "ep_grad_sum_ids", frozenset())
+    if self.tp is not None and self.ep is not None:
+      raise NotImplementedError("tp and ep together need one gradient norm over both axes")
     # fused=False: fstep feeds per-parameter grads, and the fused path builds a single flat state tensor instead
     self.optim = GradAccClipAdamW(get_parameters(model), lr=cfg.lr, grad_acc=cfg.grad_acc, clip_norm=cfg.clip_norm,
                                   weight_decay=cfg.weight_decay, fused=False)
@@ -87,17 +94,23 @@ class SFTTrainer:
     # accumulated gradients is the global-batch sum. clip_grads normalizes by the global accumulation
     # count, which turns that into the mean gradient over the global batch. The loss has the same split.
     grads = [self.group.allreduce(g) for g in self.grads] if self.group is not None else self.grads
-    if self.tp is not None:
-      # norms used inside the sharded branches get one partial gradient per rank; the group sum makes every
-      # rank's copy the full gradient so the replicas stay in sync. Use the returned tensors, never assign the
-      # collective result back into its own source: that store cycles in the scheduler
-      grads = [self.tp.allreduce(g) if id(p) in self.tp_grad_sum_ids else g for p, g in zip(self.params, grads)]
+    # tp shards every weight and ep shards only the experts: both need the same treatment, a group sum over
+    # the per-rank gradient pieces and one global norm built from the shard squares
+    mp = self.tp if self.tp is not None else self.ep
+    if mp is not None:
+      sharded_ids = self.tp_sharded_ids if self.tp is not None else self.ep_sharded_ids
+      sum_ids = self.tp_grad_sum_ids if self.tp is not None else self.ep_grad_sum_ids
+      # replicated params whose gradient is a per-rank partial (tp branch norms, the ep router) get one
+      # contribution per rank; the group sum makes every rank's copy the full gradient so the replicas stay
+      # in sync. Use the returned tensors, never assign the collective result back into its own source: that
+      # store cycles in the scheduler
+      grads = [mp.allreduce(g) if id(p) in sum_ids else g for p, g in zip(self.params, grads)]
       for g in grads: g.assign(g / (self.cfg.grad_acc * self.world_size))
-      # each rank holds a shard of the weights, so the norm comes from the squared shard norms summed over the
-      # tp group; full replicated gradients would be counted once per rank, so they are scaled first
-      squares = Tensor.stack(*[g.float().square().sum() if id(p) in self.tp_sharded_ids else
-                               g.float().square().sum() / self.tp.size for p, g in zip(self.params, grads)]).sum().contiguous()
-      grad_norm = self.tp.allreduce(squares).sqrt()
+      # each rank holds a shard of the weights, so the norm comes from the squared shard norms summed over
+      # the group; full replicated gradients would be counted once per rank, so they are scaled first
+      squares = Tensor.stack(*[g.float().square().sum() if id(p) in sharded_ids else
+                               g.float().square().sum() / mp.size for p, g in zip(self.params, grads)]).sum().contiguous()
+      grad_norm = mp.allreduce(squares).sqrt()
       # run the collective now: inside fstep's sink the norm's capture store cycles with the update stores
       Tensor.realize(grad_norm)
       # every rank then scales its own shards by the same global factor

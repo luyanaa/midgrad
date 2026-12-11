@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from tinygrad import Tensor, dtypes, nn
 from extra.llama_kernels.rmsnorm import rmsnorm
 from extra.models.llama import apply_rotary_emb, precompute_freqs_cis
+from extra.sft.moe import ExpertParallelMoE
 
 if TYPE_CHECKING:
   from tinygrad.runtime.support.group import ProcessGroup
@@ -18,7 +19,8 @@ if TYPE_CHECKING:
 
 class PackedTransformer:
   def __init__(self, dim:int, hidden_dim:int, n_heads:int, n_layers:int, norm_eps:float, vocab_size:int, n_kv_heads:int|None=None,
-               rope_theta:int=10000, max_context:int=1024, dtype=dtypes.bfloat16, tp:"ProcessGroup | None"=None):
+               rope_theta:int=10000, max_context:int=1024, dtype=dtypes.bfloat16, tp:"ProcessGroup | None"=None,
+               ep:"ProcessGroup | None"=None, n_experts:int=0, top_k:int=2, moe_capacity_factor:float=1.0):
     self.vocab_size = vocab_size
     self.n_layers = n_layers
     self.n_heads = n_heads
@@ -28,13 +30,27 @@ class PackedTransformer:
     self.norm_eps = norm_eps
     self.dtype = dtype
     self.tp = tp
+    self.ep = ep
+    if n_experts and tp is not None: raise ValueError("moe layers with tp are not supported yet")
+    if ep is not None and not n_experts: raise ValueError("an ep group needs moe layers, pass n_experts")
 
     scaled_std = 0.02 / math.sqrt(2 * n_layers)
 
     self.wqkv = self.lin_per_layer(dim, self.n_heads * self.head_dim + self.n_kv_heads * self.head_dim * 2)
     self.wo = self.lin_per_layer(self.n_heads * self.head_dim, dim, std=scaled_std)
-    self.w13 = self.lin_per_layer(dim, hidden_dim * 2)
-    self.w2 = self.lin_per_layer(hidden_dim, dim, std=scaled_std)
+    self.moe: list[ExpertParallelMoE] | None = None
+    if n_experts:
+      # one expert-parallel ffn per layer: the router is replicated, the experts are this rank's slice
+      self.moe = [ExpertParallelMoE(dim, hidden_dim, n_experts, top_k, ep=ep, capacity_factor=moe_capacity_factor, dtype=dtype)
+                  for _ in range(n_layers)]
+      # roles the trainer needs for the global grad norm: the expert weights own complete local gradients,
+      # so their squares sum over the group; the router only ever sees this rank's token shard, so its
+      # gradient is a per-rank partial and sums over the group like the tp branch norms
+      self.ep_sharded_ids = frozenset().union(*(m.ep_sharded_ids for m in self.moe))
+      self.ep_grad_sum_ids = frozenset().union(*(m.ep_grad_sum_ids for m in self.moe))
+    else:
+      self.w13 = self.lin_per_layer(dim, hidden_dim * 2)
+      self.w2 = self.lin_per_layer(hidden_dim, dim, std=scaled_std)
 
     self.attention_norm = Tensor.ones(n_layers, dim).contiguous().cast(dtype)
     self.ffn_norm = Tensor.ones(n_layers, dim).contiguous().cast(dtype)
@@ -108,6 +124,13 @@ class PackedTransformer:
     out = (x_w13[..., :hidden].silu() * x_w13[..., hidden:]) @ w2.T
     return out if self.tp is None else self.tp.allreduce(out)  # row parallel: sum the partial products
 
+  def moe_forward(self, x:Tensor, *, ffn_norm:Tensor, moe:ExpertParallelMoE) -> Tensor:
+    """The expert-parallel ffn branch: the norm is replicated, the dispatch and local experts live in `moe`."""
+    x_normed, _ = rmsnorm(x, self.norm_eps)
+    xin = x_normed * ffn_norm
+    bsz, seqlen, dim = xin.shape
+    return moe(xin.reshape(-1, dim)).reshape(bsz, seqlen, dim)
+
   def __call__(self, tokens:Tensor, position_id:Tensor, attn_mask:Tensor) -> Tensor:
     if self.tp is None:
       h = self.tok_embeddings(tokens)
@@ -123,7 +146,12 @@ class PackedTransformer:
       # per-rank partials; one sync per layer covers both branches
       hb = h if self.tp is None else self.tp.sync_grad(h)
       h = h + self.attention(hb, freqs_cis, attn_mask, attention_norm=self.attention_norm[i], wqkv=self.wqkv[i], wo=self.wo[i])
-      h = h + self.feed_forward(hb, ffn_norm=self.ffn_norm[i], w13=self.w13[i], w2=self.w2[i])
+      if self.moe is None:
+        h = h + self.feed_forward(hb, ffn_norm=self.ffn_norm[i], w13=self.w13[i], w2=self.w2[i])
+      else:
+        # the dispatch routes only this rank's token shard through its local experts; `moe` sums the input
+        # gradient over the ep group itself, and everything outside it runs replicated on every rank
+        h = h + self.moe_forward(hb, ffn_norm=self.ffn_norm[i], moe=self.moe[i])
     # with the vocab-parallel lm head each rank only sees its slice of the logits, so the last hidden state
     # needs the same group sum before the (replicated) final norm
     hb = h if self.tp is None else self.tp.sync_grad(h)
