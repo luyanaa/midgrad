@@ -55,7 +55,7 @@ class PackedPPO:
     return np.flatnonzero(self.gen_mask)
 
 
-def _pack_group(samples: list[EnvTrajectory], seq_len: int) -> PackedPPO:
+def pack_group(samples: list[EnvTrajectory], seq_len: int) -> PackedPPO:
   tokens: list[int] = []
   labels: list[int] = []
   gen_mask: list[bool] = []
@@ -90,25 +90,53 @@ def _pack_group(samples: list[EnvTrajectory], seq_len: int) -> PackedPPO:
                    rewards=np.asarray(rewards, dtype=np.float32), gen_counts=np.asarray(gen_counts, dtype=np.int32))
 
 
-def pack_trajectories(trajs: list[EnvTrajectory], seq_len: int) -> tuple[list[PackedPPO], int]:
-  """Greedy first-fit packing into `seq_len`-wide packs, in sample order. Too-long samples are dropped.
+def group_trajectories(trajs: list[EnvTrajectory], seq_len: int, divisible_by: int = 1) -> tuple[list[list[EnvTrajectory]], int]:
+  """Greedy first-fit grouping into `seq_len`-wide packs. Too-long samples are dropped.
 
-  StepTron drops oversize pieces at schedule time and greedily groups the rest up to `max_seq_len`; keeping a
-  sample whole inside one pack is what lets GAE run per sample without crossing segment boundaries.
+  StepTron's `_group_samples`: keeping a sample whole inside one pack is what lets GAE run per sample without
+  crossing segment boundaries. Trailing packs are dropped so the pack count is a multiple of `divisible_by`,
+  which is what lets every DP rank receive the same number of packs.
   """
   kept, dropped = [], 0
   for t in trajs:
     if len(t.trajectory) > seq_len: dropped += 1
     else: kept.append(t)
   if not kept: raise ValueError(f"every trajectory is longer than seq_len {seq_len}")
-  groups: list[list[EnvTrajectory]] = []
-  cur: list[EnvTrajectory] = []
-  total = 0
+  groups: list[list[EnvTrajectory]] = [[]]
+  sizes = [0]
   for t in kept:
-    if cur and total + len(t.trajectory) > seq_len:
-      groups.append(cur)
-      cur, total = [], 0
-    cur.append(t)
-    total += len(t.trajectory)
-  groups.append(cur)
-  return [_pack_group(g, seq_len) for g in groups], dropped
+    if sizes[-1] + len(t.trajectory) > seq_len:
+      groups.append([t])
+      sizes.append(len(t.trajectory))
+    else:
+      groups[-1].append(t)
+      sizes[-1] += len(t.trajectory)
+  if (extra := len(groups) % divisible_by) != 0:
+    dropped += sum(len(g) for g in groups[-extra:])
+    groups = groups[:-extra]
+  return groups, dropped
+
+
+def pack_trajectories(trajs: list[EnvTrajectory], seq_len: int) -> tuple[list[PackedPPO], int]:
+  """Single-process convenience: group and pad every pack to `seq_len`."""
+  groups, dropped = group_trajectories(trajs, seq_len)
+  return [pack_group(g, seq_len) for g in groups], dropped
+
+
+def balanced_split(groups: list[list[EnvTrajectory]], buckets: int) -> list[list[list[EnvTrajectory]]]:
+  """Split packs across `buckets` ranks, largest first, each going to the rank with the fewest tokens so far.
+
+  StepTron's `balanced_list_split` (number_balance=False): the global pack list is identical on every rank
+  and the greedy is deterministic, so every rank computes the same split and keeps its own bucket.
+  """
+  if buckets < 1: raise ValueError("buckets must be positive")
+  if len(groups) < buckets: raise ValueError(f"{len(groups)} packs cannot fill {buckets} rank buckets")
+  weights = [sum(len(t.trajectory) for t in g) for g in groups]
+  out: list[list[list[EnvTrajectory]]] = [[] for _ in range(buckets)]
+  load = [0] * buckets
+  for i in np.argsort(weights)[::-1]:
+    dst = load.index(min(load))
+    out[dst].append(groups[i])
+    load[dst] += weights[i]
+  if any(not b for b in out): raise ValueError("balanced split left a rank without packs")
+  return out

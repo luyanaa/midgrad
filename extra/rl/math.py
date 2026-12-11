@@ -44,13 +44,26 @@ def response_gae(packed: PackedPPO, values: np.ndarray, lambd: float, gamma: flo
   return adv, ret
 
 
-def normalize_advantages(advs: list[np.ndarray], std_floor: float = 0.01) -> tuple[list[np.ndarray], float, float]:
-  """Z-score over every response position of the iteration, with the shared std floored (StepTron: clip 0.01)."""
+def normalize_advantages(advs: list[np.ndarray], std_floor: float = 0.01,
+                         group=None) -> tuple[list[np.ndarray], float, float]:
+  """Z-score over every response position of the iteration, with the shared std floored (StepTron: clip 0.01).
+
+  With a data-parallel `group` the statistics are the iteration's global ones: each rank allreduces its
+  `[count, sum, sum of squares]` triple (StepTron's `get_normalizer`), so every rank standardizes with the
+  same mean and std and the advantages stay comparable across the ranks' packed samples.
+  """
   cat = np.concatenate(advs)
   if cat.size == 0: raise ValueError("no generated tokens to normalize advantages over")
-  mean, std = float(cat.mean()), float(cat.std())
-  if not (np.isfinite(mean) and np.isfinite(std)): raise ValueError(f"non-finite advantages (mean={mean}, std={std})")
-  std = max(std, std_floor)
+  n, total, sumsq = float(cat.size), float(cat.sum()), float(np.square(cat).sum())
+  if group is not None and group.size > 1:
+    stats = group.allreduce(Tensor([n, total, sumsq])).to("CPU")
+    Tensor.realize(stats)
+    n, total, sumsq = (float(v) for v in stats.tolist())
+  if not (n > 0 and np.isfinite(total) and np.isfinite(sumsq)):
+    raise ValueError(f"non-finite advantages (n={n}, sum={total}, sumsq={sumsq})")
+  mean = total / n
+  # population std (ddof=0), from moments so one allreduced triple carries the whole statistic
+  std = max(float(np.sqrt(max(sumsq / n - mean * mean, 0.0))), std_floor)
   return [(a - mean) / std for a in advs], mean, std
 
 

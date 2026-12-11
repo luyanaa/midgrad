@@ -4,7 +4,7 @@ import pytest
 from tinygrad import Tensor, dtypes
 from tinygrad.nn.state import get_state_dict
 
-from extra.rl.data import EnvTrajectory, pack_trajectories
+from extra.rl.data import EnvTrajectory, balanced_split, group_trajectories, pack_trajectories
 from extra.rl.math import compute_gae, critic_mse, normalize_advantages, ppo_actor_loss, response_gae, token_logprobs
 from extra.rl.sampler import LocalSampler
 from extra.rl.trainer import PPOConfig, PPOTrainer
@@ -65,6 +65,27 @@ class TestPacking:
     assert dropped == 1
     assert [p.num_samples for p in packs] == [2, 1]  # 3+3 fits, the third would overflow
 
+  def test_group_divisibility_trim(self):
+    # seq_len 8 fits two 4-token samples, so five samples make three packs [2, 2, 1]; DP trims to a multiple
+    trajs = [_traj(list(range(10 * i, 10 * i + 4)), 1) for i in range(5)]
+    groups, dropped = group_trajectories(trajs, seq_len=8)
+    assert [len(g) for g in groups] == [2, 2, 1] and dropped == 0
+    groups, dropped = group_trajectories(trajs, seq_len=8, divisible_by=2)
+    assert [len(g) for g in groups] == [2, 2] and dropped == 1  # the trailing pack is dropped whole
+    groups, dropped = group_trajectories(trajs, seq_len=8, divisible_by=4)
+    assert groups == [] and dropped == 5
+
+  def test_balanced_split_fills_every_rank(self):
+    groups = [[_traj(list(range(n)), 1)] for n in (8, 5, 3, 2)]
+    out = balanced_split(groups, 2)
+    loads = [sum(len(t.trajectory) for g in b for t in g) for b in out]
+    assert loads == [10, 8]  # largest first onto the least-loaded bucket
+    assert all(b for b in out)
+    flat = [g for b in out for g in b]
+    assert sorted(map(id, flat)) == sorted(map(id, groups))  # every pack lands in exactly one bucket
+    with pytest.raises(ValueError):
+      balanced_split(groups, 5)
+
   def test_no_gen_tokens_or_empty_rejected(self):
     with pytest.raises(ValueError):
       pack_trajectories([_traj(list(range(10)), 10)], seq_len=8)
@@ -110,6 +131,18 @@ class TestGAE:
     assert np.isclose(mean, 2.5) and np.isclose(cat.mean(), 0.0, atol=1e-6) and np.isclose(cat.std(), 1.0, atol=1e-6)
     flat, _, floor = normalize_advantages([np.array([5.0, 5.0], np.float32)])
     assert np.isclose(floor, 0.01) and np.allclose(flat[0], 0.0)
+
+  def test_group_statistics_match_duplicated_data(self):
+    class TwoCopies:
+      size = 2
+      def allreduce(self, x): return x * 2
+    rng = np.random.default_rng(0)
+    advs = [rng.standard_normal(7, dtype=np.float32), rng.standard_normal(3, dtype=np.float32)]
+    local, mean, std = normalize_advantages(advs)
+    grouped, gmean, gstd = normalize_advantages(advs, group=TwoCopies())
+    # allreducing two identical ranks is z-scoring the data set twice: mean and std must not move
+    assert np.isclose(gmean, mean) and np.isclose(gstd, std)
+    for a, b in zip(local, grouped): assert np.allclose(a, b)
 
 
 class TestTokenLogprobs:

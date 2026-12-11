@@ -41,6 +41,12 @@ class TestProcessGroup(unittest.TestCase):
     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
     self.assertIn("EP_TRAIN_OK", r.stdout)
 
+  def test_rl_dp_trainer(self):
+    env = {**os.environ, "PYTHONPATH": os.getcwd()}
+    r = subprocess.run(["mpirun", "-n", "2", sys.executable, __file__, "--rl-dp"], capture_output=True, text=True, env=env, timeout=600)
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    self.assertIn("RL_DP_OK", r.stdout)
+
 if __name__ == "__main__":
   if "--worker" in sys.argv:
     import numpy as np
@@ -385,5 +391,85 @@ if __name__ == "__main__":
 
     comm.barrier()
     if comm.world_rank == 0: print("EP_TRAIN_OK")
+
+  elif "--rl-dp" in sys.argv:
+    import itertools
+    import numpy as np
+    from tinygrad import Tensor, dtypes, Context
+    from tinygrad.runtime.support.comm import MPIComm
+    from tinygrad.runtime.support.group import ProcessGroup
+    from tinygrad.nn.state import get_parameters, get_state_dict
+    from extra.sft.model import PackedTransformer
+    from extra.rl.trainer import PPOConfig, PPOTrainer
+
+    comm = MPIComm()
+    grp = ProcessGroup.world(comm, ["CPU"] * comm.size)
+    r, n = grp.rank, comm.size
+
+    PROMPTS = [[1, 5], [2, 6], [4, 1], [6, 2], [5, 3], [2, 7], [1, 4], [3, 6]]
+    TARGET = 3
+
+    def reward_fn(traj):
+      return 1.0 if any(t == TARGET and g for t, g in zip(traj.trajectory, traj.is_gen_mask)) else 0.0
+
+    def mk_triple():
+      def mk(**kw):
+        return PackedTransformer(dim=16, hidden_dim=32, n_heads=2, n_layers=1, norm_eps=1e-5, vocab_size=12,
+                                 max_context=16, dtype=dtypes.float32, **kw)
+      return mk(), mk(value_head=True), mk()  # actor, critic, reference
+
+    def copy_weights(dst, src):
+      sd = get_state_dict(src)
+      copied = [v.assign(sd[k]) for k, v in get_state_dict(dst).items() if k in sd]
+      Tensor.realize(*copied)
+
+    cfg = PPOConfig(seq_len=16, prompt_batch=8, max_new_tokens=6, actor_lr=1e-2, critic_lr=1e-2,
+                    actor_clip_norm=0.05, critic_clip_norm=0.05, warmup_steps=1, decay_steps=10, min_lr=1e-4)
+
+    with Context(DEV="CPU"):
+      # everyone starts from rank 0's weights; the critic's transformer comes from the actor, its head keeps init
+      actor, critic, reference = mk_triple()
+      for m in (actor, critic, reference):
+        Tensor.realize(*get_parameters(m))
+        for p in get_parameters(m): grp.broadcast(p)
+      copy_weights(critic, actor)
+
+      # the single-process reference: same weights, same prompts, sampled under the same seed, so the DP
+      # rank-0 rollout and the local rollout produce the identical global trajectory list
+      ref_actor, ref_critic, ref_reference = mk_triple()
+      copy_weights(ref_actor, actor)
+      copy_weights(ref_critic, critic)
+      copy_weights(ref_reference, reference)
+      init_actor = [p.numpy().copy() for p in get_parameters(actor)]
+
+      ref = PPOTrainer(ref_actor, ref_critic, ref_reference, itertools.cycle(PROMPTS), reward_fn, cfg)
+      Tensor.manual_seed(1234)
+      m_ref = ref.step()
+
+      dp = PPOTrainer(actor, critic, reference, itertools.cycle(PROMPTS), reward_fn, cfg, group=grp)
+      Tensor.manual_seed(1234)
+      m_dp = dp.step()
+
+    # one DP iteration equals the single-process iteration over the same global rollout and weights
+    assert m_dp["num_samples"] == cfg.prompt_batch and m_dp["num_dropped"] == 0
+    assert m_dp["num_packs"] == m_ref["num_packs"] == 4 and m_dp["num_packs"] % n == 0
+    for k in ("reward_mean", "adv_mean", "adv_std", "critic_loss", "critic_grad_norm", "actor_loss", "kl",
+              "clipfrac", "actor_grad_norm"):
+      assert np.isclose(m_ref[k], m_dp[k], rtol=1e-4, atol=1e-5), (r, k, m_ref[k], m_dp[k])
+    assert np.isfinite(m_dp["actor_loss"]) and np.isfinite(m_dp["critic_loss"])
+    # the step did something: the policy moved off its init (the rollout mixes rewarded and unrewarded samples)
+    assert any(not np.allclose(b.numpy(), a) for a, b in zip(init_actor, get_parameters(actor))), f"rank {r} actor did not move"
+    # every rank lands on the reference weights: the allreduced grads and the global mean agree
+    for name, ref_m, m in (("actor", ref_actor, actor), ("critic", ref_critic, critic)):
+      for i, (a, b) in enumerate(zip(get_parameters(ref_m), get_parameters(m))):
+        np.testing.assert_allclose(b.numpy(), a.numpy(), rtol=1e-5, atol=1e-6, err_msg=f"rank {r} {name} param {i}")
+    # and the ranks stayed in lockstep: the group sum of each param is n times the local copy
+    for i, p in enumerate(get_parameters(actor)):
+      buf = p.numpy().copy()
+      grp.comm.allreduce(memoryview(buf).cast("B"), dtype="f")
+      np.testing.assert_allclose(buf, n * p.numpy(), rtol=1e-5, atol=1e-6, err_msg=f"rank {r} actor param {i}")
+
+    comm.barrier()
+    if comm.world_rank == 0: print("RL_DP_OK")
 
   else: unittest.main()
