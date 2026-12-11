@@ -5,8 +5,8 @@ import numpy as np
 
 class TestTorchBackendInplace(unittest.TestCase):
   def setUp(self):
-    enable_torch_backend()
     self._prev_device = torch.get_default_device()
+    enable_torch_backend()
     torch.set_default_device("tiny")
   def tearDown(self): torch.set_default_device(self._prev_device)
 

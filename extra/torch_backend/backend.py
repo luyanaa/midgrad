@@ -23,7 +23,7 @@ def _to_torch_device(device: str): return torch.device("tiny", int(device.partit
 import torch.utils.cpp_extension
 mod = torch.utils.cpp_extension.load(name="custom_device_extension", sources=[str(pathlib.Path(__file__).parent / "wrapped_tensor.cpp")])
 mod.set_device_count(getenv("GPUS", 1))
-# PERMUTE/EXPAND/PAD/FLIP have no single storage offset (see UOp.contiguous_view_offset), so they stay approximate.
+# PAD/FLIP have no single storage offset (negative strides/padding), so those chains keep the legacy approximation.
 alias_ops = GroupOp.Movement | {Ops.BITCAST, Ops.DETACH, Ops.AFTER}
 def _legacy_storage_offset(x: Tensor) -> int:
   offset, u = 0, x.uop
@@ -34,34 +34,68 @@ def _legacy_storage_offset(x: Tensor) -> int:
     u = u.src[0]
   return offset
 
-def calculate_storage_offset(x: Tensor) -> int:
-  # replay the view chain from the base: each SHRINK must use the base-relative strides, otherwise nested
-  # shrinks double-count (e.g. arange(100).reshape(10,10)[2:8,2:8][1:3,1:3] starts at 33, not 29)
+def _is_contiguous(shape, strides) -> bool:
+  # stride of a size-1 dim is irrelevant, so skip those and compare the rest against row-major strides
+  expected = 1
+  for size, stride in zip(reversed(shape), reversed(strides)):
+    if size == 1: continue
+    if stride != expected: return False
+    expected *= size
+  return True
+
+def _reshape_strides(shape, strides, new_shape):
+  # squeeze/unsqueeze only removes/inserts size-1 dims: keep the remaining strides as they are
+  old_dims = [(s, st) for s, st in zip(shape, strides) if s != 1]
+  new_dims = [(i, s) for i, s in enumerate(new_shape) if s != 1]
+  if [s for s, _ in old_dims] == [s for _, s in new_dims]:
+    out = [1] * len(new_shape)
+    for (i, _), (_, st) in zip(new_dims, old_dims): out[i] = st
+    return tuple(out)
+  # otherwise only a contiguous source can be reshaped without a copy
+  if _is_contiguous(shape, strides): return strides_for_shape(new_shape)
+  return None
+
+def calculate_view_metadata(x: Tensor) -> tuple[tuple[int, ...], int]:
+  # replay the view chain from the base so SHRINK/SLICE keep the base-relative strides. PyTorch's autograd
+  # replays these strides in as_strided during gradient accumulation, so reporting contiguous strides for a
+  # slice routes the write to the wrong elements. Unsupported movement ops fall back to the old approximation.
   chain, u = [], x.uop
   while u.op in alias_ops:
     chain.append(u)
     u = u.src[0]
+  # a creation op (zeros/ones/full) can materialize as an EXPAND of a scalar const; PyTorch sees that as a
+  # real contiguous tensor, not a broadcast view
+  const_root = u.op is Ops.CONST or (u.op is Ops.CAST and u.src and u.src[0].op is Ops.CONST)
   shape, strides, offset = tuple(u.shape), strides_for_shape(u.shape), 0
   for v in reversed(chain):
     if v.op is Ops.SHRINK:
-      offset += sum(start * stride for start, stride in zip((m[0] for m in v.marg), strides))
-      shape = tuple(end - start for start, end in v.marg)
+      offset += sum(start * stride for (start, _), stride in zip(v.marg, strides))
+      shape = tuple(size for _, size in v.marg)
     elif v.op is Ops.RESHAPE:
-      if strides != strides_for_shape(shape): return _legacy_storage_offset(x)
-      shape, strides = tuple(v.shape), strides_for_shape(v.shape)
+      if (new_strides := _reshape_strides(shape, strides, tuple(v.shape))) is None:
+        return strides_for_shape(x.shape), _legacy_storage_offset(x)
+      shape, strides = tuple(v.shape), new_strides
+    elif v.op is Ops.PERMUTE:
+      shape = tuple(shape[i] for i in v.marg)
+      strides = tuple(strides[i] for i in v.marg)
+    elif v.op is Ops.EXPAND:
+      expanded = tuple(v.marg)
+      if tuple(v.shape) != expanded + shape: return strides_for_shape(x.shape), _legacy_storage_offset(x)
+      if const_root and prod(shape) == 1: shape, strides = tuple(v.shape), strides_for_shape(v.shape)
+      else: shape, strides = expanded + shape, (0,) * len(expanded) + strides
     elif v.op in {Ops.AFTER, Ops.DETACH, Ops.BITCAST}: pass
-    else: return _legacy_storage_offset(x)
-  return offset
+    else: return strides_for_shape(x.shape), _legacy_storage_offset(x)
+  return strides, offset
+
+def calculate_storage_offset(x: Tensor) -> int: return calculate_view_metadata(x)[1]
 def wrap(x: Tensor, dev: torch.device|None=None) -> torch.Tensor:
-  x._strides = strides_for_shape(x.shape) # always recalculate
-  if (not hasattr(x, '_storage_offset')) or (not x.uop.is_realized): x._storage_offset = calculate_storage_offset(x)
+  x._strides, x._storage_offset = calculate_view_metadata(x)
   # a deviceless tinygrad value takes the device from the op context
   idx = _to_torch_device(x.device).index if x.device is not None else (dev.index if dev is not None else 0)
   x._torch_device = f"{Device.DEFAULT}:{idx}"
   return mod.wrap(x, _to_torch_dtype(x.dtype), idx)
 def _update_torch_metadata(tensor: torch.Tensor, tiny: Tensor) -> None:
-  tiny._strides = strides_for_shape(tiny.shape)
-  tiny._storage_offset = calculate_storage_offset(tiny)
+  tiny._strides, tiny._storage_offset = calculate_view_metadata(tiny)
   mod.update_metadata(tensor, tiny.shape, tiny._strides, tiny._storage_offset)
 def unwrap(x:torch.Tensor) -> Tensor:
   assert isinstance(x, torch.Tensor), f"x isn't {type(x)}"
@@ -324,8 +358,14 @@ def _copy_between_devices(src, dest, cast_dtype, to_device, non_blocking=False):
     if dest_t.uop.has_buffer_identity() or dest_t.uop.is_realized: src_t = src_t.contiguous()
     _apply_inplace(dest_t, src_t.cast(cast_dtype).to(to_device))
   elif src.is_tiny and dest.is_cpu:
-    dest.resize_(src.numel()).resize_(src.shape)
-    dest.copy_(torch.from_numpy(unwrap(src).cast(cast_dtype).numpy()))
+    cpu_src = torch.from_numpy(unwrap(src).cast(cast_dtype).numpy())
+    if dest._base is None and torch._debug_has_internal_overlap(dest) == 1:
+      # .cpu() of an expanded tensor allocates a stride-0 destination; copy_ refuses to write it, and the
+      # materialized result is contiguous anyway, so re-point the fresh destination at a contiguous buffer
+      dest.set_(cpu_src.clone())
+    else:
+      dest.resize_(src.numel()).resize_(src.shape)
+      dest.copy_(cpu_src)
   elif src.is_cpu and dest.is_tiny:
     unwrap(dest).assign(Tensor(src.numpy()).cast(cast_dtype).to(to_device))
   else:
