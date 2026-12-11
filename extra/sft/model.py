@@ -20,8 +20,10 @@ if TYPE_CHECKING:
 class PackedTransformer:
   def __init__(self, dim:int, hidden_dim:int, n_heads:int, n_layers:int, norm_eps:float, vocab_size:int, n_kv_heads:int|None=None,
                rope_theta:int=10000, max_context:int=1024, dtype=dtypes.bfloat16, tp:"ProcessGroup | None"=None,
-               ep:"ProcessGroup | None"=None, n_experts:int=0, top_k:int=2, moe_capacity_factor:float=1.0):
+               ep:"ProcessGroup | None"=None, n_experts:int=0, top_k:int=2, moe_capacity_factor:float=1.0,
+               value_head:bool=False):
     self.vocab_size = vocab_size
+    self.max_context = max_context
     self.n_layers = n_layers
     self.n_heads = n_heads
     self.n_kv_heads = n_kv_heads if n_kv_heads is not None else n_heads
@@ -33,6 +35,7 @@ class PackedTransformer:
     self.ep = ep
     if n_experts and tp is not None: raise ValueError("moe layers with tp are not supported yet")
     if ep is not None and not n_experts: raise ValueError("an ep group needs moe layers, pass n_experts")
+    if value_head and tp is not None: raise ValueError("a value-head critic does not support tp yet")
 
     scaled_std = 0.02 / math.sqrt(2 * n_layers)
 
@@ -58,7 +61,12 @@ class PackedTransformer:
     self.norm = nn.RMSNorm(dim, norm_eps)
     self.tok_embeddings = nn.Embedding(vocab_size, dim)
     self.tok_embeddings.weight = Tensor.normal(vocab_size, dim, mean=0.0, std=0.02, dtype=dtype)
-    self.output = Tensor.normal(1, vocab_size, dim, mean=0.0, std=0.02, dtype=dtype)
+    # a critic swaps the vocab head for a scalar head with the tiny init StepTron uses (`tie_embedding=False`)
+    self.value_head = None
+    if value_head:
+      self.value_head = Tensor.normal(1, 1, dim, mean=0.0, std=1e-5).cast(dtype)
+    else:
+      self.output = Tensor.normal(1, vocab_size, dim, mean=0.0, std=0.02, dtype=dtype)
     self.freqs_cis = precompute_freqs_cis(self.head_dim, max_context, rope_theta).clone().is_param_(False)
     self.tp_vocab_start = 0
     # the norms stay replicated: every rank runs them on the same values; the vocab axis splits with tp
@@ -131,7 +139,8 @@ class PackedTransformer:
     bsz, seqlen, dim = xin.shape
     return moe(xin.reshape(-1, dim)).reshape(bsz, seqlen, dim)
 
-  def __call__(self, tokens:Tensor, position_id:Tensor, attn_mask:Tensor) -> Tensor:
+  def hidden(self, tokens:Tensor, position_id:Tensor, attn_mask:Tensor) -> Tensor:
+    """The final normed hidden state both heads read."""
     if self.tp is None:
       h = self.tok_embeddings(tokens)
     else:
@@ -155,4 +164,14 @@ class PackedTransformer:
     # with the vocab-parallel lm head each rank only sees its slice of the logits, so the last hidden state
     # needs the same group sum before the (replicated) final norm
     hb = h if self.tp is None else self.tp.sync_grad(h)
-    return self.norm(hb) @ self.output[0].T
+    return self.norm(hb)
+
+  def __call__(self, tokens:Tensor, position_id:Tensor, attn_mask:Tensor) -> Tensor:
+    """Vocab logits (1, S, V) from the language-model head."""
+    if self.value_head is not None: raise ValueError("a value-head critic has no vocab logits, call `values`")
+    return self.hidden(tokens, position_id, attn_mask) @ self.output[0].T
+
+  def values(self, tokens:Tensor, position_id:Tensor, attn_mask:Tensor) -> Tensor:
+    """Per-position scalar values (1, S) from the critic's value head."""
+    if self.value_head is None: raise ValueError("this model has no value head, construct it with value_head=True")
+    return (self.hidden(tokens, position_id, attn_mask) @ self.value_head[0].T)[..., 0]
