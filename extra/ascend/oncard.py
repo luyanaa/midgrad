@@ -946,6 +946,49 @@ CUBE_K32D = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32d(__gm__ 
   DataCopy(gc, l0c, CO12DstBlk());
 }
 '''
+# srcStride=0 makes both repeats read the same 512B fragment: the card matched 2*(A0@B0) exactly, 244/256 off,
+# same signature as the answer to a different question. So the second fragment needs to come from somewhere
+# explicit. Two candidates, one rung each: srcStride counted in fragments (1 = the next 512B), or two separate
+# LoadData calls into different offsets of L0A/L0B, which does not depend on the units at all.
+def _k32_ld(sym: str, load: str) -> str:
+  return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 1024);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 1024);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 1024);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 1024);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  DataCopy(l1a, ga, 512);
+  DataCopy(l1b, gb, 512);
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+{load}  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+  MmadParams mp(16, 16, 32, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  DataCopy(gc, l0c, CO12DstBlk());
+}}
+'''
+LD_STRIDE = '''  LoadData2DParams ld;
+  ld.startIndex = 0; ld.repeatTimes = 2; ld.srcStride = 1; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);
+  ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+'''
+LD_TWICE = '''  LoadData2DParams ld;
+  ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);          // fragment 0 at L0A offset 0
+  LoadData(l0a[256], l1a[256], ld);  // fragment 1 at L0A offset 256 halves = 512B, no unit guesswork
+  ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+  LoadData(l0b[256], l1b[256], ld);
+'''
+CUBE_K32E = _k32_ld("cube_k32e", LD_STRIDE)
+CUBE_K32F = _k32_ld("cube_k32f", LD_TWICE)
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -984,7 +1027,9 @@ CUBE_RUNGS = {
   "twice_tt":  (CUBE_MM_TWICE_TT, dict(mat="rand", times=2)),   # source=1 initVal=1
   "k32":       (CUBE_K32,       dict(mat="k32")),
   "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # two accumulating mads: accumulation is unreachable here
-  "k32d":      (CUBE_K32D,      dict(mat="k32b")),   # the whole k in one mad, two fractals per operand
+  "k32d":      (CUBE_K32D,      dict(mat="k32b")),   # srcStride=0: both repeats read fragment 0, measured 2*A0B0
+  "k32e":      (CUBE_K32E,      dict(mat="k32b")),   # srcStride=1: the next 512B as the second fragment
+  "k32f":      (CUBE_K32F,      dict(mat="k32b")),   # two explicit LoadData calls, no unit guesswork
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
