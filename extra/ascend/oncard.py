@@ -142,6 +142,17 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
           "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute", None),
+  "asc_nop": (BARE_AS.format(fn="bare_asc_nop", body="  (void)p0; (void)p1;"), 2,
+          "the AscendC translation unit itself: same empty body, only the include and the prologue differ", None),
+  "asc_nop_dma": (BARE_AS.format(fn="bare_asc_nop_dma", body="\n".join([
+            "  __ubuf__ float* u = (__ubuf__ float*)0;",
+            "  copy_gm_to_ubuf(u, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
+          "the dma body, compiled as AscendC instead of raw", None),
   "asc_pipe_ub0": (BARE_AS.format(fn="bare_asc_pipe_ub0", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
