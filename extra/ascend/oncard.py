@@ -779,7 +779,10 @@ def model() -> int:
       except Exception as e:
         bad += 1
         print(f"  {name:11s} FAIL  {type(e).__name__}: {str(e).splitlines()[0][:110]}")
-    # the whole thing, forward and backward
+    # the whole thing, forward and backward. Three steps of the same shapes, because the first one pays the
+    # lowering (tinygrad's rewrite plus a worker pool that runs ccec) and every step after it is what a
+    # training loop actually sees. Reporting only the first one says "1 second per MLP", which is wrong by
+    # 50x and sent the last two optimization decisions the wrong way.
     x, w1, b1, w2, b2, y = r(8,16), r(16,32), r(32), r(32,8), r(8), r(8,8)
     h = x @ w1 + b1
     hr = np.maximum(h, 0.0)
@@ -789,29 +792,37 @@ def model() -> int:
     g_h = (g_o @ w2.T) * (h > 0)
     ref = {"loss": np.array((d * d).mean(), np.float32), "w1": x.T @ g_h, "b1": g_h.sum(0),
            "w2": hr.T @ g_o, "b2": g_o.sum(0)}
-    tx, ty = Tensor(x), Tensor(y)
-    tw1, tb1, tw2, tb2 = Tensor(w1), Tensor(b1), Tensor(w2), Tensor(b2)
-    hh = tx @ tw1 + tb1
-    oo = hh.maximum(0.0) @ tw2 + tb2
-    dd = oo - ty
-    loss = (dd * dd).mean()
-    tb = time.perf_counter()
-    loss.backward()
-    grads = [tw1.grad, tb1.grad, tw2.grad, tb2.grad]
+    def step():
+      """One forward+backward on fresh tensors of the same shapes, realized."""
+      tx, ty = Tensor(x), Tensor(y)
+      tw1, tb1, tw2, tb2 = Tensor(w1), Tensor(b1), Tensor(w2), Tensor(b2)
+      hh = tx @ tw1 + tb1
+      oo = hh.maximum(0.0) @ tw2 + tb2
+      dd = oo - ty
+      loss = (dd * dd).mean()
+      loss.backward()                    # before realize: realize() collapses the graph, then no grads
+      grads = [tw1.grad, tb1.grad, tw2.grad, tb2.grad]
+      Tensor.realize(loss, *grads)
+      return loss, grads
+    steps, calls = [], []
     try:
-      calls = record_calls(lambda: Tensor.realize(loss, *grads))
+      for i in range(3):
+        t0 = time.perf_counter()
+        if i == 0: calls = record_calls(step)
+        else: step()
+        steps.append((time.perf_counter() - t0) * 1e3)
     except Exception as e:
       print(f"  mlp         FAIL  {type(e).__name__}: {str(e).splitlines()[0][:110]}")
       return 1
-    ms = (time.perf_counter() - tb) * 1e3
     if mock:
       print(f"  mlp         built  {len(dev.launches)} kernels, nothing executed (A_MOCK)")
       return 0
-    print(f"  mlp         {ms:.1f} ms, {len(dev.launches)} launches")
+    # one more step, keeping its tensors, so the numbers below are that step's
+    loss, grads = step()
+    print(f"  mlp         cold {steps[0]:.0f} ms (lowering), warm {sorted(steps[1:])[len(steps[1:])//2]:.0f} ms per step")
     for name, t in {"loss": loss, "w1": grads[0], "b1": grads[1], "w2": grads[2], "b2": grads[3]}.items():
       chk(name, t.numpy(), ref[name])
-    # and where that time goes: replay each recorded launch on its own, twice round, so a slow kernel names
-    # itself instead of hiding inside a total. `lch` in `sweep` is the same trick for one kernel.
+    # where the time goes: replay each recorded launch on its own, twice round, so a slow kernel names itself
     if calls:
       rows = []
       for prog, args, gs in calls:
@@ -820,8 +831,8 @@ def model() -> int:
         dev.synchronize()
         rows.append(((time.perf_counter() - t0) / 2 * 1e3, prog.name, gs))
       total = sum(t for t, _, _ in rows)
-      print(f"  per kernel, {len(rows)} of them, {total:.1f} ms replayed:")
-      for t, name, gs in sorted(rows, reverse=True)[:8]:
+      print(f"  device, {len(rows)} kernels replayed: {total:.1f} ms")
+      for t, name, gs in sorted(rows, reverse=True)[:6]:
         print(f"    {t:8.2f} ms  {name:14s} grid {gs}")
     print(f"\n{bad} wrong (fp32, rtol/atol 2e-2)")
     return 1 if bad else 0

@@ -407,26 +407,31 @@ MLP 的 loss 和 4 个梯度也是同一批撞名，所以一起错。
 ```
 sum_all  OK  4.77e-07     mean_all OK  3.73e-09     matmul OK  2.98e-08
 bias     OK  0            relu     OK  0            mse    OK  1.86e-08
-mlp 1051 ms, 14 launches
-  loss OK  0        w1 OK  1.86e-09     b1 OK  7.45e-09
-  w2   OK  1.86e-09 b2 OK  0
+mlp  loss OK 0   w1 OK 1.86e-09   b1 OK 7.45e-09   w2 OK 1.86e-09   b2 OK 0
 0 wrong
 ```
 
-一个两层 MLP 的**前向 + 反向**在这张卡上数值精确（误差 ~1e-9，fp32），`max_abs_err` 全为 0 或
-机器精度量级。至此第一期能说清的三件事：
+一个两层 MLP 的**前向 + 反向**在这张卡上数值精确（误差 ~1e-9，fp32）。至此能说清的三件事：
 
 1. **逐元素、拷贝、归约、matmul、反向**都能出码并在 310B1 上算对（13 个 case + 7 级 `model` 阶梯）。
-2. 这条路上修的六个真 bug 全部在**我们自己的代码或对这颗核的错误假设**里，没有一个是"驱动不配合"：
+2. 这条路上修的六个 bug 全部在**我们自己的代码或对这颗核的错误假设**里，没有一个是"驱动不配合"：
    `elf64-hiipu`、`TPipe` 在 AIV-only 下必挂、UB 越界/临时槽、只写 buffer 也做 GM→UB、
    `__ubuf__` 数组、跨 lane 归约、内核符号撞名。
-3. **性能还不是问题，但已经是下一个问题**：这个 MLP 要 1.05 秒。matmul 与反向走的是 per-lane
-   标量路径（整块 DMA 进一个核的 UB + 每个输出一条标量循环），单核 14GB/s 的向量路径完全没参与。
+3. **时间账要按三段读**，混在一起就会得出错误结论（我连续错了两次）：
 
-下一步按这个顺序（`model` 现在会打印 per-kernel 耗时，谁慢会自己报名字）：
+| 段 | 数字 | 怎么量 |
+|---|---|---|
+| lowering（一次性） | 卡上 **1040ms**、x86 上 1880ms | 第一次 realize，包含 tinygrad 的 rewrite 和跑 ccec 的进程池 |
+| 稳态每步 | x86 上 **20–26ms** | 同形状的新 tensor 再来两步（`model` 现在跑三步取中位数） |
+| 设备侧 | 这 8 个内核共 **0.8ms** | 重放录到的 launch |
+
+所以"这个 MLP 要 1 秒"是错的，那是 lowering；真正每步 20ms 量级，其中设备只占 0.8ms，
+其余是 host dispatch（和 `sweep` 里 2.4ms/realize 那个数一致）。
+
+### 第二期按这个排序
 
 | 顺序 | 做什么 | 依据 |
 |---|---|---|
-| 1 | 把归约/矩阵乘的标量体换成向量体 | 1.05s 全在标量循环里；向量路径实测 14GB/s 且已精确 |
-| 2 | Cube（`mad`/`load_cbuf_to_ca`/`copy_matrix_cc_to_ubuf`）接 `Ops.WMMA` | 唯一能真正提升 matmul 的东西 |
-| 3 | host dispatch 2.4ms/realize | 小张量时的固定成本；tinygrad 级，不是后端 |
+| 1 | 稳态每步的 host 开销（20ms 里 19ms 是它） | tinygrad 级问题，不是后端；但它现在挡着"跑得快" |
+| 2 | Cube（`mad` / `copy_matrix_cc_to_ubuf`）接 `Ops.WMMA` | 设备侧 0.8ms 里 matmul 走的是标量路径；真要跑大模型，这是唯一的路 |
+| 3 | lowering 1040ms 能不能靠缓存摊掉 | 每个新图一次；多内核模型会放大到分钟级 |
