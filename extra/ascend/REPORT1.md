@@ -126,6 +126,39 @@ python extra/ascend/oncard.py --arch dav-m300 --mock      # 只编译，不上�
 env：`A_ARCH`（同 `--arch`）、`A_MOCK`、`A_MAGIC=aivec|cube|auto`、`A_BLOCKS`、`A_CCE_FLAGS`（透传 ccec）、
 `A_UB_SIZE`、`A_PINGPONG`、`A_SYNC`、`A_ASCENDC`、`A_VEC_DEBUG`、`CCACHE=0 CACHELEVEL=0`。
 
+## P2 第一项：grid-stride（一个 launch 走完整个 grid）
+
+tinygrad 的 grid 是每 128 元素一个 block（`codegen/opt/heuristic.py` 把 local×upcast 卡在 128），
+这块卡只有 **1 个向量核**，所以 1024 元素 = 8 个 block = 8 波 512B，每次 launch 的固定开销就是那 5–13ms。
+
+改法分两半，都离线可验：
+
+1. **host 侧钳制**：`AscendProgram` 按 `arch_info.max_blocks`（每向量核一个 block）把 blockDim 压到
+   `min(tinygrad 的 grid, 核数)`。`A_GRID=0` 关掉钳制，`A_GRID=3` 直接钉住 —— 实验和对照都靠它。
+2. **kernel 侧接管**：tile emitter 在外层套一层 stride 循环，GM 指针用 `vb` 而不是 `get_block_idx()`：
+
+```c
+extern "C" __global__ [aicore] void E_8_32_4(__gm__ float* g0, __gm__ float* g1) {
+  for (int vb = (int)get_block_idx(); vb < 8; vb += (int)get_block_num()) {
+    for (int c = 0; c < 1; ++c) {
+      copy_gm_to_ubuf(ub1, (g1+vb*128), 0, 1, 16, 0, 0);
+      ...
+      MulsImpl<float>(ub0, ub1, (float)(3.0), vmask, 4, urp);
+      ...
+      copy_ubuf_to_gm((g0+vb*128), ub0, 0, 1, 16, 0, 0);
+    }
+  }
+}
+```
+
+`get_block_num()` 是**实际 blockDim**，所以同一份内核在钳制到 1 与钳制到 48 上都成立；grid 只有 1 块时不生成
+这层循环（单块内核与之前逐字节相同）。`p11` 现在钉住四条：大 grid 被钳到核数、单核卡拿到 1 个 block、
+`A_GRID=3` 钉住 3、`A_GRID=0` 拿回 8，外加"内核确实有 stride 循环"和"单块内核不长循环"。
+
+**没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
+要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬
+128 元素这个上限），那是下一步。
+
 ## 下一期（P2）候选，按收益排
 
 1. **grid-stride / persistent block**：把 `blockDim` 钳到物理核数，kernel 外层加一层 stride 循环，把 512B 的

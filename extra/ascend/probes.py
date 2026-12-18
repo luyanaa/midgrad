@@ -407,7 +407,8 @@ GRAPH = {"fill": "Tensor.ones(1024, dtype=dtypes.float32).realize()\n",
          "add": "(lambda a: (a + a).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
          "int": "(lambda a: (a + 2).realize())(Tensor.ones(1024, dtype=dtypes.int32).realize())\n",
          "fma": "(lambda a, b: (a + b * 2.0).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize(),\n"
-                "                                                     Tensor.ones(1024, dtype=dtypes.float32).realize())\n"}
+                "                                                     Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
+         "tiny": "(lambda a: (a * 3.0).realize())(Tensor.ones(128, dtype=dtypes.float32).realize())\n"}
 
 def p7_source(name: str, graph: str = "mul", **env_extra: str) -> str:
   """The generated kernel source for one arch and one graph: DEBUG=4 prints it, and a fresh process
@@ -497,7 +498,9 @@ def p9_plan(text: str) -> tuple[int, int, int, str] | None:
     chunk = sorted({int(m) for m in re.findall(r"c\*(\d+)", src)})
     # a single-bank loop steps by one, the ping-pong loop (two banks) by two
     loop = re.search(r"for \(int c = 0; c < (\d+); (?:\+\+c|c \+= 2)\)", src)
-    per_block = sorted({int(m) for m in re.findall(r"(?:get_block_idx|GetBlockIdx)\(\)\*(\d+)", src)})
+    # the GM pointer is `<blockvar>*<elements per block>`: get_block_idx() for a one-block kernel, and
+    # `vb` (the grid-stride variable) once the launch is clamped to the core count
+    per_block = sorted({int(a or b) for a, b in re.findall(r"(?:get_block_idx|GetBlockIdx)\(\)\*(\d+)|\bvb\*(\d+)", src)})
     if loop and len(chunk) == 1 and per_block: return chunk[0], int(loop.group(1)), per_block[0], src
   return None
 
@@ -545,10 +548,10 @@ def probe_p10() -> None:
   record("two banks are laid out in UB", banks == ["0", "256"] and pair is not None,
          f"slots={banks} pair loop={pair.group(0) if pair else '-'}")
   # the whole point: the prefetch of the next chunk is issued before this chunk is computed
-  pre = k.find("get_block_idx()*128+(c+1)*32")
+  pre = (m0 := re.search(r"(?:get_block_idx\(\)|vb)\*128\+\(c\+1\)\*32", k)) and m0.start() or -1
   cmp = k.find("vmuls(")
   record("prefetch is issued before the compute", 0 < pre < cmp, f"prefetch@{pre} compute@{cmp}")
-  body = k.split("\n  }\n  wait_flag")[0]  # the drains after the loop are not part of the rotation
+  body = re.split(r"\n\s*\}\n\s*wait_flag", k)[0]  # the drains after the loop are not part of the rotation
   record("the two banks use their own event ids",
          "EVENT_ID1);" in body and body.count("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID") == 2
          and "if (c + 2 < 4) {" in k, "EV0/EV1 alternate, tail guard present")
@@ -581,27 +584,52 @@ def probe_p11() -> None:
 
   from tinygrad.runtime.support import cce_arch
   cap = cce_arch.arch("Ascend910B1").max_blocks
-  def blocks_for(n:int) -> tuple[list[int], str]:
+  def blocks_for(n:int, arch:str="dav-c220-vec", **env_extra:str) -> tuple[list[int], str]:
     code = ("from tinygrad import Tensor, Device, dtypes\n"
             "from tinygrad.helpers import Context\n"
             "with Context(DEV='ASCEND'):\n"
             "  d = Device['ASCEND']\n"
             f"  (Tensor.ones({n}, dtype=dtypes.float32) * 3.0).realize()\n"
             "  print('BLOCKS ' + ' '.join(str(b) for _,b,_ in d.launches))\n")
-    out = run([sys.executable, "-c", code], env=dict(os.environ, A_MOCK="1", A_ARCH="dav-c220-vec", CCACHE="0",
-                                                     CACHELEVEL="0")).stdout
+    out = run([sys.executable, "-c", code], env=dict(os.environ, A_MOCK="1", A_ARCH=arch, CCACHE="0",
+                                                     CACHELEVEL="0", **env_extra)).stdout
     got = [int(x) for x in out.split("BLOCKS")[-1].split()] if "BLOCKS" in out else []
     return got, out
 
+  # A_GRID=0 turns the clamp off, so these are tinygrad's raw numbers: one block per 128 elements
   for n, want in ((1024, 8), (8192, 64), (1 << 20, 8192)):
-    got, out = blocks_for(n)
+    got, out = blocks_for(n, A_GRID="0")
     record(f"N={n} gives {want} blocks", got and set(got) == {want}, f"{got} (one block = 128 elements)")
   # a 48-core part: 8 blocks is 16% occupancy, 8192 blocks is 170 waves of 512B tiles
   record("the grid under-fills a 48-core part on a small tensor", 8 <= cap // 4, f"8 of {cap} cores")
-  _, out = blocks_for(1024)
+  _, out = blocks_for(1024, A_GRID="0")
   record("under-fill is reported", "occupancy" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
-  _, out = blocks_for(1 << 20)
+  _, out = blocks_for(1 << 20, A_GRID="0")
   record("over-subscription is reported", "in waves" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
+
+  # the clamp: a launch carries at most one block per vector core, and the kernel walks the rest of the
+  # grid itself. Without that, 8192 blocks is 170 waves of 512B on a 48-core part, and 8 blocks is 8
+  # waves on a single-core part -- the per-launch cost is the whole story there (13ms for 1024 elements).
+  got, _ = blocks_for(1 << 20)
+  record("a big grid is clamped to the vector cores", got and max(got) <= cap, f"{got} for {cap} cores")
+  got, _ = blocks_for(1024, arch="dav-m300")
+  record("a single-core part gets one block, not eight", got and set(got) == {1}, f"{got} on dav-m300")
+  got, _ = blocks_for(1024, A_GRID="3")
+  record("A_GRID pins the block count", got and set(got) == {3}, f"{got} with A_GRID=3")
+  got, _ = blocks_for(1024, A_GRID="0")
+  record("A_GRID=0 asks for the raw grid back", got and set(got) == {8}, f"{got} with A_GRID=0")
+
+  # the other half of the clamp: the kernel has to walk the grid it is given, and a one-block kernel must
+  # not grow a loop it does not need
+  many = [x for x in p9_kernels(p7_source("dav-m300", "mul")) if "MulsImpl" in x]
+  many = many[0] if many else ""
+  stride = "for (int vb = (int)get_block_idx(); vb < 8; vb += (int)get_block_num()) {"
+  record("the kernel walks the grid itself", stride in many and "vb*128" in many and "get_block_idx()*" not in many,
+         "one launch, 8 tinygrad blocks" if stride in many else "no stride loop")
+  one = [x for x in p9_kernels(p7_source("dav-m300", "tiny")) if "MulsImpl" in x]
+  one = one[0] if one else ""
+  record("a one-block kernel keeps its old shape", bool(one) and "get_block_num()" not in one,
+         "no wrapper when the grid is 1")
 
 def probe_p12() -> None:
   print("\nP12 -- the on-card harness itself (it must be right before it is trusted)")
@@ -658,15 +686,19 @@ def probe_p13() -> None:
   pp = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="512")) if "c += 2" in x]
   pp = pp[0] if pp else ""
   #    the loop body is emitted once and runs nchunks/2 times, so the source never balances by count -- what
-  #    has to hold is that the last two releases are waited on before the kernel returns
-  tail = "  }\n  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);\n  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);\n}"
-  record("the ping-pong drains both bank events on the way out", pp.endswith(tail),
+  #    has to hold is that the last two releases are waited on before the kernel returns, with nothing but
+  #    closing braces after them (the grid-stride wrapper adds one more)
+  def drains(src:str, e0:str, e1:str) -> bool:
+    lines = [ln.strip() for ln in src.splitlines() if ln.strip()]
+    while lines and lines[-1] == "}": lines.pop()
+    return lines[-2:] == [e0, e1]
+  record("the ping-pong drains both bank events on the way out",
+         drains(pp, "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);"),
          f"{pp.count('set_flag(PIPE_V, PIPE_MTE2')} set / {pp.count('wait_flag(PIPE_V, PIPE_MTE2')} wait")
   asc = [x for x in p9_kernels(p7_source("dav-c100", "mul", A_UB_SIZE="512", A_ASCENDC="1")) if "c += 2" in x]
   asc = asc[0] if asc else ""
-  asc_tail = tail.replace("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0)", "WaitFlag<HardEvent::V_MTE2>(EVENT_ID0)")\
-                 .replace("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1)", "WaitFlag<HardEvent::V_MTE2>(EVENT_ID1)")
-  record("and the AscendC one drains them in its own dialect", asc.endswith(asc_tail),
+  record("and the AscendC one drains them in its own dialect",
+         drains(asc, "WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);", "WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);"),
          f"{asc.count('SetFlag<HardEvent::V_MTE2>')} set / {asc.count('WaitFlag<HardEvent::V_MTE2>')} wait")
 
   # 5. the binary magic is a per-arch guess: AARF is the default, A_MAGIC says otherwise

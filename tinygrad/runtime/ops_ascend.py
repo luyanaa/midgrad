@@ -155,7 +155,14 @@ class AscendProgram(Program['AscendDevice']):
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
     buf, blocks = pack_params(args, self.signature), int(prod(global_size))
     if blocks > 65535: raise RuntimeError(f"ASCEND: {blocks} blocks in one launch, tiling is phase 2")
-    self.dev.check_grid(blocks)
+    # tinygrad's grid is one block per 128 elements, which on a part with one or two vector cores is a
+    # queue of 512B waves -- and the per-launch cost is the whole story there. The kernel walks the grid
+    # itself (`for vb ... += get_block_num()`), so shipping fewer blocks than tinygrad asked for is free:
+    # clamp to the core count and let one launch do the work of thousands.
+    # A_GRID overrides the clamp, A_GRID=0 disables it, A_GRID=1 is the old one-block-per-tinygrad-block.
+    cap, asked = self.dev.grid_cap(), blocks
+    if cap and blocks > cap: blocks = cap
+    self.dev.check_grid(asked, blocks)
     cbuf = ctypes.create_string_buffer(buf, len(buf))
     rt("rtKernelLaunch", ctypes.c_void_p(self.stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(buf)),
        None, ctypes.c_void_p(self.dev.stream))
@@ -172,7 +179,9 @@ class MockAscendProgram(Program['AscendDevice']):
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
     blocks = int(prod(global_size))
-    self.dev.check_grid(blocks)
+    cap, asked = self.dev.grid_cap(), blocks
+    if cap and blocks > cap: blocks = cap   # same clamp the card path uses
+    self.dev.check_grid(asked, blocks)
     self.dev.launches.append((self.name, blocks, self.nbytes))
     return None
 
@@ -223,18 +232,26 @@ class AscendDevice(Compiled):
     self.binaries[name] = stub = ctypes.cast(stubbuf, ctypes.c_void_p).value
     return stub
 
-  def check_grid(self, blocks:int) -> None:
+  def grid_cap(self) -> int|None:
+    """The most blocks one launch should carry: one per vector core. A_GRID overrides (0 = no clamp)."""
+    if (v:=getenv("A_GRID", -1)) >= 0: return v or None
+    return self.arch_info.max_blocks
+
+  def check_grid(self, blocks:int, launched:int|None=None) -> None:
     """Talk about the grid we did not choose: tinygrad picks the block count from the shape (a fixed
     128-element block budget in codegen/opt/heuristic.py), so on a part with many vector cores a small
-    tensor under-fills them, and a huge one runs in many waves of tiny 512B blocks."""
+    tensor under-fills them, and a huge one runs in many waves of tiny 512B blocks.
+
+    `blocks` is what tinygrad asked for, `launched` what the clamp let through (see grid_cap)."""
     cap = self.arch_info.max_blocks
     if cap is None or "grid" in self.warned: return
     if cap == 1:
-      # a single-core part (310B1/dav-m300 is 1 AIC + 1 AIV): every block runs on the same core, one after
-      # another, and tinygrad hands out one block per 128 elements -- so this is the whole perf story there.
+      # a single-core part (310B1/dav-m300 is 1 AIC + 1 AIV): every block runs on that one core. The kernel
+      # walks the grid itself now, so this is one launch -- but still 512B of work per tinygrad block.
       self.warned.add("grid")
-      print(f"ASCEND: {self.arch_info.name} has a single vector core, so a {blocks}-block launch runs in "
-            f"{blocks} waves of 512B each. Per-block work is tinygrad's 128 elements (see ARCHS.md)")
+      print(f"ASCEND: {self.arch_info.name} has a single vector core: {blocks} tinygrad blocks "
+            f"({blocks * 512}B) run in one launch on it, walked in 512B steps. Per-block work is tinygrad's "
+            f"128 elements (see ARCHS.md)")
       return
     if blocks <= cap // 4:
       self.warned.add("grid")

@@ -333,7 +333,9 @@ def sweep() -> int:
     from tinygrad.runtime.support import cce_arch
     cores = dev.arch_info.max_blocks or 1
     print(f"{dev.arch_info.name}: {cores} vector core(s), UB {dev.arch_info.ub_size}B, {dev.arch_info.coupling}")
-    print(f"{'N':>10} {'blocks':>7} {'waves':>6} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
+    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
+    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'':>9} {'':>8}  tb = tinygrad's grid (one block per 128 elements),")
+    print(f"{'':>10} {'':>6} {'':>7} {'':>9} {'':>8}  blocks = what one launch carries (<= {cores} cores). A_GRID=0 for the old grid.")
     for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
       x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
       y = x * 3.0
@@ -345,7 +347,7 @@ def sweep() -> int:
       ms = (time.perf_counter() - t0) / 10 * 1e3
       blocks = dev.launches[-1][1] if dev.launches else 0
       gbs = (n * 4 * 2) / (ms * 1e6) if ms else 0.0     # one read + one write per element
-      print(f"{n:>10} {blocks:>7} {-(-blocks // cores):>6} {ms:>9.3f} {gbs:>8.1f}")
+      print(f"{n:>10} {-(-n // 128):>6} {blocks:>7} {ms:>9.3f} {gbs:>8.1f}")
   return 0
 
 def whoami() -> int:

@@ -264,8 +264,14 @@ class CCERenderer(CStyleLanguage):
       return "\n".join((prefix or []) + text)
 
     hd = "c*" + str(chunk) if nchunks > 1 else ""
+    # A block is 128 elements (tinygrad's own budget), which on a part with few vector cores means many
+    # waves of 512B. The launch is clamped to the core count (see AscendProgram), so each block walks a
+    # strided set of tinygrad blocks here: one launch, and the head/tail cost is paid once per core.
+    nblk = self._grid_count(uops)
+    persistent = nblk is not None and nblk > 1
+    vb = "vb" if persistent else "(int)get_block_idx()"
     def gmptr(i:int, off:str) -> str:
-      return f"(g{i}+(int)get_block_idx()*{plan.per_block}" + (f"+{off}" if off else "") + ")"
+      return f"(g{i}+{vb}*{plan.per_block}" + (f"+{off}" if off else "") + ")"
     def ubptr(slot:int, off:str) -> str: return f"{ubslot[slot][0]}{off}"
     nb = plan.dtype.itemsize * chunk
     # a buffer that is only written has nothing to fetch: loading it costs a full MTE2 pass and, for a
@@ -285,9 +291,9 @@ class CCERenderer(CStyleLanguage):
                *("  " + dma_copy("ubuf_to_gm", gmptr(i, hd), ubptr(u.arg.slot, ""), nb, blk)
                  for i,u in outs)]
       pre = ['#include "kernel_operator.h"', "using namespace AscendC;", ""] if micro else []
-      text = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
-              f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }", "}"]
-      return "\n".join((prefix or []) + text)
+      body = [f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
+      head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
+      return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
 
     # Two banks: chunk c lives in bank c&1, and the loop is unrolled in pairs because a flag takes a
     # literal event id (a register would not do). Per half: prefetch the next chunk into the *other*
@@ -309,8 +315,7 @@ class CCERenderer(CStyleLanguage):
               *[f"    {dma_copy('ubuf_to_gm', gmptr(i, store_off), ubptr(u.arg.slot, uoff), nb, blk)}" for i,u in outs],
               "    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);", "    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);",
               f"    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID{bank});"]
-    text = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
-            "  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);",
+    body = ["  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);",
             *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, ""), nb, blk) for i,u in ins),
             "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             f"  for (int c = 0; c < {nchunks}; c += 2) {{",
@@ -319,8 +324,9 @@ class CCERenderer(CStyleLanguage):
             "  }",
             # the last pair releases both banks but has no next pass to consume them: drain them here, or
             # the core carries two set events into whatever runs next
-            "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);", "}"]
-    return "\n".join((prefix or []) + text)
+            "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);"]
+    head = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
+    return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
 
 # dav-m300 / dav-m310 drive the vector unit through registers and a predicate, and their memory-based
 # intrinsics (vmuls(dst, src, s, rep, ...)) do not exist: ccec rejects them. The pointer-level entry points
@@ -420,6 +426,19 @@ def ren_dtype(plan:"cce_vec.VecPlan") -> str:
   if dt == dtypes.bool: return "unsigned char"
   return f"{'unsigned ' if dt in (dtypes.uint8, dtypes.uint16, dtypes.uint32, dtypes.uint64) else ''}" + \
          {1: "char", 2: "short", 4: "int", 8: "long"}[it]
+
+def wrap_persistent(head:list[str], body:list[str], nblk:int|None) -> list[str]:
+  """head ends at the function signature; body is the kernel body; the closing brace is added here.
+
+  A grid of more than one block means many 512B waves on a part with a single vector core, and the
+  per-launch cost is what dominates there (measured on a 310B1: 1024 elements took 13ms). The launch is
+  clamped to the core count in AscendProgram, so each block walks a strided set of tinygrad blocks: the
+  body is unchanged, the head/tail cost is paid once per core. `get_block_num()` is the actual blockDim,
+  so a kernel rendered for a clamp to 1 still works when the launch is not clamped at all.
+  """
+  if nblk is None or nblk <= 1: return [*head, *body, "}"]
+  return [*head, f"  for (int vb = (int)get_block_idx(); vb < {nblk}; vb += (int)get_block_num()) {{",
+          *("  " + x if x else x for x in body), "  }", "}"]
 
 def dma_copy(direction:str, dst:str, src:str, nbytes:int, blk:int=32) -> str:
   n_burst, len_burst = dma_bursts(nbytes, blk)
