@@ -482,3 +482,35 @@ error: half precision operation is not allowed in aicore function
 - 任何"fp16 模型"在这块硬件上都得是"Cube 做矩阵乘 + fp32 做逐元素"，不是全 fp16。
 
 `model16` 因此把向量对照改成 fp32，并在文件里写明为什么。
+
+### 16³ cube 的端到端计时（`model16`），以及为什么这个尺寸不能下结论
+
+一次 `cube_mm` 的分相位（稳态，`A_CUBE_TIMING=1`）：
+
+| 相位 | 耗时 | 说明 |
+|---|---|---|
+| `cast` | 3–5 µs | dtype 已是 fp16 时直接跳过 |
+| `realize in` | 41–55 µs | 两个输入已 realize 时只是查一下 |
+| `pick out` | 7–9 µs | 输出 tile 走 4 个的环形复用（新分配是 250 µs） |
+| `register` | 29–38 µs | 缓存命中 |
+| `launch` | 63–85 µs | 设备侧 |
+| `sync` | 17–25 µs | 设备侧，和 launch 一起贴着 66 µs 地板 |
+
+合计 host ~160 µs，设备 ~80 µs。这个数已经压到接近地板，再抠意义不大。
+
+**但 step 级的数字不稳定，不能下结论**：
+
+```
+                 run A     run B
+cube step        5.55 ms   6.82 ms     ← 中间层的 realize in ≈ 2.8–3.0 ms 为主
+vector step      1.75 ms   9.14 ms     ← 同一份代码，差 5 倍
+```
+
+原因是 16³ 只有 4096 次乘加，整个 step 的真实工作量远小于 tinygrad 每次 realize 的开销，数字由 host
+抖动、内核注册状态（`r_2_8_16_16 is registered twice with different code` 那条）主导。**在 `model16`
+这个尺寸上，"cube 比向量快"和"cube 比向量慢"都不是可靠结论。**
+
+可靠的结论只有两条：① cube 的数值是对的（`max_abs_err=4e-4`，参考值同为 fp16 输入在 fp32 里算）；
+② 每一步剩下的 3 ms 花在逐元素链的 realize 上，与 cube 无关。要让它变成有意义的比较，必须先解决
+"cube 不是图里的算子"这件事——即 `Ops.CALL` + `UPat.native("cube_mm")` 执行器那条路，让
+bias/relu/cast 和它一起落进同一次 realize。
