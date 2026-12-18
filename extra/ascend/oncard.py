@@ -728,6 +728,7 @@ def cube() -> int:
   from tinygrad.renderer.cce import CCECompiler
   from tinygrad.runtime import ops_ascend as ops
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
+  import re  # for the symbol name out of the source; the module level one is aliased as _re elsewhere
   dev = Device["ASCEND"]
   cases = [("store", CUBE_STORE, 123.0), ("tpipe", CUBE_TPIPE, 123.0), ("mm", CUBE_MM, 16.0)]
   if getattr(dev, "mock", False):
