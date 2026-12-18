@@ -226,6 +226,68 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 16, 0, 0);"])), 2,
           "the vendor's own pointer loop (MulsImpl) instead of hand-written vsldb/vmuls/vsstb", 1),
+  # what the two special registers actually are on this core: `get_block_num()` is the stride of the
+  # grid-stride loop, so if it is not blockDim the loop either does nothing or never ends
+  "sysvars": (BARE_GM.format(fn="bare_sysvars", body="\n  ".join([
+            "__ubuf__ float* u = (__ubuf__ float*)0;",
+            "u[0] = (float)get_block_idx();",
+            "u[1] = (float)get_block_num();",
+            "u[2] = 0.0f; u[3] = 0.0f;",
+            "set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);",
+            "wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);",
+            "copy_ubuf_to_gm(p1, u, 0, 1, 1, 0, 0);"])), 2,
+          "get_block_idx() and get_block_num(), written out as floats", 3),
+  # the same loop but with a plain counter and a plain address: separates "a DMA inside a loop" from
+  # "the block registers"
+  "loop_addr": (BARE_MICRO.format(fn="bare_loop_addr", body="\n  ".join([
+            "using namespace AscendC;",
+            "__ubuf__ float* src = (__ubuf__ float*)0;",
+            "__ubuf__ float* dst = (__ubuf__ float*)512;",
+            "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+            "UnaryRepeatParams rp; rp.srcRepStride = 4; rp.dstRepStride = 4;",
+            "for (int i = 0; i < 8; ++i) {",
+            "  copy_gm_to_ubuf(src, p0 + i*128, 0, 1, 16, 0, 0);",
+            "  MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)4, rp);",
+            "  copy_ubuf_to_gm(p1 + i*128, dst, 0, 1, 16, 0, 0);",
+            "}"])), 2,
+          "a loop over eight 512B slices with a plain counter, one launch", 1),
+  # tinygrad's kernel shape, hand-written: 8 tinygrad blocks walked by one launch, no flags of ours
+  "grid_mul": (BARE_MICRO.format(fn="bare_grid_mul", body="\n  ".join([
+            "using namespace AscendC;",
+            "__ubuf__ float* src = (__ubuf__ float*)0;",
+            "__ubuf__ float* dst = (__ubuf__ float*)512;",
+            "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+            "UnaryRepeatParams rp; rp.srcRepStride = 4; rp.dstRepStride = 4;",
+            "for (int vb = (int)get_block_idx(); vb < 8; vb += (int)get_block_num()) {",
+            "  copy_gm_to_ubuf(src, p0 + vb*128, 0, 1, 16, 0, 0);",
+            "  MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)4, rp);",
+            "  copy_ubuf_to_gm(p1 + vb*128, dst, 0, 1, 16, 0, 0);",
+            "}"])), 2,
+          "the grid-stride shape alone, ordered by ccec's own sync", 1),
+  # the same body, plus the four flag pairs the emitter now writes: this separates "the loop is wrong"
+  # from "our flags are wrong"
+  "grid_mul_sync": (BARE_MICRO.format(fn="bare_grid_mul_sync", body="\n  ".join([
+            "using namespace AscendC;",
+            "__ubuf__ float* src = (__ubuf__ float*)0;",
+            "__ubuf__ float* dst = (__ubuf__ float*)512;",
+            "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+            "UnaryRepeatParams rp; rp.srcRepStride = 4; rp.dstRepStride = 4;",
+            "for (int vb = (int)get_block_idx(); vb < 8; vb += (int)get_block_num()) {",
+            "  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+            "  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);",
+            "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+            "  copy_gm_to_ubuf(src, p0 + vb*128, 0, 1, 16, 0, 0);",
+            "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);",
+            "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);",
+            "  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);",
+            "  MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)4, rp);",
+            "  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+            "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);",
+            "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);",
+            "  copy_ubuf_to_gm(p1 + vb*128, dst, 0, 1, 16, 0, 0);",
+            "  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);",
+            "}"])), 2,
+          "the same, with the four flag pairs the emitter writes", 1),
   "micro_mul": (BARE_MICRO.format(fn="bare_micro_mul", body="\n  ".join([
             "__ubuf__ float* src = (__ubuf__ float*)0;",
             "__ubuf__ float* dst = (__ubuf__ float*)512;",
@@ -252,7 +314,11 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
 # cases whose output can be checked here: the kernel reads p0 and writes p1. The factors are per
 # 32-element chunk, which is what one vector operation covers on this die -- so a missing chunk shows up
 # as zeros in exactly that chunk instead of a single average error.
-BARE_CHECK:dict[str, list[float]] = {"dma": [1.0]*4, "micro_mul": [3.0]*4, "impl_mul": [3.0]*4, }
+BARE_CHECK:dict[str, list[float]] = {"dma": [1.0]*4, "micro_mul": [3.0]*4, "impl_mul": [3.0]*4,
+                                     "grid_mul": [3.0]*4, "grid_mul_sync": [3.0]*4, "loop_addr": [3.0]*4, }
+# elements a case touches (the harness sizes the buffers and the comparison): one tinygrad block is 128
+BARE_N:dict[str, int] = {"sysvars": 8, "grid_mul": 1024, "grid_mul_sync": 1024, "loop_addr": 1024}
+BARE_PRINT = {"sysvars"}          # no expected values: the numbers themselves are the answer
 
 def bare(only:list[str]|None=None) -> int:
   """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
@@ -280,8 +346,9 @@ def bare(only:list[str]|None=None) -> int:
       bad += 1; continue
     # every block writes its own 512B slice, so the buffer has to hold blocks*512B or the last blocks
     # write past the end of it (which is a vector core exception, not a wrong number)
-    stores = [dev.allocator._alloc(512 * max(blocks, 1), BufferSpec()) for _ in range(nparams)]
-    x = np.linspace(-1, 1, 128).astype(np.float32) if name in BARE_CHECK else None
+    nelem = BARE_N.get(name, 128)
+    stores = [dev.allocator._alloc(max(512 * max(blocks, 1), 4 * nelem), BufferSpec()) for _ in range(nparams)]
+    x = np.linspace(-1, 1, nelem).astype(np.float32) if name in BARE_CHECK else None
     if x is not None: dev.allocator._copyin(int(stores[0].buf), memoryview(x))  # writable: mv_address memmoves into it
     try:
       # rtFunctionRegister looks the symbol up inside the ELF, so the name has to be the C one
@@ -292,10 +359,19 @@ def bare(only:list[str]|None=None) -> int:
              ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
       ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
       note = ""
-      if x is not None:  # read it back and compare: "did not crash" is not the same as "is right"
-        out = np.empty(128, np.float32)
+      if name in BARE_PRINT:  # the numbers are the answer, there is nothing to compare against
+        out = np.empty(nelem, np.float32)
         dev.allocator._copyout(memoryview(out), int(stores[1].buf))
-        want = np.concatenate([x[i*32:(i+1)*32] * np.float32(f) for i, f in enumerate(BARE_CHECK[name])])
+        vals = ", ".join(f"{v:.0f}" for v in out[:4])
+        ok = int(out[1]) == blocks if name == "sysvars" else True
+        print(f"  {name:9s} {'OK        ' if ok else 'WRONG     '} {why}\n              [{vals}] (block_idx, block_num)")
+        bad += 0 if ok else 1
+        continue
+      if x is not None:  # read it back and compare: "did not crash" is not the same as "is right"
+        out = np.empty(nelem, np.float32)
+        dev.allocator._copyout(memoryview(out), int(stores[1].buf))
+        fac = BARE_CHECK[name]
+        want = np.concatenate([x[i*32:(i+1)*32] * np.float32(fac[i % len(fac)]) for i in range(nelem // 32)])
         err = float(np.max(np.abs(out - want)))
         if not np.allclose(out, want, rtol=1e-3, atol=1e-3):
           b = np.flatnonzero(~np.isclose(out, want, rtol=1e-3, atol=1e-3))

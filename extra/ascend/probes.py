@@ -694,14 +694,17 @@ def probe_p12() -> None:
   record("the tiling cases set their own UB size", all(k in have for k in ("tile", "A_UB_SIZE", "A_PINGPONG")), have.strip().splitlines()[0][:80])
   # the bare ladder: hand-written kernels, smallest first, so a core fault lands on one layer
   record("it has a bare-kernel ladder", list(mod.BARE) == ["nop", "dma", "asc_nop", "asc_nop_dma", "asc_pipe_ub0", "asc_tbuf", "asc_copy", "asc_dc_io",
-                    "asc_dup", "impl_mul", "micro_mul"], ", ".join(mod.BARE))
+                    "asc_dup", "impl_mul", "sysvars", "loop_addr", "grid_mul", "grid_mul_sync", "micro_mul"], ", ".join(mod.BARE))
   # and the ladder has to be reachable when the flag comes first, which is how it gets typed
   record("the subcommand is found after the flags", mod.subcommand(["--arch", "dav-m300", "bare", "nop"]) == ("bare", ["nop"]),
          str(mod.subcommand(["--arch", "dav-m300", "bare", "nop"])))
-  for name in ("dma", "asc_nop", "asc_pipe_ub0"):
+  for name in ("dma", "asc_nop", "asc_pipe_ub0", "sysvars", "loop_addr", "grid_mul", "grid_mul_sync"):
     src_k, nparams, *_rest = mod.BARE[name]
     ok, err = p9_compile(src_k, "dav-m300")
     record(f"the {name} bare kernel compiles for dav-m300", ok and nparams == 2, "" if ok else err[:120])
+  record("the ladder still starts at the cheapest question",
+         list(mod.BARE)[0] == "nop" and {"sysvars", "loop_addr", "grid_mul", "grid_mul_sync"} <= set(mod.BARE),
+         f"{len(mod.BARE)} bare kernels")
 
 def probe_p13() -> None:
   print("\nP13 -- the three ways a kernel could be silently wrong (all found by review, not by a card)")
