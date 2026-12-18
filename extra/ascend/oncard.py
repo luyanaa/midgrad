@@ -1129,9 +1129,12 @@ def model16() -> int:
       print(f"  {label:22s} {(time.perf_counter() - t) / n * 1e3:8.3f} ms")
     except Exception as e:
       print(f"  {label:22s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:90]}")
-  bench("cube launch alone", lambda: cube_mm(t16["x"], t16["w1"]).numpy(), 20)
-  bench("cube step (2 matmuls)", step_cube, 5)
-  bench("vector step (fp32)", step_vec, 5)
+  # realise, not numpy(): a copyout is a measurement cost of this harness, not part of a step, and both paths
+  # would pay it. The copyout is reported on its own line so nothing hides.
+  bench("cube launch alone", lambda: cube_mm(t16["x"], t16["w1"]).realize(), 20)
+  bench("cube step (2 matmuls)", lambda: step_cube().realize(), 5)
+  bench("vector step (fp32)", lambda: step_vec().realize(), 5)
+  bench("copyout (1 tile D2H)", lambda: cube_mm(t16["x"], t16["w1"]).numpy(), 10)
   return 0 if ok else 1
 
 def model() -> int:

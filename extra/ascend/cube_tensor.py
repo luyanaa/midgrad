@@ -30,6 +30,11 @@ _REGISTERED: dict[str, tuple] = {}
 # A_CUBE_TIMING=1 breaks one call into its phases. 13.5ms for a launch whose device work is 65us means the cost
 # is somewhere in this function, and guessing which line is how the last three rounds went.
 _TIMING = os.environ.get("A_CUBE_TIMING") == "1"
+# device -> a few output tiles, handed out in turn. A fresh device allocation is 250us and a tile is 1KB, so the
+# ring pays for itself immediately. The catch is aliasing: a caller may hold at most _RING results at once,
+# which is the price of not walking the graph for an allocation.
+_OUT_RING = 4
+_OUTS: dict[str, list[tuple]] = {}
 
 def _stamp(t0: float, label: str, acc: dict) -> float:
   t = time.perf_counter()
@@ -80,10 +85,14 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   # The output must not go through Tensor.empty(): its realize() walks the whole compile-and-launch stack to
   # produce a buffer nobody reads, and that phase measured 1.3-1.6ms -- six times everything else in this
   # function. Allocate the tile directly and wrap it, so the only device work left is our own launch.
-  c_buf = Buffer(str(a.device), FRACTAL * FRACTAL * dtypes.float32.itemsize, options=BufferSpec())
-  c_buf.allocate()
-  out = Tensor(UOp.from_buffer(c_buf, dtypes.float32).reshape(FRACTAL, FRACTAL))
-  t = _stamp(t, "alloc out", acc)
+  ring = _OUTS.setdefault(str(a.device), [])
+  if len(ring) < _OUT_RING:
+    buf = Buffer(str(a.device), FRACTAL * FRACTAL * dtypes.float32.itemsize, options=BufferSpec())
+    buf.allocate()
+    ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(FRACTAL, FRACTAL))))
+  c_buf, out = ring[_OUTS.setdefault(f"{a.device}#i", 0) % _OUT_RING]
+  _OUTS[f"{a.device}#i"] += 1
+  t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   sym = f"cce_cube_mm{FRACTAL}"
   _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym))
