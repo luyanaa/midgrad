@@ -96,21 +96,12 @@ class AscendProgram(Program['AscendDevice']):
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
     buf, blocks = pack_params(args, self.signature), int(prod(global_size))
     if blocks > 65535: raise RuntimeError(f"ASCEND: {blocks} blocks in one launch, tiling is phase 2")
-    self.warn_grid(blocks)
+    self.dev.check_grid(blocks)
     cbuf = ctypes.create_string_buffer(buf, len(buf))
     rt("rtKernelLaunch", ctypes.c_void_p(self.stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(buf)),
        None, ctypes.c_void_p(self.dev.stream))
     if wait: rt("rtStreamSynchronize", ctypes.c_void_p(self.dev.stream))
     return None
-
-  def warn_grid(self, blocks:int) -> None:
-    """A grid cut for AI cores under-fills the vector cores on a decoupled part (910B: 1 AIC : 2 AIV)."""
-    cap = self.dev.arch_info.max_blocks
-    if cap is None or blocks <= cap or "grid" in self.dev.warned: return
-    self.dev.warned.add("grid")
-    print(f"ASCEND: {blocks} blocks for {cap} vector cores on {self.dev.arch_info.name} "
-          f"({self.dev.arch_info.coupling}, {self.dev.arch_info.aiv_per_aic} AIV/AIC) -- the excess runs in "
-          f"waves; a grid sized for AI cores leaves half the vector units idle")
 
 class MockAscendProgram(Program['AscendDevice']):
   """Emit-only: the kernel was rendered and built into a real ELF before this object exists."""
@@ -118,7 +109,9 @@ class MockAscendProgram(Program['AscendDevice']):
     self.dev, self.name, self.signature, self.nbytes = dev, obj.name, obj.signature, len(obj.lib)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
-    self.dev.launches.append((self.name, int(prod(global_size)), self.nbytes))
+    blocks = int(prod(global_size))
+    self.dev.check_grid(blocks)
+    self.dev.launches.append((self.name, blocks, self.nbytes))
     return None
 
 class AscendDevice(Compiled):
@@ -136,7 +129,7 @@ class AscendDevice(Compiled):
     self._keep:list = []
     # fail at open with one readable reason, instead of a "no renderer available" ExceptionGroup at
     # the first kernel: for an unsupported core the reason is the only useful part
-    prof = cce_arch.arch(arch := getenv("A_ARCH", "dav-m100"))
+    prof = self.arch_info = cce_arch.arch(arch := getenv("A_ARCH", "dav-m100"))
     try: prof.require_vectors()
     except cce_arch.ArchNotSupported as raw_err:
       try: prof.require_ascendc()
@@ -160,6 +153,23 @@ class AscendDevice(Compiled):
     self._keep += [buf, stubbuf, info, handle]
     self.binaries[name] = stub = ctypes.cast(stubbuf, ctypes.c_void_p).value
     return stub
+
+  def check_grid(self, blocks:int) -> None:
+    """Talk about the grid we did not choose: tinygrad picks the block count from the shape (a fixed
+    128-element block budget in codegen/opt/heuristic.py), so on a part with many vector cores a small
+    tensor under-fills them, and a huge one runs in many waves of tiny 512B blocks."""
+    cap = self.arch_info.max_blocks
+    if cap is None or "grid" in self.warned: return
+    if blocks <= cap // 4:
+      self.warned.add("grid")
+      print(f"ASCEND: {blocks} blocks on {self.arch_info.name}, which has {cap} vector cores -- "
+            f"{100*blocks//cap}% occupancy. The block count comes from tinygrad's optimizer, not from here")
+      return
+    if blocks <= cap: return
+    self.warned.add("grid")
+    print(f"ASCEND: {blocks} blocks for {cap} vector cores on {self.arch_info.name} "
+          f"({self.arch_info.coupling}, {self.arch_info.aiv_per_aic} AIV/AIC) -- the excess runs in "
+          f"waves; a grid sized for AI cores leaves half the vector units idle")
 
   def synchronize(self, timeout:int|None=None):
     if not self.mock: rt("rtStreamSynchronize", ctypes.c_void_p(self.stream))
