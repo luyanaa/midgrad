@@ -177,7 +177,8 @@ def probe_p4() -> None:
       record("every kernel went through ccec", len(sources) >= len(dev.launches), f"{len(sources)} sources compiled")
       if sources:
         src = sources[0]
-        record("emitted source is an aicore kernel", "[aicore]" in src and "copy_gm_to_ubuf" in src)
+        # the first kernel of a (a+2) graph fills a tensor: it writes UB and stores, so it has no MTE2 load
+        record("emitted source is an aicore kernel", "[aicore]" in src and "__gm__" in src and "ub0" in src)
         record("global -> UB staging is emitted", "#define" in src and "__ubuf__" in src)
         record("grid comes from get_block_idx()", "get_block_idx()" in src)
         lib = real_compile(CCECompiler("dav-m100"), src)
@@ -386,7 +387,9 @@ P7_ARCHS = [("dav-m100", "raw", "vmuls(ub", "1065353216"), ("dav-c100", "raw", "
 GRAPH = {"fill": "Tensor.ones(1024, dtype=dtypes.float32).realize()\n",
          "mul": "(lambda a: (a * 3.0).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
          "add": "(lambda a: (a + a).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
-         "int": "(lambda a: (a + 2).realize())(Tensor.ones(1024, dtype=dtypes.int32).realize())\n"}
+         "int": "(lambda a: (a + 2).realize())(Tensor.ones(1024, dtype=dtypes.int32).realize())\n",
+         "fma": "(lambda a, b: (a + b * 2.0).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize(),\n"
+                "                                                     Tensor.ones(1024, dtype=dtypes.float32).realize())\n"}
 
 def p7_source(name: str, graph: str = "mul", **env_extra: str) -> str:
   """The generated kernel source for one arch and one graph: DEBUG=4 prints it, and a fresh process
@@ -525,8 +528,9 @@ def probe_p10() -> None:
   pre = k.find("get_block_idx()*128+(c+1)*32")
   cmp = k.find("vmuls(")
   record("prefetch is issued before the compute", 0 < pre < cmp, f"prefetch@{pre} compute@{cmp}")
+  body = k.split("\n  }\n  wait_flag")[0]  # the drains after the loop are not part of the rotation
   record("the two banks use their own event ids",
-         "EVENT_ID1);" in k and k.count("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID") == 2
+         "EVENT_ID1);" in body and body.count("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID") == 2
          and "if (c + 2 < 4) {" in k, "EV0/EV1 alternate, tail guard present")
   built, err = p9_compile(k, "dav-m100")
   record("the ping-pong kernel builds", built, "" if built else err)
@@ -594,10 +598,59 @@ def probe_p12() -> None:
   have = src[src.index("ENV_PER_CASE"):src.index("ENV_PER_CASE") + 600] if "ENV_PER_CASE" in src else ""
   record("the tiling cases set their own UB size", all(k in have for k in ("tile", "A_UB_SIZE", "A_PINGPONG")), have.strip().splitlines()[0][:80])
 
+def probe_p13() -> None:
+  print("\nP13 -- the three ways a kernel could be silently wrong (all found by review, not by a card)")
+  # 1. the chunk loop moves the GM pointer only. Adding c*CH to the UB pointer makes every pass read what
+  #    the previous one left, and run off the end of the slot into the next buffer.
+  k = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="512")) if "vmuls(" in x]
+  k = k[0] if k else ""
+  ub_ptrs = sorted(set(re.findall(r"\bub\d+(?:\+[^,)]*)?", k)))
+  record("UB pointers do not carry the chunk offset", bool(ub_ptrs) and not any("c*" in a for a in ub_ptrs)
+         and "(c+1)*32" in k, f"UB addresses: {ub_ptrs}")
+
+  # 2. a temporary is one group of scratch, rewritten by every statement: it must never be indexed
+  k = [x for x in p9_kernels(p7_source("dav-m100", "fma", A_UB_SIZE="512")) if "vmuls(" in x]
+  k = k[0] if k else ""
+  record("a temporary is addressed at its own base", "(t0," in k and "t0+" not in k,
+         f"temp uses: {sorted(set(re.findall(r'\bt0[^,)]*', k)))}")
+
+  # 3. a buffer that is only written must not be fetched: that is a whole MTE2 pass, and for a fill it
+  #    reads device memory that is about to be overwritten
+  fill = [x for x in p9_kernels(p7_source("dav-m100", "fill")) if "unsigned int" in x]
+  record("a fill loads nothing", bool(fill) and "copy_gm_to_ubuf" not in fill[0],
+         f"{fill[0].count('copy_gm_to_ubuf') if fill else '-'} loads")
+  mul = [x for x in p9_kernels(p7_source("dav-m100", "mul")) if "vmuls(" in x]
+  record("a write-only output is not loaded", bool(mul) and mul[0].count("copy_gm_to_ubuf") == 1,
+         f"{mul[0].count('copy_gm_to_ubuf') if mul else '-'} loads for one input + one output")
+
+  # 4. every set_flag the loop leaves behind has to be consumed, or the core carries those events into
+  #    whatever runs next
+  pp = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="512")) if "c += 2" in x]
+  pp = pp[0] if pp else ""
+  #    the loop body is emitted once and runs nchunks/2 times, so the source never balances by count -- what
+  #    has to hold is that the last two releases are waited on before the kernel returns
+  tail = "  }\n  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);\n  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);\n}"
+  record("the ping-pong drains both bank events on the way out", pp.endswith(tail),
+         f"{pp.count('set_flag(PIPE_V, PIPE_MTE2')} set / {pp.count('wait_flag(PIPE_V, PIPE_MTE2')} wait")
+  asc = [x for x in p9_kernels(p7_source("dav-c100", "mul", A_UB_SIZE="512", A_ASCENDC="1")) if "c += 2" in x]
+  asc = asc[0] if asc else ""
+  asc_tail = tail.replace("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0)", "WaitFlag<HardEvent::V_MTE2>(EVENT_ID0)")\
+                 .replace("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1)", "WaitFlag<HardEvent::V_MTE2>(EVENT_ID1)")
+  record("and the AscendC one drains them in its own dialect", asc.endswith(asc_tail),
+         f"{asc.count('SetFlag<HardEvent::V_MTE2>')} set / {asc.count('WaitFlag<HardEvent::V_MTE2>')} wait")
+
+  # 5. the binary magic is a per-arch guess: AARF is the default, A_MAGIC says otherwise
+  from tinygrad.runtime.ops_ascend import binary_magic, RT_DEV_BINARY_MAGIC_ELF, RT_DEV_BINARY_MAGIC_ELF_AIVEC
+  from tinygrad.runtime.support import cce_arch
+  m100, a2 = cce_arch.arch("dav-m100"), cce_arch.arch("Ascend910B1")
+  record("the magic defaults to AARF everywhere", binary_magic(m100) == binary_magic(a2) == RT_DEV_BINARY_MAGIC_ELF_AIVEC)
+  record("A_MAGIC=cube overrides it", binary_magic(m100, RT_DEV_BINARY_MAGIC_ELF) == RT_DEV_BINARY_MAGIC_ELF,
+         "the escape hatch for a coupled core, once a card tells us")
+
 # ---------------------------------------------------------------- main
 
 PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
-          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11, "p12": probe_p12}
+          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11, "p12": probe_p12, "p13": probe_p13}
 
 def main() -> int:
   if len(sys.argv) > 2 and sys.argv[1] == "arch": probe_arch_one(sys.argv[2]); return 0
