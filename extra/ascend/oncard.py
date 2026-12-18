@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""On-card checks for the Ascend backend: is the number right, and how long did it take.
+
+Nothing here is a probe of the toolchain (extra/ascend/probes.py does that, and runs without a card).
+This is the part that only a real NPU can answer, so every case compares tinygrad's output against a
+numpy reference and times it.
+
+  python extra/ascend/oncard.py                       # every case, one child process each
+  python extra/ascend/oncard.py --arch dav-c220-vec   # pick the arch (A_ARCH does the same)
+  python extra/ascend/oncard.py --only mul,tile_pp    # a subset
+  python extra/ascend/oncard.py --mock                # compile only, no card (checks the harness)
+  python extra/ascend/oncard.py case mul              # the child, used by the parent
+
+Each case runs in its own process with its own timeout: a bad pipe sync hangs the core, and a hang
+must not eat the rest of the run. The parent prints one line per case, so the whole table is pasteable.
+"""
+from __future__ import annotations
+import os, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, REPO)
+
+# name -> (numpy dtype, what it is for)
+CASES: dict[str, str] = {
+  # the vector path, one intrinsic each
+  "fill":       "a constant fill (a bit pattern, because dav-m100 has no scalar fp)",
+  "mul":        "x * 3.0 -> vmuls, the immediate form",
+  "add":        "x + y -> vadd, two loads and one store",
+  "fma":        "x + y*2.0 -> two statements, one temporary",
+  "two_ops":    "(x + y) * (x - y) -> four statements",
+  "neg":        "x * -1.0 -> vmuls -1",
+  "half":       "fp16 element-wise: a different element width, so a different mask",
+  # the parts that are easy to get wrong
+  "multi_block": "8192 elements = 64 blocks: each aicore must move only its own slice",
+  "tile":       "A_UB_SIZE=2048 forces chunks inside a block: chunk 0..K-1 must cover it exactly",
+  "tile_pp":    "the same, with the two-bank ping-pong (prefetch + event per bank)",
+  "tile_nosync": "the same, with A_SYNC=0: our flags off, the compiler's own sync only",
+  "int32":      "int element-wise: on m100 the raw scalar forms are gated, so this is the per-lane body",
+  "permute":    "a transpose+contiguous: a copy kernel, not the vector path",
+}
+
+def child(name: str) -> int:
+  import numpy as np
+  from tinygrad import Tensor, Device, dtypes
+  from tinygrad.helpers import Context
+
+  dev = None
+  with Context(DEV="ASCEND"):
+    dev = Device["ASCEND"]
+    if getattr(dev, "mock", False):
+      # --mock still builds and compiles every case: it checks the harness, not the hardware
+      try: run_case(name, np, Tensor, dtypes)[0].realize()
+      except Exception as e: print(f"CASE {name} FAIL {type(e).__name__}: {str(e).splitlines()[0][:200]}"); return 1
+      print(f"CASE {name} SKIP mock: {len(dev.launches)} kernels compiled, nothing executed")
+      return 0
+    try:
+      out, want = run_case(name, np, Tensor, dtypes)
+    except Exception as e:
+      print(f"CASE {name} FAIL {type(e).__name__}: {str(e).splitlines()[0][:200]}")
+      return 1
+    # copy-out happens before the timer stops: reading the result is part of being right
+    got = out.numpy()
+    dev.synchronize()
+    err = float(np.max(np.abs(got.astype(np.float64) - want.astype(np.float64)))) if got.size else 0.0
+    ok = got.shape == want.shape and np.allclose(got, want, rtol=1e-3, atol=1e-3)
+    # a second pass, timed: warm, then 20 launches
+    t0 = time.perf_counter()
+    for _ in range(20): run_case(name, np, Tensor, dtypes)[0].numpy()
+    dev.synchronize()
+    ms = (time.perf_counter() - t0) / 20 * 1e3
+    if ok:
+      print(f"CASE {name} OK n={got.size} max_abs_err={err:.3g} ms={ms:.3f}")
+      return 0
+    bad = np.flatnonzero(~np.isclose(got.ravel(), want.ravel(), rtol=1e-3, atol=1e-3))[:8]
+    print(f"CASE {name} FAIL max_abs_err={err:.3g} first_bad={bad.tolist()} got={got.ravel()[bad].tolist()[:8]} "
+          f"want={want.ravel()[bad].tolist()[:8]}")
+    return 1
+
+def run_case(name: str, np, Tensor, dtypes):
+  """(result tensor, expected numpy). The expected side is always plain numpy, never tinygrad."""
+  def inp(n: int, dt=np.float32, shift: float = 0.0):
+    # cast last: adding after the cast promotes back to f64, and ccec has no f64 vector ops
+    return Tensor((np.linspace(-1.0, 1.0, n) + np.float64(shift)).astype(dt))
+
+  if name == "fill":
+    return Tensor.ones(1024, dtype=dtypes.float32), np.ones(1024, np.float32)
+  if name in ("mul", "add", "fma", "two_ops", "neg", "half", "multi_block"):
+    n = {"half": 1024, "multi_block": 8192}.get(name, 1024)
+    dt, ndt = (np.float16, dtypes.float16) if name == "half" else (np.float32, dtypes.float32)
+    x, y = inp(n, dt), inp(n, dt, 0.5)
+    nx, ny = np.linspace(-1, 1, n).astype(dt), (np.linspace(-1, 1, n) + np.float64(0.5)).astype(dt)
+    if name == "mul":   return x * 3.0, nx * np.float32(3.0)
+    if name == "add":   return x + y, nx + ny
+    if name == "fma":   return x + y * 2.0, nx + ny * np.float32(2.0)
+    if name == "two_ops": return (x + y) * (x - y), (nx + ny) * (nx - ny)
+    if name == "neg":   return -x, -nx
+    if name == "half":  return x * y, nx * ny
+    return x + y, nx + ny                       # multi_block
+  if name in ("tile", "tile_pp", "tile_nosync"):
+    return inp(8192) * 3.0, np.linspace(-1, 1, 8192).astype(np.float32) * np.float32(3.0)
+  if name == "int32":
+    x = Tensor((np.arange(256) % 64).astype(np.int32))
+    return x + 2, (np.arange(256) % 64).astype(np.int32) + 2
+  if name == "permute":
+    base = np.linspace(-1, 1, 1024).astype(np.float32).reshape(32, 32)
+    return Tensor(base).transpose().contiguous(), np.ascontiguousarray(base.T)
+  raise SystemExit(f"unknown case {name}")
+
+def sweep() -> int:
+  """N against wall time: the only way to answer what per-block size a real core wants.
+
+  A block is 128 elements no matter what (see ARCHS.md "where the grid comes from"), so this also shows
+  the grid going from far too few blocks to far too many -- which is what a tiling change would fix.
+  """
+  import numpy as np
+  from tinygrad import Tensor, Device
+  from tinygrad.helpers import Context
+  with Context(DEV="ASCEND"):
+    dev = Device["ASCEND"]
+    if getattr(dev, "mock", False):
+      print("sweep needs a card: A_MOCK is set")
+      return 1
+    print(f"{'N':>10} {'blocks':>7} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
+    for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
+      x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
+      y = x * 3.0
+      y.numpy(); dev.synchronize()                       # warm
+      dev.launches.clear()
+      t0 = time.perf_counter()
+      for _ in range(10): (x * 3.0).numpy()
+      dev.synchronize()
+      ms = (time.perf_counter() - t0) / 10 * 1e3
+      blocks = dev.launches[-1][1] if dev.launches else 0
+      gbs = (n * 4 * 2) / (ms * 1e6) if ms else 0.0     # one read + one write per element
+      print(f"{n:>10} {blocks:>7} {ms:>9.3f} {gbs:>8.1f}")
+  return 0
+
+# what the parent sets per case, on top of the caller's environment
+ENV_PER_CASE = {"tile": {"A_UB_SIZE": "2048", "A_PINGPONG": "0"},
+                "tile_pp": {"A_UB_SIZE": "2048", "A_PINGPONG": "1"},
+                "tile_nosync": {"A_UB_SIZE": "2048", "A_PINGPONG": "0", "A_SYNC": "0"}}
+
+def main() -> int:
+  argv = sys.argv[1:]
+  if argv and argv[0] == "case":
+    return child(argv[1])
+  if argv and argv[0] == "sweep":
+    return sweep()
+  arch = next((a.split("=", 1)[1] for a in argv if a.startswith("--arch=")), None)
+  only = next((a.split("=", 1)[1].split(",") for a in argv if a.startswith("--only=")), None)
+  if "--arch" in argv: arch = argv[argv.index("--arch") + 1]
+  if "--only" in argv: only = argv[argv.index("--only") + 1].split(",")
+  mock = "--mock" in argv or os.environ.get("A_MOCK") == "1"
+
+  names = [n for n in CASES if only is None or n in only]
+  env = dict(os.environ, CCACHE="0", CACHELEVEL="0")
+  if arch: env["A_ARCH"] = arch
+  if mock: env["A_MOCK"] = "1"
+
+  print(f"arch={arch or env.get('A_ARCH', 'dav-m100 (default)')} mock={mock} cases={len(names)}")
+  results = {}
+  for n in names:
+    e = dict(env, **ENV_PER_CASE.get(n, {}))
+    try:
+      r = subprocess.run([sys.executable, os.path.abspath(__file__), "case", n], env=e, capture_output=True,
+                         text=True, timeout=int(os.environ.get("A_TIMEOUT", 180)))
+      line = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("CASE ")), None)
+      if line is None:
+        tail = (r.stderr or r.stdout).strip().splitlines()
+        line = f"CASE {n} FAIL no output, last line: {tail[-1] if tail else '<empty>'}"
+      results[n] = line
+    except subprocess.TimeoutExpired:
+      results[n] = f"CASE {n} FAIL timeout: the launch never returned (a wait_flag with no set_flag does that)"
+    print(" ", results[n], flush=True)
+
+  bad = [n for n, l in results.items() if " OK " not in l and " SKIP " not in l]
+  skipped = [n for n, l in results.items() if " SKIP " in l]
+  print(f"\n{len(results)} cases, {len(results)-len(bad)-len(skipped)} ok, {len(skipped)} skipped, {len(bad)} failed")
+  for n in bad: print(f"  FAIL {n}: {CASES[n]}")
+  if mock: print("\n(--mock: compilation only. Drop A_MOCK to actually run on a card.)")
+  return 1 if bad else 0
+
+if __name__ == "__main__":
+  sys.exit(main())

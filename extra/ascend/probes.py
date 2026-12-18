@@ -579,10 +579,25 @@ def probe_p11() -> None:
   _, out = blocks_for(1 << 20)
   record("over-subscription is reported", "in waves" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
 
+def probe_p12() -> None:
+  print("\nP12 -- the on-card harness itself (it must be right before it is trusted)")
+  import ast, pathlib as _p
+  src = (REPO/"extra/ascend/oncard.py").read_text()
+  ast.parse(src)  # a syntax error here would only show up on the card
+  record("oncard.py parses", True)
+  import importlib.util
+  spec = importlib.util.spec_from_file_location("oncard", REPO/"extra/ascend/oncard.py")
+  mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)  # no main(): it is __main__ only
+  record("it advertises every case", len(mod.CASES) >= 12, f"{len(mod.CASES)} cases: {', '.join(list(mod.CASES)[:6])}...")
+  # the one thing a card would report as a mystery: a case with no environment of its own that needs one
+  needs_env = {"tile": "A_UB_SIZE", "tile_pp": "A_UB_SIZE", "tile_nosync": "A_SYNC"}
+  have = src[src.index("ENV_PER_CASE"):src.index("ENV_PER_CASE") + 600] if "ENV_PER_CASE" in src else ""
+  record("the tiling cases set their own UB size", all(k in have for k in ("tile", "A_UB_SIZE", "A_PINGPONG")), have.strip().splitlines()[0][:80])
+
 # ---------------------------------------------------------------- main
 
 PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
-          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11}
+          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11, "p12": probe_p12}
 
 def main() -> int:
   if len(sys.argv) > 2 and sys.argv[1] == "arch": probe_arch_one(sys.argv[2]); return 0
