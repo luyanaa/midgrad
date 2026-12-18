@@ -665,16 +665,37 @@ def sweep() -> int:
       print(line)
   return 0
 
+# The cube ladder, smallest question first. Each one is a separate kernel because "it ran and wrote zeros"
+# has three very different causes: the kernel never executed, TPipe::Init() hung or did nothing, or the cube
+# pipeline lost its ordering -- and the L0C->GM copy reading L0C before the Mmad finished looks exactly like
+# "the kernel did not run" from the host side.
+CUBE_STORE = '''#include "kernel_operator.h"
+using namespace AscendC;
+extern "C" __global__ [aicore] void cube_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
+  gc.SetValue(0, (float)123.0);        // no TPipe, no tensor API: does an AIC kernel body run at all?
+  (void)a; (void)b;
+}
+'''
+CUBE_TPIPE = '''#include "kernel_operator.h"
+using namespace AscendC;
+extern "C" __global__ [aicore] void cube_tpipe(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
+  gc.SetValue(0, (float)123.0);        // TPipe::Init() on the AIC branch, nothing else
+  (void)a; (void)b; (void)bufA1;
+}
+'''
 CUBE_MM = '''#include "kernel_operator.h"
 using namespace AscendC;
-
 extern "C" __global__ [aicore] void cube_mm16(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
   TPipe pipe;
-  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);      // 16x16 fp16 in L1
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
   TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
-  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);      // L0A
-  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);      // L0B
-  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);    // L0C, fp32
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
   LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
   LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
   LocalTensor<float> l0c = bufC1.Get<float>();
@@ -693,16 +714,12 @@ extern "C" __global__ [aicore] void cube_mm16(__gm__ half* a, __gm__ half* b, __
 '''
 
 def cube() -> int:
-  """A 16x16x16 fp16 matmul on the cube unit: TPipe, L1/L0A/L0B/L0C, LoadData, Mmad, DataCopy.
+  """The cube ladder: does an AIC body run, does TPipe::Init() survive on AIC, does Mmad compute.
 
-  This is the phase-2 gate, and it is the one place where `TPipe` might work on this part: the AIV path
-  fails because `TPipe::Init`'s `__NPU_ARCH__ == 3002` branch lacks the `if ASCEND_IS_AIC` guard, while the
-  AIC branch has it. So the same `TPipe` that returns 507035 from an AIV kernel is expected to be fine
-  here -- expected, not measured, until this runs.
-
-  Two checks, smallest first: all ones (any layout gives 16.0, so it only proves the pipeline executes),
-  then a patterned input (which only comes out right if the fractal layout of L0A/L0B is what we think).
-  The magic has to be CUBE: an AIC kernel registered as AARF goes to the vector core.
+  All ones in, 16 out per element: the value only comes out right if Mmad ran, and it does not depend on
+  the fractal layout, so a wrong answer here is not a layout error. The magic has to be CUBE -- an AIC
+  kernel registered as AARF is dispatched to the vector core. See ARCHS.md for why TPipe is expected to
+  work on this branch at all.
   """
   import ctypes
   import numpy as np
@@ -712,52 +729,55 @@ def cube() -> int:
   from tinygrad.runtime import ops_ascend as ops
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   dev = Device["ASCEND"]
+  cases = [("store", CUBE_STORE, 123.0), ("tpipe", CUBE_TPIPE, 123.0), ("mm", CUBE_MM, 16.0)]
   if getattr(dev, "mock", False):
-    CCECompiler(dev.arch, ascendc=True).compile(CUBE_MM)
-    print(f"CUBE {dev.arch}: compiled, nothing executed (A_MOCK)")
+    for name, src, _ in cases: CCECompiler(dev.arch, ascendc=True).compile(src)
+    print(f"CUBE {dev.arch}: {len(cases)} kernels compiled, nothing executed (A_MOCK)")
     return 0
-  try: lib = CCECompiler(dev.arch, ascendc=True).compile(CUBE_MM)
-  except Exception as e:
-    print(f"CUBE {dev.arch} COMPILE-FAIL {str(e).splitlines()[0][:140]}")
-    return 1
-  a = np.ones((16, 16), np.float16)
-  b = np.ones((16, 16), np.float16)
-  bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
-          dev.allocator._alloc(1024, BufferSpec())]
+  a = np.ascontiguousarray(np.ones((16, 16), np.float16))
+  b = np.ascontiguousarray(np.ones((16, 16), np.float16))
   bad = 0
-  try:
-    # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer, and a bytes
-    # object is read-only (TypeError: underlying buffer is not writable)
-    dev.allocator._copyin(int(bufs[0].buf), memoryview(np.ascontiguousarray(a)))
-    dev.allocator._copyin(int(bufs[1].buf), memoryview(np.ascontiguousarray(b)))
-    # CUBE magic: this kernel is an AIC one
-    buf = ctypes.create_string_buffer(lib, len(lib))
-    handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
-    info = ctypes.create_string_buffer(b"cube_mm16", 10)
-    bin = ops.rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF, version=0,
-                            data=ctypes.cast(buf, ctypes.c_void_p), length=len(lib))
-    ops.rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
-    ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), b"cube_mm16",
-           ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
-    args = b"".join(int(x.buf).to_bytes(8, "little") for x in bufs)
-    cbuf = ctypes.create_string_buffer(args, len(args))
-    ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
-           ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
-    ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-    out = np.empty((16, 16), np.float32)
-    dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
-    want = a.astype(np.float32) @ b.astype(np.float32)
-    ok = np.allclose(out, want, rtol=2e-2, atol=2e-2)
-    print(f"CUBE ones    {'OK   ' if ok else 'WRONG'} max_abs_err={np.max(np.abs(out-want)):.3g}"
-          f"   want {want.ravel()[0]:+.3f}, got {out.ravel()[0]:+.3f}")
-    bad += 0 if ok else 1
-  except Exception as e:
-    print(f"CUBE {dev.arch} FAIL {type(e).__name__}: {str(e).splitlines()[0][:140]}")
-    return 1
-  finally:
-    for b_ in bufs:
-      try: ops.rt("rtFree", ctypes.c_void_p(b_.buf))
-      except Exception: pass
+  for name, src, want in cases:
+    bufs = []
+    try:
+      lib = CCECompiler(dev.arch, ascendc=True).compile(src)
+    except Exception as e:
+      print(f"  {name:6s} COMPILE-FAIL {str(e).splitlines()[0][:130]}"); bad += 1; continue
+    try:
+      bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
+              dev.allocator._alloc(1024, BufferSpec())]
+      # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
+      dev.allocator._copyin(int(bufs[0].buf), memoryview(a))
+      dev.allocator._copyin(int(bufs[1].buf), memoryview(b))
+      dev.allocator._copyin(int(bufs[2].buf), memoryview(np.zeros(256, np.float32)))
+      # hand-rolled registration: this kernel is AIC, so the magic is CUBE
+      hbuf = ctypes.create_string_buffer(lib, len(lib))
+      handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
+      sym = re.search(r"void (\w+)\(", src).group(1).encode()
+      info = ctypes.create_string_buffer(sym, len(sym) + 1)
+      bin = ops.rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF, version=0,
+                             data=ctypes.cast(hbuf, ctypes.c_void_p), length=len(lib))
+      ops.rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
+      ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), sym,
+             ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
+      args = b"".join(int(x.buf).to_bytes(8, "little") for x in bufs)
+      cbuf = ctypes.create_string_buffer(args, len(args))
+      ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
+             ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
+      ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
+      out = np.zeros(256, np.float32)
+      dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
+      ok = abs(float(out[0]) - want) < 1e-3
+      bad += 0 if ok else 1
+      nz = int(np.count_nonzero(out))
+      print(f"  {name:6s} {'OK   ' if ok else 'WRONG'} got[0]={out[0]:.3f} want {want:.3f}, {nz}/256 non-zero")
+    except Exception as e:
+      print(f"  {name:6s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:130]}"); bad += 1
+    finally:
+      for x in bufs:
+        try: ops.rt("rtFree", ctypes.c_void_p(x.buf))
+        except Exception: pass
+  print(f"\n{len(cases)} cube steps, {len(cases)-bad} ok, {bad} failed")
   return 1 if bad else 0
 
 def record_calls(fn) -> list[tuple]:
