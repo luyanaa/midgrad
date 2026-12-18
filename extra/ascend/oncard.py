@@ -849,17 +849,25 @@ CUBE_K32B = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32b(__gm__ 
 # Does cmatrixInitVal=false accumulate? The same operands go through Mmad twice into one L0C: true then false.
 # Two answers, both unmistakable: 2*(A@B) means it adds, A@B means the second call overwrote the first. This
 # asks nothing about tiling, so a clean answer here is what the K loop was missing.
-CUBE_MM_TWICE = _mm("cube_mm_twice", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ).replace(
-  """  MmadParams mp(16, 16, 16, 0, false, true);
+# MmadParams is (m, n, k, unitFlag, cmatrixSource, cmatrixInitVal). The three-flag form of the question: the
+# first mad is the verified one (source false, init true), and the second one accumulates -- which is exactly the
+# flag we do not know. (false, false) came back at ~9x the product, which no reading of "add the product once"
+# produces, so cmatrixSource is probably "take C from L0C" and has to be true when accumulating.
+def _twice(sym: str, src: bool, init: bool) -> str:
+  return _mm(sym, (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ).replace(
+    """  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
 """,
-  """  MmadParams mp(16, 16, 16, 0, false, true);
+    f"""  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
-  // the same operands again, this time without initialising C: 2*A@B if it accumulates, A@B if it overwrites
+  // the same operands again: 2*A@B means it accumulated, A@B means it overwrote
   SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
-  MmadParams mp2(16, 16, 16, 0, false, false);
+  MmadParams mp2(16, 16, 16, 0, {'true' if src else 'false'}, {'true' if init else 'false'});
   Mmad(l0c, l0a, l0b, mp2);
 """)
+CUBE_MM_TWICE = _twice("cube_mm_twice", False, False)      # source=0 initVal=0: the one that read ~9x
+CUBE_MM_TWICE_TF = _twice("cube_mm_twice_tf", True, False)  # source=1 initVal=0: the likely accumulate form
+CUBE_MM_TWICE_TT = _twice("cube_mm_twice_tt", True, True)   # source=1 initVal=1
 # cmatrixInitVal=true does not look like it clears C on this part: two Mmads of the same operands came back as
 # ~3x the product, and one element exceeded twice it, which no accumulation of two identical products can do.
 # L0C is on-chip SRAM and survives a process, so a kernel that assumes a clean C is only right by luck.
@@ -937,7 +945,9 @@ CUBE_RUNGS = {
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
   # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
   # accumulation on its own: the same tile twice, so 2*A@B means it adds and A@B means it overwrote
-  "twice":     (CUBE_MM_TWICE,  dict(mat="rand", times=2)),
+  "twice":     (CUBE_MM_TWICE,    dict(mat="rand", times=2)),   # source=0 initVal=0
+  "twice_tf":  (CUBE_MM_TWICE_TF, dict(mat="rand", times=2)),   # source=1 initVal=0
+  "twice_tt":  (CUBE_MM_TWICE_TT, dict(mat="rand", times=2)),   # source=1 initVal=1
   "k32":       (CUBE_K32,       dict(mat="k32")),
   "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # the same maths with the k slices laid out by the host
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
