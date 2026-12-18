@@ -142,6 +142,17 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
           "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute", None),
+  "asc_pipe_ub0": (BARE_AS.format(fn="bare_asc_pipe_ub0", body="\n".join([
+            "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
+            "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
+            "  (void)u;",
+            "  copy_gm_to_ubuf((__ubuf__ float*)0, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, (__ubuf__ float*)0, 0, 1, 4, 0, 0);"])), 2,
+          "TPipe + InitBuffer, but the DMA still at UB 0: separates TPipe itself from the address it hands out", None),
   "asc_tbuf": (BARE_AS.format(fn="bare_asc_tbuf", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
