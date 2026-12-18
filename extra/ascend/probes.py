@@ -643,15 +643,16 @@ def probe_p11() -> None:
     got = [int(x) for x in out.split("BLOCKS")[-1].split()] if "BLOCKS" in out else []
     return got, out
 
-  # the default launches tinygrad's own grid: one block per 128 elements
+  # tinygrad's own grid: one block per 128 elements. A_UNROLL=0 keeps the launch equal to it; by default
+  # the emitter unrolls, so the launch is smaller by design (checked below)
   for n, want in ((1024, 8), (8192, 64), (1 << 20, 8192)):
-    got, out = blocks_for(n)
+    got, out = blocks_for(n, A_UNROLL="0")
     record(f"N={n} gives {want} blocks", got and set(got) == {want}, f"{got} (one block = 128 elements)")
   # a 48-core part: 8 blocks is 16% occupancy, 8192 blocks is 170 waves of 512B tiles
   record("the grid under-fills a 48-core part on a small tensor", 8 <= cap // 4, f"8 of {cap} cores")
-  _, out = blocks_for(1024)
+  _, out = blocks_for(1024, A_UNROLL="0")
   record("under-fill is reported", "occupancy" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
-  _, out = blocks_for(1 << 20)
+  _, out = blocks_for(1 << 20, A_UNROLL="0")
   record("over-subscription is reported", "in waves" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
 
   # the clamp: a launch carries at most one block per vector core, and the kernel walks the rest of the
@@ -663,8 +664,10 @@ def probe_p11() -> None:
   record("A_GRID=0 on a single-core part is one block", got and set(got) == {1}, f"{got} on dav-m300")
   got, _ = blocks_for(1024, A_GRID="3")
   record("A_GRID=n pins the block count", got and set(got) == {3}, f"{got} with A_GRID=3")
-  got, _ = blocks_for(1024, A_GRID="0")
-  record("the default is the unclamped grid", set(got) == {8} and True, f"{got} with A_GRID=0")
+  got, _ = blocks_for(1 << 20)
+  record("unrolling divides the launch, not the work", got and max(got) < 8192, f"{got} for 8192 blocks of work")
+  got, _ = blocks_for(1024, A_UNROLL="0")
+  record("A_UNROLL=0 keeps the launch equal to the grid", got and set(got) == {8}, f"{got} slices")
 
   # the other half of the clamp: the kernel has to walk the grid it is given, and a one-block kernel must
   # not grow a loop it does not need
@@ -677,10 +680,23 @@ def probe_p11() -> None:
   one = one[0] if one else ""
   record("a one-block kernel keeps its old shape", bool(one) and "get_block_num()" not in one,
          "no wrapper when the grid is 1")
+  # the default is straight-line unrolling, not a loop: a loop does not iterate on these cores, and the
+  # card measured eight written-out slices as exact (bare unroll_mul_sync) while the loop version was not
   plain = [x for x in p9_kernels(p7_source("dav-m300", "mul")) if "MulsImpl" in x]
   plain = plain[0] if plain else ""
-  record("the default emits no stride loop at all", bool(plain) and "get_block_num()" not in plain
-         and "get_block_idx()*128" in plain, "one launch per tinygrad block, as measured")
+  record("the default unrolls instead of looping", bool(plain) and "get_block_num()" not in plain
+         and plain.count("MulsImpl") == 8 and "__b1" in plain,
+         f"{plain.count('MulsImpl')} slices in one kernel, launch suffix "
+         f"{'__b1' if '__b1' in plain else '-'}")
+  record("every slice carries the four flag pairs",
+         all(f"{a}({b}" in plain for a in ("set_flag", "wait_flag") for b in
+             ("PIPE_V, PIPE_MTE2, EVENT_ID0", "PIPE_MTE2, PIPE_V, EVENT_ID1",
+              "PIPE_V, PIPE_MTE3, EVENT_ID2", "PIPE_MTE3, PIPE_V, EVENT_ID3")),
+         "V/MTE2 around ub-in, V/MTE3 around ub-out")
+  off = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="0")) if "MulsImpl" in x]
+  record("A_UNROLL=0 goes back to one slice per launch",
+         bool(off) and off[0].count("MulsImpl") == 1 and "__b" not in off[0],
+         "the shape that was exact before unrolling")
 
 def probe_p12() -> None:
   print("\nP12 -- the on-card harness itself (it must be right before it is trusted)")
@@ -733,7 +749,7 @@ def probe_p13() -> None:
   fill = [x for x in p9_kernels(p7_source("dav-m100", "fill")) if "unsigned int" in x]
   record("a fill loads nothing", bool(fill) and "copy_gm_to_ubuf" not in fill[0],
          f"{fill[0].count('copy_gm_to_ubuf') if fill else '-'} loads")
-  mul = [x for x in p9_kernels(p7_source("dav-m100", "mul")) if "vmuls(" in x]
+  mul = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UNROLL="0")) if "vmuls(" in x]
   record("a write-only output is not loaded", bool(mul) and mul[0].count("copy_gm_to_ubuf") == 1,
          f"{mul[0].count('copy_gm_to_ubuf') if mul else '-'} loads for one input + one output")
 

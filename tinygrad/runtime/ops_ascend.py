@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes, functools, os, struct
+import ctypes, functools, os, re, struct
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, HostAllocator, Program
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import getenv, prod, mv_address
@@ -150,18 +150,21 @@ def pack_params(args, signature) -> bytes:
 class AscendProgram(Program['AscendDevice']):
   def __init__(self, dev:'AscendDevice', obj, links=None):
     self.dev, self.name, self.signature = dev, obj.name, obj.signature
-    self.stub = dev.register_kernel(obj.name, obj.lib)
+    # An unrolled kernel covers several tinygrad blocks per block and says so in its own symbol name
+    # (`<name>__b<blocks>`), which is how the launch knows to ship `blocks` rather than tinygrad's grid.
+    # Read it back out of the ELF's string table: a side channel between renderer and runtime could drift,
+    # the symbol cannot (rtFunctionRegister looks the kernel up by exactly this string).
+    hit = re.search(re.escape(obj.name.encode()) + rb"__b(\d+)\x00", obj.lib)
+    self.blocks, self.symbol = (int(hit.group(1)), (hit.group(0)[:-1]).decode()) if hit else (None, obj.name)
+    self.stub = dev.register_kernel(self.symbol, obj.lib)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
-    buf, blocks = pack_params(args, self.signature), int(prod(global_size))
+    buf, grid = pack_params(args, self.signature), int(prod(global_size))
+    # `asked` is what tinygrad wanted, `blocks` what this launch carries: an unrolled kernel ships its own
+    # count (each block then covers several tinygrad blocks), and A_GRID can clamp it to the cores.
+    blocks, asked = (self.blocks or grid), grid
+    if (cap:=self.dev.grid_cap()) and blocks > cap: blocks = cap
     if blocks > 65535: raise RuntimeError(f"ASCEND: {blocks} blocks in one launch, tiling is phase 2")
-    # tinygrad's grid is one block per 128 elements, which on a part with one or two vector cores is a
-    # queue of 512B waves -- and the per-launch cost is the whole story there. The kernel walks the grid
-    # itself (`for vb ... += get_block_num()`), so shipping fewer blocks than tinygrad asked for is free:
-    # clamp to the core count and let one launch do the work of thousands.
-    # A_GRID overrides the clamp, A_GRID=0 disables it, A_GRID=1 is the old one-block-per-tinygrad-block.
-    cap, asked = self.dev.grid_cap(), blocks
-    if cap and blocks > cap: blocks = cap
     self.dev.check_grid(asked, blocks)
     cbuf = ctypes.create_string_buffer(buf, len(buf))
     rt("rtKernelLaunch", ctypes.c_void_p(self.stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(buf)),
@@ -176,11 +179,12 @@ class MockAscendProgram(Program['AscendDevice']):
   """Emit-only: the kernel was rendered and built into a real ELF before this object exists."""
   def __init__(self, dev:'AscendDevice', obj, links=None):
     self.dev, self.name, self.signature, self.nbytes = dev, obj.name, obj.signature, len(obj.lib)
+    hit = re.search(re.escape(obj.name.encode()) + rb"__b(\d+)\x00", obj.lib)
+    self.blocks = int(hit.group(1)) if hit else None
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
-    blocks = int(prod(global_size))
-    cap, asked = self.dev.grid_cap(), blocks
-    if cap and blocks > cap: blocks = cap   # same clamp the card path uses
+    blocks, asked = (self.blocks or int(prod(global_size))), int(prod(global_size))
+    if (cap:=self.dev.grid_cap()) and blocks > cap: blocks = cap   # same clamp the card path uses
     self.dev.check_grid(asked, blocks)
     self.dev.launches.append((self.name, blocks, self.nbytes))
     return None

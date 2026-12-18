@@ -201,9 +201,19 @@ MTE3 的 set，另一边的 wait 等一个永远不会来的 flag。现在四对
 launch，实测精确）；`A_GRID=0`（每核一块）或 `A_GRID=n` 才会钳制并生成 stride 循环——那是给
 "哪天把循环弄对"准备的实验开关。默认路径的 flag 也退回最小两对（单趟不需要循环携带的那两对）。
 
-**替代方案（正在验证）**：不用循环，把 `nblk` 个切片**展开成直线代码**（`nblk` 是编译期常量）。
-`bare unroll_mul` / `bare unroll_mul_sync` 就是这两条路的手写探针：直线 8 个切片，分别只靠 ccec
-自动同步、以及用我们那四对 flag。它们过与不过，决定下一版 emitter 是展开还是继续一 block 一 launch。
+**替代方案（已上卡验证并落地）**：不用循环，把 `nblk` 个切片**展开成直线代码**。手写探针给出判决：
+
+| case | 内容 | 结果 |
+|---|---|---|
+| `unroll_mul` | 直线 8 个切片，只靠 ccec 自动同步 | 错（1020/1024 元素偏） |
+| `unroll_mul_sync` | 同样 8 个切片，每片带四对 flag | **`max_abs_err=0`** |
+
+也就是说：**多切片可以，但排序必须由我们来给**（自动同步对 raw intrinsic 不管用）。于是 emitter 现在按
+`unroll` 展开（`k` 从 1 逐次翻倍，直到 `ceil(nblk/k)` 不超过向量核数，上限 32 片），内核符号名带
+`__b<blocks>` 后缀，host 从 ELF 字符串表里把这个后缀读回来再决定 launch 的 blockDim——符号名是
+`rtFunctionRegister` 唯一认的字符串，所以这条契约不会漂。`A_UNROLL=0` 回到一 block 一 launch。
+
+1024 元素现在是 `E_8_32_4__b1`：一个 launch、8 个直线切片、每片四对 flag，尾部把两条 release 排空。
 
 **没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬

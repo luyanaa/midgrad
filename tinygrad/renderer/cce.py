@@ -148,6 +148,24 @@ class CCERenderer(CStyleLanguage):
         except (TypeError, ValueError): return None
     return n
 
+  def _unroll(self, nblk:int|None, max_slices:int=32) -> int:
+    """How many tinygrad blocks one block covers, written out as straight-line code.
+
+    A loop does not work here: a hand-written eight-slice loop came back with two correct elements and
+    the rest zero, and it is not the flags (the same loop with none of ours fails, and the block
+    registers are right). The vector code becomes a separate `.vector.thread` body, and the scalar loop
+    does not drive it. What *does* work is the same eight slices written out with the four flag pairs --
+    `max_abs_err=0` on a 310B1.
+
+    So the emitter unrolls by a constant instead: `k` doubles until the launch fits the vector cores,
+    up to `max_slices`. `1` means "do not unroll" and keeps the previous kernel byte for byte.
+    """
+    if nblk is None or nblk <= 1 or not getenv("A_UNROLL", 1): return 1
+    cores = max(1, self.arch_info.max_blocks or 1)
+    k = 1
+    while k < max_slices and -(-nblk // k) > cores: k *= 2
+    return min(k, nblk)
+
   def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str) -> tuple[list[str], list[str]]:
     """(guard, body) for the per-lane path, plus the serialization it needs.
 
@@ -298,7 +316,8 @@ class CCERenderer(CStyleLanguage):
       # four pairs, four ids: one pool slot each, or the waits would eat each other's flags
       # one pass needs none of the loop-carried pairs: ub-in and ub-out are touched once. Keep the minimal
       # two pairs there (that is the shape measured exact on a 310B1) and pay for four only when looping.
-      loops = nchunks > 1 or persistent
+      unroll = self._unroll(nblk) if (sync and nchunks == 1 and not persistent) else 1
+      loops = nchunks > 1 or persistent or unroll > 1
       free_in = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync and loops else []  # ub-in is free
       release_in = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync and loops else []
       free_out = [f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync and loops else []
@@ -322,6 +341,31 @@ class CCERenderer(CStyleLanguage):
       pre = ['#include "kernel_operator.h"', "using namespace AscendC;", ""] if micro else []
       seed = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});", f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] \
              if sync and loops else []
+      if unroll > 1:
+        # `unroll` slices per block, each bracketed by all four pairs (ub-in and ub-out are reused), and
+        # the tail slices guarded: a skipped slice only ever sits at the end, so every wait still has its
+        # set. The two releases left over at the very end are drained, or the core carries them onward.
+        span = unroll * plan.per_block
+        def slice_ptr(i:int, off:int) -> str:
+          return f"(g{i}+(int)get_block_idx()*{span}" + (f"+{off}" if off else "") + ")"
+        def one(j:int) -> list[str]:
+          off = j * plan.per_block
+          lines = [*free_in,
+                   *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), slice_ptr(i, off), nb, blk) for i,u in ins),
+                   *load_sync, *free_out, "",
+                   *(vec_body_micro(plan, {k2: v[0] for k2, v in ubslot.items()}, chunk) if micro
+                     else vec_body_raw(self, plan, ubslot, chunk)), "",
+                   *release_in, *store_sync,
+                   *("  " + dma_copy("ubuf_to_gm", slice_ptr(i, off), ubptr(u.arg.slot, ""), nb, blk) for i,u in outs),
+                   *release_out]
+          if j == 0: return lines
+          return [f"  if ((int)get_block_idx()*{unroll} + {j} < {nblk}) {{", *("  " + x for x in lines), "  }"]
+        drain = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});",
+                 f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
+        body = [*seed, *[ln for j in range(unroll) for ln in one(j)], *drain]
+        blocks = -(-nblk // unroll)
+        head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}__b{blocks}({', '.join(params)}) {{"]
+        return "\n".join((prefix or []) + [*head, *body, "}"])
       body = [*seed, f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
       head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
       return "\n".join((prefix or []) + wrap_persistent(head, body, nblk if persistent else None))
