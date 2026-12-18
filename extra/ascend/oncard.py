@@ -794,6 +794,20 @@ CUBE_RUNGS = {
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 
+def _layout_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
+  """Which nd/nz reading of A, of B and of the output would explain what came back.
+
+  The cube reads its operands out of L1 as 16x16 fractals, and the fractal form of a 16x16 matrix in the
+  row-major order we DMA in from GM is a transpose. Rather than guess which of the three places is
+  transposed, score all eight combinations against the observed output: the one that fits names the bug.
+  """
+  import numpy as np
+  views = {"nd": lambda x: x, "nz": lambda x: x.T}
+  A, B, O = a.astype(np.float32), b.astype(np.float32), out.reshape(16, 16)
+  hits = [f"A:{an} B:{bn} out:{on}" for an, fa in views.items() for bn, fb in views.items()
+          for on, fo in views.items() if np.allclose(fo(fa(A) @ fb(B)), O, atol=1e-2)]
+  return ", ".join(hits) if hits else "no nd/nz reading of A, B and out fits"
+
 def cube_rung(name:str) -> int:
   """One rung, in its own process. Prints a single CUBE line the parent parses."""
   import ctypes
@@ -871,12 +885,13 @@ def cube_rung(name:str) -> int:
     err = np.abs(out.reshape(16, 16) - expect)
     mx, off = float(err.max()), int(np.count_nonzero(err > 1e-2))
     ok = mx <= 1e-2
-    if ok: print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written")
+    fit = "" if ok or spec.get("mat") is None else f"; layout fit: {_layout_fit(a, b, out)}"
+    if ok: print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written{fit}")
     else:
       flat = out.reshape(-1)
       i = int(np.argmax(err.reshape(-1)))
       print(f"CUBE {name}|WRONG|max_abs_err={mx:g}, {touched}/256 written, {off}/256 off; "
-            f"first bad [{i}] got {flat[i]:g} want {expect.reshape(-1)[i]:g}")
+            f"first bad [{i}] got {flat[i]:g} want {expect.reshape(-1)[i]:g}{fit}")
     return 0 if ok else 1
   except Exception as e:
     print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:120]}")
