@@ -19,6 +19,16 @@ must not eat the rest of the run. The parent prints one line per case, so the wh
 from __future__ import annotations
 import os, subprocess, sys, time
 
+
+# tinygrad itself needs 3.11+ (typing.ParamSpec, int|None in every signature); CANN ships 3.7/3.9, which is
+# why the first import fails with an ImportError rather than anything about the card. Say so plainly.
+if sys.version_info < (3, 11):
+  sys.exit(f"{os.path.basename(__file__)} needs python >= 3.11 (tinygrad's floor); this is "
+           f"{sys.version.split()[0]} at {sys.executable}\n"
+           f"  conda create -y -n tg python=3.12 numpy && conda activate tg\n"
+           f"then rerun it with that interpreter (CANN's own python is not involved).")
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, REPO)
