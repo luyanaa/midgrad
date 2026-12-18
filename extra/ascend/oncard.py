@@ -754,8 +754,7 @@ CUBE_MM_BODY = '''  TPipe pipe;
 %s  LoadData2DParams ld;
   ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
   LoadData(l0a, l1a, ld);
-  LoadData(l0b, l1b, ld);
-%s  MmadParams mp(16, 16, 16, 0, false, true);
+%s%s  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
 %s  DataCopy(gc, l0c, %s);
 '''
@@ -766,13 +765,22 @@ SYNC_L0 = "  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(
 SYNC_C  = "  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);\n"
 NO_FLAGS = ("", "", "")
 
-def _mm(sym:str, flags:tuple[str, str, str], dst:str) -> str:
+# B enters L0B k-major from the flat copy, and the cube wants it n-major: the layout fit on patterned
+# inputs reads "A:nd B:nz out:nd", which is this one flag and nothing else.
+LOAD_B_ND = """  LoadData(l0b, l1b, ld);\n"""
+LOAD_B_NZ = """  ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+"""
+
+def _mm(sym:str, flags:tuple[str, str, str], dst:str, load_b:str = LOAD_B_ND) -> str:
   head = f'extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{\n'
-  return CUBE_HEAD + head + CUBE_MM_BODY % (*flags, dst) + "}\n"
+  return CUBE_HEAD + head + CUBE_MM_BODY % (*flags, load_b, dst) + "}\n"
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_NZ2ND = _mm("cube_mm_nz2nd", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstNz()")
+CUBE_MM_BT = _mm("cube_mm_bt", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ)
+CUBE_MM_BT_BLK = _mm("cube_mm_bt_blk", NO_FLAGS, "CO12DstBlk()", LOAD_B_NZ)
 
 # name -> (source, what to check). `want` is the expected first element; `full` also demands that all 256
 # floats were written, which is what separates "wrote zeros" from "wrote nothing"; `matrix` compares the
@@ -789,7 +797,9 @@ CUBE_RUNGS = {
   # A @ I = A cancels any permutation applied to both the load and the store, so it proves the layout is
   # self-consistent, not that it is right. mm_rand needs a B that is not a permutation of the identity.
   "mm_pat":    (CUBE_MM_PAT,    dict(mat="eye")),
-  "mm_rand":   (CUBE_MM_OK,     dict(mat="rand")),
+  "mm_rand":   (CUBE_MM_OK,     dict(mat="rand")),   # k-major B: the layout fit says B:nz
+  "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),   # the same with ifTranspose on the L0B load
+  "mm_bt_blk": (CUBE_MM_BT_BLK, dict(mat="rand")),   # and with no flag pairs at all
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0)),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
