@@ -331,3 +331,23 @@ unroll_mul_guard  WRONG  max_abs_err=0.751, 384/1024 off, first [256,257,258,...
 于是 `_unroll` 连同 `A_UNROLL` 一起删掉（`unroll_mul_sync` 那个 8 片精确的例子保留为反例：
 它是 blockDim=1 且地址里没有 `get_block_idx()`，说明"多片"不是完全不可能，只是不可靠到不能当基础）。
 `decls=False` 那个只为多片存在的参数也一起去掉。
+
+## 第二期第一问：这颗核的 Cube 能不能用（离线结论）
+
+厂商 8.3 这套头文件里**没有**老的裸 intrinsic（`copy_gm_to_cbuf` / `load_cbuf_to_ca` / `mad` 在整个
+toolkit 里都搜不到），Cube 只有 AscendC 张量 API 一种形态：
+`TPipe` + `TBuf<TPosition::A1|B1|A2|B2|CO1>` + `LocalTensor` + `LoadData(LoadData2DParams)` +
+`Mmad(dst, fm, filter, MmadParams{m,n,k,unitFlag,cmatrixSource,cmatrixInitVal})` + `DataCopy`。
+
+这里有个反转：`TPipe` 在 AIV 上必挂，是因为 `TPipe::Init()` 的 `__NPU_ARCH__ == 3002` 分支少了
+`if ASCEND_IS_AIC` 守卫；**AIC 分支是有那句守卫的**。所以离线先钉住"能不能编"：
+
+```
+ccec --cce-aicore-arch=dav-m300 --cce-aicore-only → 编过了
+产物 elf64-hiipu，.text 0x7ac（1964 字节 / 491 条指令），符号只有 cube_mm / cube_mm$local
+没有 .vector.thread（AIV 内核才有）
+```
+
+于是第二期的门槛从"有没有 Cube 指令"变成"**AIC 分支的 TPipe 在硅上跑不跑**"——
+那正是 `oncard.py cube` 要回答的：16×16×16 fp16，全 1 输入（任何布局都得 16.0，只证明流水活），
+magic 必须用 `CUBE`（AIC 内核注册成 AARF 会被派到向量核）。

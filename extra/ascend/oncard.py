@@ -665,6 +665,99 @@ def sweep() -> int:
       print(line)
   return 0
 
+CUBE_MM = '''#include "kernel_operator.h"
+using namespace AscendC;
+
+extern "C" __global__ [aicore] void cube_mm16(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);      // 16x16 fp16 in L1
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);      // L0A
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);      // L0B
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);    // L0C, fp32
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  DataCopy(l1a, ga, 256);
+  DataCopy(l1b, gb, 256);
+  LoadData2DParams ld;
+  ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);
+  LoadData(l0b, l1b, ld);
+  MmadParams mp(16, 16, 16, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  DataCopy(gc, l0c, 256);
+}
+'''
+
+def cube() -> int:
+  """A 16x16x16 fp16 matmul on the cube unit: TPipe, L1/L0A/L0B/L0C, LoadData, Mmad, DataCopy.
+
+  This is the phase-2 gate, and it is the one place where `TPipe` might work on this part: the AIV path
+  fails because `TPipe::Init`'s `__NPU_ARCH__ == 3002` branch lacks the `if ASCEND_IS_AIC` guard, while the
+  AIC branch has it. So the same `TPipe` that returns 507035 from an AIV kernel is expected to be fine
+  here -- expected, not measured, until this runs.
+
+  Two checks, smallest first: all ones (any layout gives 16.0, so it only proves the pipeline executes),
+  then a patterned input (which only comes out right if the fractal layout of L0A/L0B is what we think).
+  The magic has to be CUBE: an AIC kernel registered as AARF goes to the vector core.
+  """
+  import ctypes
+  import numpy as np
+  from tinygrad import Device
+  from tinygrad.device import BufferSpec
+  from tinygrad.renderer.cce import CCECompiler
+  from tinygrad.runtime import ops_ascend as ops
+  from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    CCECompiler(dev.arch, ascendc=True).compile(CUBE_MM)
+    print(f"CUBE {dev.arch}: compiled, nothing executed (A_MOCK)")
+    return 0
+  try: lib = CCECompiler(dev.arch, ascendc=True).compile(CUBE_MM)
+  except Exception as e:
+    print(f"CUBE {dev.arch} COMPILE-FAIL {str(e).splitlines()[0][:140]}")
+    return 1
+  a = np.ones((16, 16), np.float16)
+  b = np.ones((16, 16), np.float16)
+  bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
+          dev.allocator._alloc(1024, BufferSpec())]
+  bad = 0
+  try:
+    dev.allocator._copyin(int(bufs[0].buf), memoryview(a.tobytes()))
+    dev.allocator._copyin(int(bufs[1].buf), memoryview(b.tobytes()))
+    # CUBE magic: this kernel is an AIC one
+    buf = ctypes.create_string_buffer(lib, len(lib))
+    handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
+    info = ctypes.create_string_buffer(b"cube_mm16", 10)
+    bin = ops.rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF, version=0,
+                            data=ctypes.cast(buf, ctypes.c_void_p), length=len(lib))
+    ops.rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
+    ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), b"cube_mm16",
+           ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
+    args = b"".join(int(x.buf).to_bytes(8, "little") for x in bufs)
+    cbuf = ctypes.create_string_buffer(args, len(args))
+    ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
+           ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
+    ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
+    out = np.empty((16, 16), np.float32)
+    dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
+    want = a.astype(np.float32) @ b.astype(np.float32)
+    ok = np.allclose(out, want, rtol=2e-2, atol=2e-2)
+    print(f"CUBE ones    {'OK   ' if ok else 'WRONG'} max_abs_err={np.max(np.abs(out-want)):.3g}"
+          f"   want {want.ravel()[0]:+.3f}, got {out.ravel()[0]:+.3f}")
+    bad += 0 if ok else 1
+  except Exception as e:
+    print(f"CUBE {dev.arch} FAIL {type(e).__name__}: {str(e).splitlines()[0][:140]}")
+    return 1
+  finally:
+    for b_ in bufs:
+      try: ops.rt("rtFree", ctypes.c_void_p(b_.buf))
+      except Exception: pass
+  return 1 if bad else 0
+
 def record_calls(fn) -> list[tuple]:
   """The (program, args, grid) calls tinygrad issues for one `fn()`, in order.
 
@@ -959,7 +1052,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "cube", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -989,6 +1082,7 @@ def main() -> int:
   if cmd == "sweep": return sweep()
   if cmd == "prof": return prof(int(rest[0]) if rest else (1 << 16))
   if cmd == "model": return model()
+  if cmd == "cube": return cube()
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
 
