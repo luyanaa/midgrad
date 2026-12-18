@@ -976,18 +976,20 @@ def cube_rung(name:str) -> int:
     return 0
   expect = None
   if (mode := spec.get("mat")) is not None:
-    if mode == "k32":   # 16x32 @ 32x16, small integers so fp16 is exact and 32-deep sums stay under 2048
-      i, j = np.indices((16, 32)); k, l = np.indices((32, 16))
-      a, b = (i * 3 + j) % 5, (k + l * 2) % 7
-    elif mode == "eye":   # layout cancels: proves self-consistency only
+    # small integers everywhere, so fp16 is exact and a k-accumulation bug cannot hide in rounding
+    if mode in ("k32", "k32b"):
+      i, j = np.indices((16, 32)); kk, ll = np.indices((32, 16))
+      a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7                   # the 16x32 @ 32x16 the maths is about
+      if mode == "k32b":
+        # k32b gets the slices laid out contiguously by the host, so the kernel only does plain copies
+        a, b = np.stack([a[:, :16], a[:, 16:]]), np.stack([b[:16], b[16:]])
+    elif mode == "eye":   # A @ I = A: cancels any permutation applied to both the load and the store
       a, b = np.arange(256).reshape(16, 16), np.eye(16)
-    else:               # small integers, so fp16 and int8 are both exact and a k-accumulation bug cannot hide
+    else:
       i, j = np.indices((16, 16))
       a, b = (i * 3 + j) % 5, (i + j * 2) % 7
-    if mode == "k32b":  # the operands arrive as (2, 16, 16) tiles; the maths is the same 16x32 @ 32x16
-      a, b = np.stack([a[:, :16], a[:, 16:]]), np.stack([b[:16], b[16:]])
-      expect = (a[0].astype(np.float32) @ b[0].astype(np.float32) +
-                a[1].astype(np.float32) @ b[1].astype(np.float32)).astype(dout)
+    if a.ndim == 3:       # stacked k tiles: the product is the sum over the tiles
+      expect = sum(t.astype(np.float32) @ s_.astype(np.float32) for t, s_ in zip(a, b)).astype(dout)
     else:
       expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout) if dout.kind == "f" \
                else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
