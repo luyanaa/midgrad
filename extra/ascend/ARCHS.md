@@ -351,3 +351,54 @@ ccec --cce-aicore-arch=dav-m300 --cce-aicore-only → 编过了
 于是第二期的门槛从"有没有 Cube 指令"变成"**AIC 分支的 TPipe 在硅上跑不跑**"——
 那正是 `oncard.py cube` 要回答的：16×16×16 fp16，全 1 输入（任何布局都得 16.0，只证明流水活），
 magic 必须用 `CUBE`（AIC 内核注册成 AARF 会被派到向量核）。
+
+## 第二期第二问：Cube 在硅上的实测配方（`dav-m300`，310B1）
+
+16×16×16 fp16 单块**精确**：`mm_bt` `max_abs_err=0`，256/256 个输出全部写出。配方逐条照抄即可：
+
+```
+A: GM(ND) --DataCopy 平搬--> L1(A1) --LoadData ifTranspose=false--> L0A
+B: GM(ND) --DataCopy 平搬--> L1(B1) --LoadData ifTranspose=true --> L0B    ← 只有 B 要转置
+Mmad(l0c, l0a, l0b, MmadParams(16, 16, 16, 0, /*cmatrixSource*/false, /*cmatrixInitVal*/true))
+出: DataCopy(gm, l0c, DataCopyCO12DstParams(16, 16, /*dstStride*/2, 0, NoQuant, 0, false, /*nz2nd*/false))
+同步: MTE2_MTE1 / MTE1_M / M_FIX 各一对，三处都不能省
+```
+
+### 布局是拟合出来的，不是猜的
+
+`mm_rand` 用两个互质的小整数图案相乘（fp16 精确、和值远小于 2048），错的时候让探针把
+A/B/输出三个位置各"平读/转置"共 8 种组合都拿去和实测输出比，报出能解释的那一组：
+
+```
+mm_rand   layout fit: A:nd B:nz out:nd
+```
+
+注意 `mm_pat`（`A @ I = A`）对布局是**盲**的：装载和落盘施加同一个置换时会互相抵消，它精确
+并不说明布局对。要判布局必须用非平凡的 B。
+
+### 五个事实，全部有卡上证据
+
+| 事实 | 证据 |
+|---|---|
+| AIC 内核体执行、参数打包正确 | `store`：一个 `SetValue(0,123)`，读到 123 |
+| `TPipe::Init()` 在 AIC 分支合法 | `tpipe`：同上一句加一个 `InitBuffer`，仍是 123（AIV 上必挂，见上文） |
+| CO1 是独立地址空间 | `regs`：A1=0 B1=512 A2=0 B2=0 CO1=0，`pos=7`，`GetSize()=256`（1024B） |
+| L0C 只有 fixpipe 一条出路 | `DataCopyL0C2L1` 在 `__NPU_ARCH__==3002` 上 `ASCEND_ASSERT(false)` |
+| 标量单元写不进 L0C | `l0c_store` 读回的是 L0C 残留（每次运行不同），不是写进去的 7 |
+
+### 两个静默失败，是这一期最贵的两个坑
+
+1. **`nz2ndEn=true` + 元素 stride = 一个字节都不写**，不报错、不写半行，输出缓冲里的哨兵原样
+   返回。只有 `nz2ndEn=false` + `dstStride` 以 32B block 计（16 个 fp32 = 64B = 2 block）才动。
+   之前所有"全 0"都是这一个参数，与流水序无关。
+2. **`DataCopy(gm, local, count)` 解析到 `UB->GM` 重载**（唯一吃纯 count 的那个），把 L0C 张量
+   传进去会被当成 UB 地址读，同样静默返回全 0。L0C 出 GM 必须用 `DataCopyCO12DstParams`。
+
+### 队列是独立的：flag 不能省
+
+M / MTE1 / MTE2 各自排队，无 flag 时指令**可以任意顺序执行**。实测同一份无 flag 的代码两次
+运行结果不同（一次精确、一次垃圾），所以 `SET/WAIT` 三对是必需项，不是优化。`mm_blk` 和
+`mm_bt_race` 两级现在只报 `RACE`（这次谁赢了），不计入通过——"赢过一次"不构成证据。
+
+判据只看一条：`python extra/ascend/oncard.py --arch dav-m300 cube` 里 `mm_bt` 是否
+`max_abs_err=0`。
