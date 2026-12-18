@@ -812,6 +812,8 @@ CUBE_RUNGS = {
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
   "emit_int8": (None,           dict(mat="rand", gen=dict(dtype_in="int8", dtype_out="int32"), tol=0.0)),
+  # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
+  "tensor":    (None,           dict(tensor=True)),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 NUMPY_OF = {"float16": "float16", "int8": "int8", "float32": "float32", "int32": "int32"}
@@ -830,6 +832,28 @@ def _layout_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
           for on, fo in views.items() if np.allclose(fo(fa(A) @ fb(B)), O, atol=1e-2)]
   return ", ".join(hits) if hits else "no nd/nz reading of A, B and out fits"
 
+def _tensor_rung() -> int:
+  """The cube reached from tinygrad Tensors: does the whole path work, not just the kernel."""
+  import numpy as np
+  from tinygrad import Device, Tensor
+  from extra.ascend.cube_tensor import cube_mm
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    from tinygrad.renderer.cce import CCECompiler
+    from tinygrad.renderer.cce_cube import cube_mm_src
+    CCECompiler(dev.arch, ascendc=True).compile(cube_mm_src("cce_cube_mm16"))
+    print("CUBE tensor|COMPILED|mock, nothing executed")
+    return 0
+  i, j = np.indices((16, 16))
+  a = ((i * 3 + j) % 5).astype(np.float16)
+  b = ((i + j * 2) % 7).astype(np.float16)
+  want = a.astype(np.float32) @ b.astype(np.float32)
+  got = cube_mm(Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")).numpy()
+  mx = float(np.abs(got - want).max())
+  ok = mx <= 1e-2
+  print(f"CUBE tensor|{'OK' if ok else 'WRONG'}|max_abs_err={mx:g}, through two Tensors, fp16 in fp32 out")
+  return 0 if ok else 1
+
 def cube_rung(name:str) -> int:
   """One rung, in its own process. Prints a single CUBE line the parent parses."""
   import ctypes
@@ -841,6 +865,7 @@ def cube_rung(name:str) -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
+  if spec.get("tensor"): return _tensor_rung()
   gen = spec.get("gen") or {}
   if src is None:
     from tinygrad.renderer.cce_cube import cube_mm_src
