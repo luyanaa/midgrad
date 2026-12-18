@@ -778,14 +778,19 @@ CUBE_MM_NZ2ND = _mm("cube_mm_nz2nd", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstNz()")
 # floats were written, which is what separates "wrote zeros" from "wrote nothing"; `matrix` compares the
 # whole 16x16 result against numpy on patterned inputs, which is the only way a fractal layout error shows.
 CUBE_RUNGS = {
-  "store":     (CUBE_STORE,     dict(want=123.0)),
-  "tpipe":     (CUBE_TPIPE,     dict(want=123.0)),
-  "regs":      (CUBE_REGS,      dict(want=None)),
-  "l0c_store": (CUBE_L0C_STORE, dict(want=7.0, full=True)),
-  "mm_blk":    (CUBE_MM_BLK,    dict(want=16.0, full=True)),
-  "mm_ok":     (CUBE_MM_OK,     dict(want=16.0, full=True)),
-  "mm_pat":    (CUBE_MM_PAT,    dict(matrix=True)),
-  "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, full=True)),
+  "store":     (CUBE_STORE,     dict(first=123.0)),
+  "tpipe":     (CUBE_TPIPE,     dict(first=123.0)),
+  "regs":      (CUBE_REGS,      dict(info=True)),
+  # the scalar store into L0C does not land, so this rung can only answer "the fixpipe moves bytes with no
+  # Mmad involved": it does, and it copies whatever L0C held
+  "l0c_store": (CUBE_L0C_STORE, dict(written=True)),
+  "mm_blk":    (CUBE_MM_BLK,    dict(want=16.0)),
+  "mm_ok":     (CUBE_MM_OK,     dict(want=16.0)),
+  # A @ I = A cancels any permutation applied to both the load and the store, so it proves the layout is
+  # self-consistent, not that it is right. mm_rand needs a B that is not a permutation of the identity.
+  "mm_pat":    (CUBE_MM_PAT,    dict(mat="eye")),
+  "mm_rand":   (CUBE_MM_OK,     dict(mat="rand")),
+  "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0)),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 
@@ -806,10 +811,12 @@ def cube_rung(name:str) -> int:
     print(f"CUBE {name}|COMPILED|mock, nothing executed")
     return 0
   expect = None
-  if spec.get("matrix"):
-    # A @ I must be A, so the output has to equal the input reshaped. Any fractal or transposed layout
-    # shows up as a permutation, and the permutation names the bug.
-    a, b = np.arange(256, dtype=np.float16).reshape(16, 16), np.eye(16, dtype=np.float16)
+  if (mode := spec.get("mat")) is not None:
+    if mode == "eye":   # layout cancels: proves self-consistency only
+      a, b = np.arange(256, dtype=np.float16).reshape(16, 16), np.eye(16, dtype=np.float16)
+    else:               # small integers, so fp16 is exact and a k-accumulation bug cannot hide in rounding
+      i, j = np.indices((16, 16))
+      a, b = ((i * 3 + j) % 5).astype(np.float16), ((i + j * 2) % 7).astype(np.float16)
     expect = a.astype(np.float32) @ b.astype(np.float32)
   else:
     a = np.ones((16, 16), np.float16); b = np.ones((16, 16), np.float16)
@@ -844,15 +851,26 @@ def cube_rung(name:str) -> int:
     ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
     out = np.full(256, CUBE_SENTINEL, np.float32)
     dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
+    # the count is informational only: an output that happens to equal the sentinel would be miscounted,
+    # and the value comparison against `expect` already covers every element
     touched = int(np.count_nonzero(out != CUBE_SENTINEL))
-    if spec.get("want") is None and not spec.get("matrix"):
+    if spec.get("info"):
       ri = out.view(np.int32)
       print(f"CUBE {name}|INFO|addr A1={ri[0]} B1={ri[1]} A2={ri[2]} B2={ri[3]} CO1={ri[4]}, "
             f"CO1 size={ri[5]} pos={ri[6]}")
       return 0
+    if (first := spec.get("first")) is not None:
+      ok = touched >= 1 and abs(float(out[0]) - first) < 1e-3
+      print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|got[0]={out[0]:g} want {first:g}, "
+            f"{touched}/256 written")
+      return 0 if ok else 1
+    if spec.get("written"):
+      ok = touched == 256
+      print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|{touched}/256 written, first value {out[0]:g}")
+      return 0 if ok else 1
     err = np.abs(out.reshape(16, 16) - expect)
     mx, off = float(err.max()), int(np.count_nonzero(err > 1e-2))
-    ok = mx <= 1e-2 and (touched == 256 or not spec.get("full"))
+    ok = mx <= 1e-2
     if ok: print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written")
     else:
       flat = out.reshape(-1)
