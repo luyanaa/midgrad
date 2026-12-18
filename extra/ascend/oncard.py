@@ -813,6 +813,39 @@ CUBE_K32 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32(__gm__ ha
   DataCopy(gc, l0c, CO12DstBlk());
 }
 '''
+# K=32 again, but with the k slices laid out contiguously by the host: a is (2, 16, 16) and b is (2, 16, 16), so
+# each iteration is the plain 256-half copy the 16^3 kernel already uses. This isolates the two suspects in
+# `k32`: the strided fetch of A's columns, and whether cmatrixInitVal=false really accumulates.
+CUBE_K32B = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32b(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  for (int kt = 0; kt < 2; ++kt) {
+    DataCopy(l1a, ga[kt * 256], 256);
+    DataCopy(l1b, gb[kt * 256], 256);
+    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+    LoadData2DParams ld;
+    ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+    LoadData(l0a, l1a, ld);
+    ld.ifTranspose = true;
+    LoadData(l0b, l1b, ld);
+    SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+    MmadParams mp(16, 16, 16, 0, false, kt == 0);
+    Mmad(l0c, l0a, l0b, mp);
+    SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID0); WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+  }
+  DataCopy(gc, l0c, CO12DstBlk());
+}
+'''
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -846,6 +879,7 @@ CUBE_RUNGS = {
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
   # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
   "k32":       (CUBE_K32,       dict(mat="k32")),
+  "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # the same maths with the k slices laid out by the host
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
@@ -903,6 +937,8 @@ def _k_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
   """
   import numpy as np
   A, B, O = a.astype(np.float32), b.astype(np.float32), out.astype(np.float32).reshape(16, 16)
+  if A.ndim == 3:   # (2, 16, 16) tiles from k32b: rebuild the 16x32 and 32x16 the maths is about
+    A, B = np.concatenate([A[0], A[1]], axis=1), np.concatenate([B[0], B[1]], axis=0)
   k = A.shape[1] // 2
   # "second slice only" covers both a missed first Mmad and a second one that overwrote instead of adding
   cands = {"both slices, accumulated": A @ B, "first slice only": A[:, :k] @ B[:k],
@@ -948,8 +984,13 @@ def cube_rung(name:str) -> int:
     else:               # small integers, so fp16 and int8 are both exact and a k-accumulation bug cannot hide
       i, j = np.indices((16, 16))
       a, b = (i * 3 + j) % 5, (i + j * 2) % 7
-    expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout) if dout.kind == "f" \
-             else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
+    if mode == "k32b":  # the operands arrive as (2, 16, 16) tiles; the maths is the same 16x32 @ 32x16
+      a, b = np.stack([a[:, :16], a[:, 16:]]), np.stack([b[:16], b[16:]])
+      expect = (a[0].astype(np.float32) @ b[0].astype(np.float32) +
+                a[1].astype(np.float32) @ b[1].astype(np.float32)).astype(dout)
+    else:
+      expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout) if dout.kind == "f" \
+               else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
     a, b = a.astype(din), b.astype(din)
   else:
     a = np.ones((16, 16), din); b = np.ones((16, 16), din)
@@ -1018,7 +1059,7 @@ def cube_rung(name:str) -> int:
       return 0
     fit = ""
     if not ok and (m := spec.get("mat")) is not None:
-      fit = f"; k fit: {_k_fit(a, b, out)}" if m == "k32" else f"; layout fit: {_layout_fit(a, b, out)}"
+      fit = f"; k fit: {_k_fit(a, b, out)}" if m.startswith("k32") else f"; layout fit: {_layout_fit(a, b, out)}"
     if ok:
       print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written, dtype {din}->{dout}{fit}")
     else:
