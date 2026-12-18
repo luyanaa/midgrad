@@ -428,10 +428,28 @@ mlp  loss OK 0   w1 OK 1.86e-09   b1 OK 7.45e-09   w2 OK 1.86e-09   b2 OK 0
 所以"这个 MLP 要 1 秒"是错的，那是 lowering；真正每步 20ms 量级，其中设备只占 0.8ms，
 其余是 host dispatch（和 `sweep` 里 2.4ms/realize 那个数一致）。
 
+### host 那 33ms 有个现成的解：TinyJit
+
+`warm 34ms / device 0.9ms` 说明稳态全在 host。我们的后端自己（`pack_params` + `rtKernelLaunch` + 一次 sync）
+在 8 个 launch 里只要 ~1ms（重放就是这个数），所以那 33ms 是 tinygrad 每步重新走图。
+
+`TinyJit` 把发射录下来重放，x86 上实测：
+
+```
+call 0 (capture): 2561 ms      <- 含 lowering
+call 1 (capture): 16425 ms     <- jit 捕获那一轮又 lower 了 12 个内核
+call 2 (replay):     1.2 ms
+call 3 (replay):     0.9 ms
+```
+
+即**每步 20ms → 1ms**，而且设备侧那 0.9ms 没变 —— 省掉的全是 host 的重复调度。
+`model` 现在会跑这一段，并对**重放出来的 loss 和四个梯度**做同样的 numpy 校验（重放必须给同样的数，
+否则这个加速没意义）。卡上的 capture/replay 数字还没测。
+
 ### 第二期按这个排序
 
 | 顺序 | 做什么 | 依据 |
 |---|---|---|
-| 1 | 稳态每步的 host 开销（20ms 里 19ms 是它） | tinygrad 级问题，不是后端；但它现在挡着"跑得快" |
+| 1 | 稳态用 `TinyJit`（x86 上 20ms → 1ms），并把卡上的 capture/replay 数字量出来 | 34ms 里 33ms 是 host 重新走图；后端自己只占 1ms |
 | 2 | Cube（`mad` / `copy_matrix_cc_to_ubuf`）接 `Ops.WMMA` | 设备侧 0.8ms 里 matmul 走的是标量路径；真要跑大模型，这是唯一的路 |
 | 3 | lowering 1040ms 能不能靠缓存摊掉 | 每个新图一次；多内核模型会放大到分钟级 |
