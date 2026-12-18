@@ -1,4 +1,7 @@
-# 第一期报告：tinygrad offload 到昇腾（ccec / dav-m100）
+# 第一期报告（离线部分）：tinygrad offload 到昇腾（ccec / dav-m100）
+
+> 这份文档是**没有卡的时候**得出的编译/ELF 结论。真 310B1（dav-m300）上量到的结果、被证伪的推断、
+> 以及上卡期间修的四个 bug，见同目录 `REPORT1.md`。
 
 机器：无 AI 卡（无 `/dev/davinci_manager`，无 `libascend_hal.so`）。CANN 8.3.RC1 @
 `/usr/local/Ascend/ascend-toolkit/latest`，ccec = clang 15.0.5 的 bisheng/LLVM 分支。

@@ -275,16 +275,19 @@ AscendC 侧同理：int 的 `Adds/Muls/Duplicate` 在 c100/m300 上会命中一�
 | 一次 repeat = 128B = 32 个 fp32 | 只写一条 256B 的猜想被证伪：前 32 个元素对、后面是 0 |
 | 厂商的指针级 `*Impl` 也能直接调 | `MulsImpl<float>(dst, src, s, mask, repeats, UnaryRepeatParams)` 取裸 `__ubuf__` 指针，同样 `max_abs_err=0` —— 这是 micro tier 采用的形态 |
 | `copy_*` 的 lenBurst 单位是 32B 块 | 128 个 float 要 16 而不是 4；写错时不会报错，只是搬得少（`dma` case 因为没有数值校验活过了六轮） |
+| 标量写 UB 后必须等 `PIPE_S`，不是 `PIPE_V` | per-lane body（`permute` 的拷贝 kernel）用 `set_flag(PIPE_V, PIPE_MTE3)` 等了一个什么都没做的流水，MTE3 读到未落地的 UB → 输出全 0；改成 `PIPE_MTE2→PIPE_S→PIPE_MTE3` 后 `max_abs_err=0` |
+| 整块 DMA 的 kernel 只能单核跑 | 同一个 kernel 修完同步仍全 0：两个 block 各自 `copy_ubuf_to_gm(g0, ub, …)`（没有 block 偏移）而 body 只算自己那半块 UB，整块写回同一段 GM → 互相覆盖。改成只让 block 0 跑、核内 `for gb` 遍历各 block 切片后精确 |
 
 所以 tier 从"m300/m310 用 AscendC"改成 **micro**：同一个 tile planner、同一套 DMA 与事件（实测可用），
 向量语句换成 `MulsImpl/AddImpl/DuplicateImpl` 这类指针级入口，`repeats = bytes/128`。
 `TPipe`/`LocalTensor`/UB 分配器一概不要 —— UB 布局仍归离线 planner。
 
-实测的端到端结果（1024 元素，8 个 block，每 block 512B）：
+实测的端到端结果见 `REPORT1.md`：13 个 case，10 ok / 3 skip / 0 failed，全部 `max_abs_err=0`。
 
 ```
 fill  max_abs_err=0  5.3 ms      mul  max_abs_err=0  6.9 ms
-add   max_abs_err=0 13.3 ms      half max_abs_err=0 13.2 ms
+add   max_abs_err=0 13.2 ms      half max_abs_err=0 13.2 ms
+permute max_abs_err=0 6.6 ms     int32 max_abs_err=0 6.2 ms
 ```
 
 毫秒级不是算力问题，是 P11 里那个 grid：每 block 只有 128 元素，8 波 512B 的启动/搬运开销。

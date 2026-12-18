@@ -1,0 +1,137 @@
+# 第一期报告：tinygrad 在真 310B1（dav-m300）上跑通了什么
+
+这份报告分两段：**离线**（无卡的开发机上得出的编译/ELF 结论，见 `PHASE1.md`）和**上卡**（用户那张
+310B1 上 `max_abs_err=0` 的实测）。这里只写后者，以及它推翻了哪些离线推断。
+
+机器：Ascend 310B1（`npu-smi` 报 `310B1`，arch = `dav-m300`），CANN 8.0.0，ccec 8.0.0，
+`npu-smi` 健康状态显示 `Alarm`（原因未查，见"未验证"）。开发机是 CANN 8.3.RC1。
+
+## 一句话结论
+
+`fill/mul/add/fma/two_ops/neg/half/multi_block/int32/permute` 十类 kernel 在这块硅上**数值精确**
+（`max_abs_err=0`），走的是 ccec → `elf64-hiipu` → `rtDevBinaryRegister/rtKernelLaunch` 的真实路径；
+`tile*` 三个分块用例在 micro tier 上**不适用**（明确 SKIP，不是失败）。毫秒级耗时是 grid 问题，不是算力。
+
+## 13 个 case（`python extra/ascend/oncard.py --arch dav-m300`）
+
+```
+CASE fill        OK  n=1024 max_abs_err=0  ms=5.335   常量填充（一个 bit pattern，m300 没有标量浮点）
+CASE mul         OK  n=1024 max_abs_err=0  ms=6.908   x*3.0 -> MulsImpl
+CASE add         OK  n=1024 max_abs_err=0  ms=13.181  x+y -> AddImpl，两次 load 一次 store
+CASE fma         OK  n=1024 max_abs_err=0  ms=13.544  x+y*2，一个临时槽
+CASE two_ops     OK  n=1024 max_abs_err=0  ms=13.737  (x+y)*(x-y)，四条语句
+CASE neg         OK  n=1024 max_abs_err=0  ms=7.007   x*(-1)
+CASE half        OK  n=1024 max_abs_err=0  ms=13.229  fp16，元素宽度不同
+CASE multi_block OK  n=8192 max_abs_err=0  ms=13.320  64 个 block，每个只搬自己那一片
+CASE tile        SKIP  micro tier 不分块（每个语句一条覆盖整块的调用）
+CASE tile_pp     SKIP  同上，双缓冲 bank 也还没在 micro tier 上落地
+CASE tile_nosync SKIP  同上
+CASE int32       OK  n=256  max_abs_err=0  ms=6.205   整型
+CASE permute     OK  n=1024 max_abs_err=0  ms=6.595   转置+contiguous，走 per-lane 标量 body
+
+13 cases, 10 ok, 3 skipped, 0 failed
+```
+
+耗时口径：预热后 20 次 `Tensor.numpy()` 的平均，包含拷回。**不要拿它当带宽**：1024 元素 = 8 个 block ×
+512B，8 个 block 在这块卡上是一个向量核跑 8 波（`check_grid()` 会警告），每波的开销是启动而不是搬运。
+
+## 证据链：每条结论是怎么钉住的
+
+`oncard.py bare` 是一组手写内核的阶梯，**第一个失败的层就是问题所在层**，上面的都是已知好的。钉的过程中
+被它证伪、又被它修正的东西：
+
+| 结论 | 怎么证明的 |
+|---|---|
+| 产物必须是 `elf64-hiipu` | 缺 `--cce-aicore-only` 时出的是 `elf64-littleaarch64` 主机对象，驱动把 `.text` 当内核跑 → 连 `nop` 都报 507035 |
+| `AARF`→AIV，`CUBE`→AIC | 同一批内核换个 magic，错误码在 507035（vector core exception）与 507015（aicore exception）之间跳 |
+| `TPipe` 在 AIV-only 上必挂 | `asc_nop`（只有 include + 空 body）OK，一加 `TPipe::InitBuffer` 就 507035；根因在 `kernel_tpipe_impl.h` 的 `__NPU_ARCH__==3002` 分支缺 `if ASCEND_IS_AIC` 守卫 |
+| 内存形式的向量指令不存在 | `vmuls(mem, mem, s, ...)` 报 `no matching function`；换成 `MulsImpl<T>(ptr,...)` 就精确 |
+| 一次 repeat = 128B | 按 256B 写过一次，前 32 个元素对、其余是 0 |
+| `copy_*` 的 lenBurst 单位是 32B 块 | 128 个 float 写 4（当字节算）时**不报错**，只是搬得少；这个错在无数值校验的 `dma` case 里活了六轮 |
+| 标量写 UB 必须等 `PIPE_S` | 见下面 bug 3 |
+
+完整的表在 `ARCHS.md`「一块真 310B1（dav-m300）量出来的事」。
+
+## 上卡期间修掉的四个真 Bug
+
+前两个是上卡前静态审出来的（`A_MOCK=1` 编得过、上硅会静默算错）：
+
+1. **UB 地址越界**：单 bank 多块时 `c*chunk` 加在了 UB 指针上（只能加在 GM 指针上），临时槽 `t{k}` 也拼上了
+   `lane_off`（临时槽是单步 scratch，永远从偏移 0 读写）。
+2. **只写的 buffer 也在做 GM→UB**：`ins` 收了所有非 ALU buffer，`fill` 会先把未初始化的 GM 脏数据搬进来。
+   改成只放真正被 `Ops.LOAD` 引用过的。
+3. **`permute` 全 0（同步 pipe 用错）**：per-lane body 用**标量** store 写 UB，却发 `set_flag(PIPE_V, PIPE_MTE3)` —
+   等的是一个什么都没做的流水。改成 `PIPE_MTE2→PIPE_S→PIPE_MTE3`。
+4. **`permute` 还是全 0（整块 DMA 竞争）**：修完同步仍然全 0。dump 生成码就看到两个 block 各自
+   `copy_ubuf_to_gm(g0, data0_1024, ...)`（**没有 block 偏移**），而 body 的 store 偏移是 `gidx*512` 起的：
+   每个核只算了自己那半块 UB，整块写回同一段 GM，对方那半是没算过的 → 谁后写谁赢，结果是 0。
+   因为"整块 DMA"是这个 fallback 路径的设计，所以修法是只让 block 0 跑，核内 `for gb` 遍历每个 block 的切片。
+
+四个 bug 的形态都一样：**不报错，只是数值不对**。这也说明了为什么 `bare` 阶梯每一步都要带数值校验。
+
+## micro tier（这块卡的 tier）现在长什么样
+
+`mul`（1024 个 fp32，8 个 block，每 block 128 个 = 512B）真实生成码：
+
+```c
+#define ub0 ((__ubuf__ float*)0)
+#define ub1 ((__ubuf__ float*)512)
+
+extern "C" __global__ [aicore] void E_8_32_4(__gm__ float* g0, __gm__ float* g1) {
+  for (int c = 0; c < 1; ++c) {
+    copy_gm_to_ubuf(ub1, (g1+(int)get_block_idx()*128), 0, 1, 16, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+    uint64_t vmask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};
+    UnaryRepeatParams urp; urp.srcRepStride = 4; urp.dstRepStride = 4;
+    MulsImpl<float>(ub0, ub1, (float)(3.0), vmask, 4, urp);
+
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    copy_ubuf_to_gm((g0+(int)get_block_idx()*128), ub0, 0, 1, 16, 0, 0);
+  }
+}
+```
+
+- 语句层面调用厂商的指针级 `*Impl`（`Muls/Add/Sub/Mul/Max/Duplicate`），`repeats = bytes/128`，mask 全 1；
+- UB 布局仍由离线 planner 决定（`#define ub0 ((__ubuf__ float*)0)`），不用 `TPipe`/`LocalTensor`；
+- 每 block 只搬自己那 512B（`get_block_idx()*128`），blockDim 由 tinygrad 的 grid 决定。
+
+## 明确没有验证的东西
+
+| 项 | 状态 |
+|---|---|
+| micro tier 的分块（`A_UB_SIZE` 生效后的 chunk 循环） | 未做：这个 tier 是"每语句一条覆盖整块"的形态，分块还没有落地。三个 `tile*` case 因此 SKIP |
+| micro tier 的双缓冲（MTE2 与 V 重叠） | 未做，同上 |
+| 满 128B×N 的 repeat 铺满 / 256B 宽度 | 只用过 `repeats = bytes/128`，没有针对吞吐调过；`repeat=1` 的历史结论已作废（micro tier 一上来就是多 repeat） |
+| Cube / `Ops.WMMA`（mmad、L1/L0A/L0B/L0C） | 完全没碰。m300 是 hybrid，但 `TPipe` 都挂，Cube 这条路要先解决 AIC 侧 |
+| AscendC emitter（`TPipe`/`LocalTensor`/`DataCopy`）在这块卡上 | 不可用，`TPipe` 本身 507035。A2（`dav-c220`）上没测过 |
+| A2 解耦路径（1 AIC : 2 AIV、`CrossCoreSetFlag`、FixPipe） | 无卡，只有文档级结论 |
+| 其它 dav arch（m100/m200/m310/c100/c220…） | 只有离线编译证据，没上过硅 |
+| `npu-smi` 的健康状态 `Alarm` | 没查。数值全对，但状态位本身需要解释 |
+| 性能 | 毫秒级是 grid 问题：1024 元素 → 8 个 block × 512B → 单向量核 8 波。`ARCHS.md`「grid 是怎么来的」有推导 |
+
+## 复现
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh        # CANN 8.0.0
+python extra/ascend/oncard.py --arch dav-m300             # 13 个 case，见上表
+python extra/ascend/oncard.py --arch dav-m300 bare        # 手写内核阶梯：dispatch/DMA/AscendC/向量
+python extra/ascend/oncard.py --arch dav-m300 whoami      # 芯片名 -> arch 的映射
+python extra/ascend/probes.py                             # 151 条离线 probe（不需要卡）
+python extra/ascend/oncard.py --arch dav-m300 --mock      # 只编译，不上卡
+```
+
+env：`A_ARCH`（同 `--arch`）、`A_MOCK`、`A_MAGIC=aivec|cube|auto`、`A_BLOCKS`、`A_CCE_FLAGS`（透传 ccec）、
+`A_UB_SIZE`、`A_PINGPONG`、`A_SYNC`、`A_ASCENDC`、`A_VEC_DEBUG`、`CCACHE=0 CACHELEVEL=0`。
+
+## 下一期（P2）候选，按收益排
+
+1. **grid-stride / persistent block**：把 `blockDim` 钳到物理核数，kernel 外层加一层 stride 循环，把 512B 的
+   小波并成每个核几十 KB。这是现在最慢的那一件事，也是让 tiling / 双缓冲真正有意义的前提。
+2. **micro tier 的分块 + 双缓冲**：把已经验证过的 `repeat` 形态接进 chunk 循环，让 `tile*` 三个 case 复活。
+3. **并发/流水**：`MTE3→V` 的阻塞挪到下次使用同一 bank 之前（`EVENT_ID{bank}`），从"MTE2 与 V 重叠"升级到
+   三级重叠。
+4. **Cube**：先在 `probe_archs.py` 里把 `copy_gm_to_cbuf/load_cbuf_to_ca/load_cbuf_to_cb/mad/copy_matrix_cc_to_ubuf`
+   与 `__cbuf__/__ca__/__cb__/__cc__` 的可用性钉住，再谈 `Ops.WMMA`。
