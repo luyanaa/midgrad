@@ -127,6 +127,8 @@ def run_case(name: str, np, Tensor, dtypes):
 # the floor. `bare` needs no tinygrad codegen: only ccec and the card.
 
 BARE_GM = 'extern "C" __global__ [aicore] void {fn}(__gm__ float* p0, __gm__ float* p1) {{\n{body}\n}}\n'
+BARE_MICRO = ('#include "kernel_operator.h"\n\n'
+              'extern "C" __global__ [aicore] void {fn}(__gm__ float* p0, __gm__ float* p1) {{\n  {body}\n}}\n')
 BARE_AS = ('#include "kernel_operator.h"\nusing namespace AscendC;\n\n'
            'extern "C" __global__ [aicore] void {fn}(GM_ADDR p0, GM_ADDR p1) {{\n{body}\n}}\n')
 BARE:dict[str, tuple[str, int, str, int|None]] = {
@@ -204,11 +206,37 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
             "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
           "one vector op (Duplicate over 128 floats) -- the body of tinygrad's fill kernel", None),
+  "micro_mul": (BARE_MICRO.format(fn="bare_micro_mul", body="\n  ".join([
+            "__ubuf__ float* src = (__ubuf__ float*)0;",
+            "__ubuf__ float* dst = (__ubuf__ float*)512;",
+            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "__VEC_SCOPE__ {",
+            "  vector_f32 v0, v1;",
+            "  vector_bool preg;",
+            "  preg = movp_b32();",
+            "  uint32_t stride = (1u << 16);",
+            "  vsldb(v0, src, stride, preg);",
+            "  vmuls(v1, v0, (float)3.0, preg, MODE_ZEROING);",
+            "  vsstb(v1, dst, stride, preg);",
+            "  vsldb(v0, src + 64, stride, preg);",
+            "  vmuls(v1, v0, (float)3.0, preg, MODE_ZEROING);",
+            "  vsstb(v1, dst + 64, stride, preg);",
+            "}",
+            "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
+          "the raw micro ISA (__VEC_SCOPE__, vsldb/vmuls/vsstb) with no TPipe and no LocalTensor", 1),
 }
+
+# cases whose output can be checked here: the kernel reads p0 and writes p1
+BARE_CHECK:dict[str, float] = {"micro_mul": 3.0}
 
 def bare(only:list[str]|None=None) -> int:
   """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
   import ctypes
+  import numpy as np
   from tinygrad import Device
   from tinygrad.device import BufferSpec
   from tinygrad.renderer.cce import CCECompiler
@@ -230,6 +258,8 @@ def bare(only:list[str]|None=None) -> int:
       for l in err[1:]: print(f"              {l[:150]}")
       bad += 1; continue
     stores = [dev.allocator._alloc(512, BufferSpec()) for _ in range(nparams)]
+    x = np.linspace(-1, 1, 128).astype(np.float32) if name in BARE_CHECK else None
+    if x is not None: dev.allocator._copyin(int(stores[0].buf), memoryview(x))  # writable: mv_address memmoves into it
     try:
       # rtFunctionRegister looks the symbol up inside the ELF, so the name has to be the C one
       stub = dev.register_kernel(f"bare_{name}", lib)
@@ -238,7 +268,17 @@ def bare(only:list[str]|None=None) -> int:
       ops.rt("rtKernelLaunch", ctypes.c_void_p(stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p),
              ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
       ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-      print(f"  {name:9s} OK         {why}")
+      note = ""
+      if x is not None:  # read it back and compare: "did not crash" is not the same as "is right"
+        out = np.empty(128, np.float32)
+        dev.allocator._copyout(memoryview(out), int(stores[1].buf))
+        want = x * np.float32(BARE_CHECK[name])
+        err = float(np.max(np.abs(out - want)))
+        if not np.allclose(out, want, rtol=1e-3, atol=1e-3):
+          print(f"  {name:9s} WRONG      max_abs_err={err:.3g} got={out[:4].tolist()} want={want[:4].tolist()}")
+          bad += 1; continue
+        note = f", max_abs_err={err:.3g}"
+      print(f"  {name:9s} OK         {why}{note}")
     except Exception as e:
       print(f"  {name:9s} FAIL       {why}\n              {e}"); bad += 1
     finally:
