@@ -726,8 +726,10 @@ def cube() -> int:
           dev.allocator._alloc(1024, BufferSpec())]
   bad = 0
   try:
-    dev.allocator._copyin(int(bufs[0].buf), memoryview(a.tobytes()))
-    dev.allocator._copyin(int(bufs[1].buf), memoryview(b.tobytes()))
+    # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer, and a bytes
+    # object is read-only (TypeError: underlying buffer is not writable)
+    dev.allocator._copyin(int(bufs[0].buf), memoryview(np.ascontiguousarray(a)))
+    dev.allocator._copyin(int(bufs[1].buf), memoryview(np.ascontiguousarray(b)))
     # CUBE magic: this kernel is an AIC one
     buf = ctypes.create_string_buffer(lib, len(lib))
     handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
