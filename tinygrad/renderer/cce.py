@@ -220,14 +220,18 @@ class CCERenderer(CStyleLanguage):
       return f"(g{i}+(int)get_block_idx()*{plan.per_block}" + (f"+{off}" if off else "") + ")"
     def ubptr(slot:int, off:str) -> str: return f"{ubslot[slot][0]}{off}"
     nb = plan.dtype.itemsize * chunk
-    ins  = [(i, u) for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
+    # a buffer that is only written has nothing to fetch: loading it costs a full MTE2 pass and, for a
+    # fill, reads device memory that is about to be overwritten. Ask the uops which slots are LOADed.
+    read = {u.src[0].src[0].arg.slot for u in uops if u.op is Ops.LOAD and u.src[0].op is Ops.INDEX
+            and u.src[0].src[0].op is Ops.PARAM}
+    ins  = [(i, u) for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU and u.arg.slot in read]
     outs = [(i, u) for i,(_,(u,m)) in enumerate(bufs) if m and u.addrspace != AddrSpace.ALU]
 
     if banks == 1:
       inner = [*("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, hd), nb, blk)
                  for i,u in ins),
                *("  " + x for x in sync_in), "",
-               *vec_body_raw(self, plan, ubslot, chunk, nchunks), "",
+               *vec_body_raw(self, plan, ubslot, chunk), "",
                *("  " + x for x in sync_out),
                *("  " + dma_copy("ubuf_to_gm", gmptr(i, hd), ubptr(u.arg.slot, ""), nb, blk)
                  for i,u in outs)]
@@ -250,7 +254,7 @@ class CCERenderer(CStyleLanguage):
       off = f"{bank * chunk}+" if bank else ""
       uoff = f"+{bank * chunk}" if bank else ""
       return [f"    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID{bank});",
-              *("  " + x for x in vec_body_raw(self, plan, ubslot, chunk, 1, bank_off=off)), "",
+              *("  " + x for x in vec_body_raw(self, plan, ubslot, chunk, bank_off=off)), "",
               *("    " + x for x in sync_out),
               *[f"    {dma_copy('ubuf_to_gm', gmptr(i, store_off), ubptr(u.arg.slot, uoff), nb, blk)}" for i,u in outs],
               "    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);", "    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);",
@@ -262,7 +266,10 @@ class CCERenderer(CStyleLanguage):
             f"  for (int c = 0; c < {nchunks}; c += 2) {{",
             *prefetch(1, f"(c+1)*{chunk}", None), *consume(0, f"c*{chunk}"),
             *prefetch(0, f"(c+2)*{chunk}", f"c + 2 < {nchunks}"), *consume(1, f"(c+1)*{chunk}"),
-            "  }", "}"]
+            "  }",
+            # the last pair releases both banks but has no next pass to consume them: drain them here, or
+            # the core carries two set events into whatever runs next
+            "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);", "}"]
     return "\n".join((prefix or []) + text)
 
 def _slot(u:UOp) -> int: return u.arg.slot
@@ -282,7 +289,7 @@ def fill_word(plan:"cce_vec.VecPlan") -> tuple[str, int]:
   return ct, struct.unpack("<" + word_t, struct.pack("<" + {2: "e", 4: "f", 8: "d"}[it], float(plan.fill)))[0]
 
 def vec_body_raw(ren:"CCERenderer", plan:"cce_vec.VecPlan", ubslot:dict[int, tuple[str,int]],
-                 chunk:int|None=None, nchunks:int=1, bank_off:str="") -> list[str]:
+                 chunk:int|None=None, bank_off:str="") -> list[str]:
   """One intrinsic call per op, over the whole upcast group.
 
   repeat is always 1: one repeat covers 256B (8 blocks), and a lane group is at most that. The
@@ -290,7 +297,9 @@ def vec_body_raw(ren:"CCERenderer", plan:"cce_vec.VecPlan", ubslot:dict[int, tup
   repStride*3), with a full-window stride of 1 block inside a repeat and 8 blocks between repeats.
   """
   chunk = chunk or plan.per_block
-  base = bank_off + ("c*" + str(chunk) + "+" if nchunks > 1 else "")   # chunk loop, then the bank
+  # Only the bank offset moves the UB pointer. The chunk loop moves the *GM* pointer: every pass fills
+  # the same UB slot from scratch, so `+c*chunk` here would read whatever the previous pass left.
+  base = bank_off or ""
   groups = max(1, chunk // plan.lanes)
   if plan.fill is not None:
     # no intrinsic needed: the tile is one 128-bit broadcast of a bit pattern
@@ -306,9 +315,8 @@ def vec_body_raw(ren:"CCERenderer", plan:"cce_vec.VecPlan", ubslot:dict[int, tup
 
 def _vec_steps(plan:"cce_vec.VecPlan", ubslot:dict[int, tuple[str,int]], lane_off:str|None) -> list[str]:
   def ptr(slot:str) -> str:
-    if slot.startswith("ub"):
-      return f"{ubslot[int(slot[2:])][0]}+{lane_off}" if lane_off else ubslot[int(slot[2:])][0]
-    return f"{slot}+{lane_off}" if lane_off else slot
+    if slot.startswith("t"): return slot   # a temporary is one group of scratch, rewritten by every step
+    return f"{ubslot[int(slot[2:])][0]}+{lane_off}" if lane_off else ubslot[int(slot[2:])][0]
   out = []
   for st in plan.steps:
     d, a = ptr(st.dst), ptr(st.srcs[0])
@@ -388,6 +396,8 @@ class CCEAscendCRenderer(CCERenderer):
     blk, params, defines, tbuls, decls = self.arch_info.ub_block, [], [], [], []
     glob = [b for b in bufs if b[1][0].addrspace != AddrSpace.ALU]
     chunk, nchunks, banks = self._tiling(plan, len(glob)) if tile else (0, 1, 1)
+    read = {u.src[0].src[0].arg.slot for u in uops if u.op is Ops.LOAD and u.src[0].op is Ops.INDEX
+            and u.src[0].src[0].op is Ops.PARAM} if tile else set()
     copies_in, copies_out, slots, ub = [], [], {}, 0
     for i,(name,(u,mutable)) in enumerate(bufs):
       if u.addrspace == AddrSpace.ALU:  # a scalar kernel argument, passed by value
@@ -404,7 +414,8 @@ class CCEAscendCRenderer(CCERenderer):
       decls += [f"  pipe.InitBuffer(b{i}, {round_up(nelem * u.dtype.itemsize * banks, blk)});",
                 f"  LocalTensor<{t}> d{i} = b{i}.Get<{t}>();",
                 f"  GlobalTensor<{t}> g{i};", f"  g{i}.SetGlobalBuffer((__gm__ {t}*)p{i});"]
-      copies_in.append(f"  DataCopy(d{i}, g{i}[{off}], {nelem});" if tile else f"  DataCopy(d{i}, g{i}, {nelem});")
+      if tile and u.arg.slot not in read: pass   # write-only buffer: nothing to fetch
+      else: copies_in.append(f"  DataCopy(d{i}, g{i}[{off}], {nelem});" if tile else f"  DataCopy(d{i}, g{i}, {nelem});")
       if mutable:
         copies_out.append(f"  DataCopy(g{i}[{off}], d{i}, {nelem});" if tile else f"  DataCopy(g{i}, d{i}, {nelem});")
       ub += round_up(nelem * u.dtype.itemsize * banks, blk)  # ping-pong keeps two banks per buffer
@@ -433,8 +444,9 @@ class CCEAscendCRenderer(CCERenderer):
     def gmidx(off:str) -> str: return f"(int)GetBlockIdx()*{plan.per_block}" + (f"+{off}" if off else "")
     ins  = [i for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
     outs = [i for i,(_,(u,m)) in enumerate(bufs) if m and u.addrspace != AddrSpace.ALU]
+    read_i = {i for i in ins if bufs[i][1][0].arg.slot in read}
     def dcin(bank:int, off:str) -> list[str]:
-      return [f"DataCopy(d{i}[{bank * chunk}], g{i}[{gmidx(off)}], {chunk});" for i in ins]
+      return [f"DataCopy(d{i}[{bank * chunk}], g{i}[{gmidx(off)}], {chunk});" for i in ins if i in read_i]
     def dcout(bank:int, off:str) -> list[str]:
       return [f"DataCopy(g{i}[{gmidx(off)}], d{i}[{bank * chunk}], {chunk});" for i in outs]
 
@@ -470,7 +482,10 @@ class CCEAscendCRenderer(CCERenderer):
             f"  for (int c = 0; c < {nchunks}; c += 2) {{",
             *prefetch(1, f"(c+1)*{chunk}", None), *consume(0, f"c*{chunk}"),
             *prefetch(0, f"(c+2)*{chunk}", f"c + 2 < {nchunks}"), *consume(1, f"(c+1)*{chunk}"),
-            "  }", "}"]
+            "  }",
+            # the last pair releases both banks but has no next pass to consume them: drain them here, or
+            # the core carries two set events into whatever runs next
+            "  WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);", "  WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);", "}"]
     return "\n".join((prefix or []) + text)
 
 def ascendc_body(plan:"cce_vec.VecPlan", slots:dict[int, str], chunk:int|None=None, nchunks:int=1,
@@ -482,12 +497,15 @@ def ascendc_body(plan:"cce_vec.VecPlan", slots:dict[int, str], chunk:int|None=No
   `d[off]` is a view of the same buffer, which is what the chunk and lane loops need.
   """
   chunk = chunk or plan.per_block
-  base = (f"{bank_off}+" if bank_off else "") + (f"c*{chunk}+" if nchunks > 1 else "")
-  view = (f"{base}" if base else "")
+  # the chunk loop moves the GM side only: every pass refills the same UB slot, so tensor views take the
+  # bank offset and nothing else
+  base = f"{bank_off}+" if bank_off else ""
+  view = base
   groups = max(1, chunk // plan.lanes)
   loop = groups > 1
   def ref(slot:str) -> str:
     name = slots[int(slot[2:])] if slot.startswith("ub") else "T" + slot[1:]
+    if slot.startswith("t"): return name          # a temporary is scratch, rewritten by every step
     return f"{name}[{base}lid*{plan.lanes}]" if loop else f"{name}[{view.rstrip('+')}]" if view else name
   t, n = ren_dtype(plan), plan.lanes
   if plan.fill is not None:
@@ -501,9 +519,7 @@ def ascendc_body(plan:"cce_vec.VecPlan", slots:dict[int, str], chunk:int|None=No
       if loop: d = f"{d}[{base}lid*{plan.lanes}]"
       elif view: d = f"{d}[{view.rstrip('+')}]"
     else:
-      d = "T" + st.dst[1:]
-      if loop: d = f"{d}[{base}lid*{plan.lanes}]"
-      elif view: d = f"{d}[{view.rstrip('+')}]"
+      d = "T" + st.dst[1:]                    # no view: a temporary lives at its own base
     if st.arity == "b": out.append(f"  {st.ascendc}({d}, {ref(st.srcs[0])}, {ref(st.srcs[1])}, {n});")
     elif st.arity == "s": out.append(f"  {st.ascendc}({d}, {ref(st.srcs[0])}, ({t})({st.scalar}), {n});")
     else: out.append(f"  {st.ascendc}({d}, {ref(st.srcs[0])}, {n});")
