@@ -29,7 +29,8 @@ def find_ccec() -> str:
   return shutil.which("ccec") or "ccec"
 
 def find_llvm_objdump(ccec:str) -> str:
-  return str((p:=pathlib.Path(ccec).parent/"llvm-objdump")) if p.exists() else "llvm-objdump"
+  p = pathlib.Path(ccec).parent/"llvm-objdump"
+  return str(p) if p.exists() else "llvm-objdump"
 
 def ascendc_includes() -> list[str]:
   """The AscendC kernel headers. kernel_operator.h lives under ascendc/include, and it pulls impl
@@ -270,11 +271,13 @@ class CCERenderer(CStyleLanguage):
     # A block is 128 elements (tinygrad's own budget), which on a part with few vector cores means many
     # waves of 512B. The launch is clamped to the core count (see AscendProgram), so each block walks a
     # strided set of tinygrad blocks here: one launch, and the head/tail cost is paid once per core.
+    # the wrapper needs the launch to be clamped (see cce_arch.grid_override), and it needs a loop that
+    # iterates -- which on a 310B1 the raw DMA + vector intrinsics do not (measured, oncard.py bare loop_addr)
     nblk = self._grid_count(uops)
-    persistent = nblk is not None and nblk > 1
-    vb = "vb" if persistent else "(int)get_block_idx()"
+    persistent = nblk is not None and nblk > 1 and cce_arch.grid_override() is not None
+    blkidx = "vb" if persistent else "(int)get_block_idx()"
     def gmptr(i:int, off:str) -> str:
-      return f"(g{i}+{vb}*{plan.per_block}" + (f"+{off}" if off else "") + ")"
+      return f"(g{i}+{blkidx}*{plan.per_block}" + (f"+{off}" if off else "") + ")"
     def ubptr(slot:int, off:str) -> str: return f"{ubslot[slot][0]}{off}"
     nb = plan.dtype.itemsize * chunk
     # a buffer that is only written has nothing to fetch: loading it costs a full MTE2 pass and, for a
@@ -293,10 +296,13 @@ class CCERenderer(CStyleLanguage):
       # Measured on a 310B1: `mul` came back 3x too large and drifting, `add`/`fma` likewise, while
       # `fill` still passed -- a fill loads nothing, so a clobbered ub-in is invisible there.
       # four pairs, four ids: one pool slot each, or the waits would eat each other's flags
-      free_in = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync else []     # ub-in is free
-      release_in = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync else []  # ... and free again
-      free_out = [f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
-      release_out = [f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
+      # one pass needs none of the loop-carried pairs: ub-in and ub-out are touched once. Keep the minimal
+      # two pairs there (that is the shape measured exact on a 310B1) and pay for four only when looping.
+      loops = nchunks > 1 or persistent
+      free_in = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync and loops else []  # ub-in is free
+      release_in = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync and loops else []
+      free_out = [f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync and loops else []
+      release_out = [f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync and loops else []
       load_sync = [f"  set_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V)});",
                    f"  wait_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V)});"] if sync else []
       store_sync = [f"  set_flag(PIPE_V, PIPE_MTE3, {ev(EV_V_MTE3)});",
@@ -315,10 +321,10 @@ class CCERenderer(CStyleLanguage):
                *release_out]
       pre = ['#include "kernel_operator.h"', "using namespace AscendC;", ""] if micro else []
       seed = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});", f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] \
-             if sync else []
+             if sync and loops else []
       body = [*seed, f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
       head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
-      return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
+      return "\n".join((prefix or []) + wrap_persistent(head, body, nblk if persistent else None))
 
     # Two banks: chunk c lives in bank c&1, and the loop is unrolled in pairs because a flag takes a
     # literal event id (a register would not do). Per half: prefetch the next chunk into the *other*
@@ -355,7 +361,7 @@ class CCERenderer(CStyleLanguage):
             f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, 0)});",
             f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, 1)});"]
     head = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
-    return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
+    return "\n".join((prefix or []) + wrap_persistent(head, body, nblk if persistent else None))
 
 # dav-m300 / dav-m310 drive the vector unit through registers and a predicate, and their memory-based
 # intrinsics (vmuls(dst, src, s, rep, ...)) do not exist: ccec rejects them. The pointer-level entry points

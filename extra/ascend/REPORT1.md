@@ -183,6 +183,28 @@ MTE3 的 set，另一边的 wait 等一个永远不会来的 flag。现在四对
 `arch_info.event_ids`（gen1 = 4，其余 8）现在是一等公民：不到 8 个 id 的核**永远单 bank**，双 bank 只在
 8 个 id 的核上生成。
 
+**第七个发现（更根本）：这块硅上，raw DMA + 向量 intrinsic 放进标量循环里不迭代**。手写阶梯给出的证据：
+
+| case | 内容 | 结果 |
+|---|---|---|
+| `sysvars` | 把 `get_block_idx()` / `get_block_num()` 当浮点写出来 | `[2, 3]`（blockDim=3）——**两个寄存器都对**，`get_block_num()` 就是 blockDim |
+| `loop_addr` | 8 个切片的循环，普通计数器、普通地址、**没有我们任何 flag** | 错：只有 `[0]`、`[1]` 非零且值离谱，其余全 0 |
+| `grid_mul` | 同样的循环，用 `get_block_idx/get_block_num` 做 stride | 错，输出和 `loop_addr` **逐字节相同** |
+| `grid_mul_sync` | 同样的循环 + 我们那四对 flag | 挂死 |
+
+所以：不是 flag，也不特殊寄存器，而是**循环本身**。每个内核的 ELF 里都有
+`<kernel>` 和 `<kernel>.vector.thread` 两个符号 —— 向量代码被拆成独立的 thread 体，
+标量侧那个 `for` 无法让它重复执行（`-mllvm -cce-aicore-hwloops=false` /
+`-backend-loop-lower=true` 等参数我都试过，`.text` 一个字节都不变）。
+
+因此 grid-stride 立刻**降级为 opt-in**：`A_GRID` 不设时行为与之前完全一致（一 block 一次
+launch，实测精确）；`A_GRID=0`（每核一块）或 `A_GRID=n` 才会钳制并生成 stride 循环——那是给
+"哪天把循环弄对"准备的实验开关。默认路径的 flag 也退回最小两对（单趟不需要循环携带的那两对）。
+
+**替代方案（正在验证）**：不用循环，把 `nblk` 个切片**展开成直线代码**（`nblk` 是编译期常量）。
+`bare unroll_mul` / `bare unroll_mul_sync` 就是这两条路的手写探针：直线 8 个切片，分别只靠 ccec
+自动同步、以及用我们那四对 flag。它们过与不过，决定下一版 emitter 是展开还是继续一 block 一 launch。
+
 **没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬
 128 元素这个上限），那是下一步。

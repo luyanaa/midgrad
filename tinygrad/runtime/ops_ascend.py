@@ -233,9 +233,14 @@ class AscendDevice(Compiled):
     return stub
 
   def grid_cap(self) -> int|None:
-    """The most blocks one launch should carry: one per vector core. A_GRID overrides (0 = no clamp)."""
-    if (v:=getenv("A_GRID", -1)) >= 0: return v or None
-    return self.arch_info.max_blocks
+    """The most blocks one launch should carry; None (the default) launches tinygrad's grid as it is.
+
+    `A_GRID=n` pins n, `A_GRID=0` means one block per vector core. The clamp only pays off together with
+    the kernel-side stride loop, and that loop does not iterate on a 310B1 (see cce_arch.grid_override),
+    so the default stays at "one launch per tinygrad block" until a loop is proven on silicon.
+    """
+    if (v:=cce_arch.grid_override()) is None: return None
+    return v or self.arch_info.max_blocks
 
   def check_grid(self, blocks:int, launched:int|None=None) -> None:
     """Talk about the grid we did not choose: tinygrad picks the block count from the shape (a fixed

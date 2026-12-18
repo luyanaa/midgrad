@@ -290,6 +290,20 @@ class CCEArch:
   @property
   def ub_bytes(self) -> int|None: return self.ub_size
 
+def grid_override() -> int|None:
+  """How many blocks one launch should carry, or None to launch exactly what tinygrad asked for.
+
+  Unset is the safe default: one launch per tinygrad block. `A_GRID=n` clamps to n blocks and the kernel
+  walks the rest of the grid itself; `A_GRID=0` clamps to one block per vector core.
+
+  The clamp needs a *loop* in the kernel, and on a 310B1 (dav-m300) a scalar loop around the raw DMA and
+  vector intrinsics does not produce iterated work at all: a hand-written eight-slice loop came back with
+  two non-zero elements and the rest zero, without any of our flags in it (see oncard.py bare loop_addr).
+  That is why this is opt-in and not the default.
+  """
+  v = getenv("A_GRID", -1)
+  return None if v < 0 else v
+
 def _ub_override(p:CCEArch) -> CCEArch:
   size = getenv("A_UB_SIZE", 0)
   return dataclasses.replace(p, ub_size=int(size)) if size else p

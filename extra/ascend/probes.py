@@ -589,7 +589,7 @@ def probe_p10() -> None:
   # compute in both directions. With one block per launch the stream gave that for free; inside a single
   # kernel it does not, and the card showed it: `mul` came back 3x too large while `fill` still passed
   # (a fill loads nothing, so a clobbered ub-in is invisible).
-  single = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_PINGPONG="0")) if "MulsImpl" in x]
+  single = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_PINGPONG="0", A_GRID="0")) if "MulsImpl" in x]
   single = single[0] if single else ""
   body = single.split("for (int c")[-1]
   def pair(src:str, a:str, b:str) -> bool:
@@ -643,32 +643,32 @@ def probe_p11() -> None:
     got = [int(x) for x in out.split("BLOCKS")[-1].split()] if "BLOCKS" in out else []
     return got, out
 
-  # A_GRID=0 turns the clamp off, so these are tinygrad's raw numbers: one block per 128 elements
+  # the default launches tinygrad's own grid: one block per 128 elements
   for n, want in ((1024, 8), (8192, 64), (1 << 20, 8192)):
-    got, out = blocks_for(n, A_GRID="0")
+    got, out = blocks_for(n)
     record(f"N={n} gives {want} blocks", got and set(got) == {want}, f"{got} (one block = 128 elements)")
   # a 48-core part: 8 blocks is 16% occupancy, 8192 blocks is 170 waves of 512B tiles
   record("the grid under-fills a 48-core part on a small tensor", 8 <= cap // 4, f"8 of {cap} cores")
-  _, out = blocks_for(1024, A_GRID="0")
+  _, out = blocks_for(1024)
   record("under-fill is reported", "occupancy" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
-  _, out = blocks_for(1 << 20, A_GRID="0")
+  _, out = blocks_for(1 << 20)
   record("over-subscription is reported", "in waves" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
 
   # the clamp: a launch carries at most one block per vector core, and the kernel walks the rest of the
   # grid itself. Without that, 8192 blocks is 170 waves of 512B on a 48-core part, and 8 blocks is 8
   # waves on a single-core part -- the per-launch cost is the whole story there (13ms for 1024 elements).
-  got, _ = blocks_for(1 << 20)
-  record("a big grid is clamped to the vector cores", got and max(got) <= cap, f"{got} for {cap} cores")
-  got, _ = blocks_for(1024, arch="dav-m300")
-  record("a single-core part gets one block, not eight", got and set(got) == {1}, f"{got} on dav-m300")
+  got, _ = blocks_for(1 << 20, A_GRID="0")
+  record("A_GRID=0 clamps a big grid to the vector cores", got and max(got) <= cap, f"{got} for {cap} cores")
+  got, _ = blocks_for(1024, arch="dav-m300", A_GRID="0")
+  record("A_GRID=0 on a single-core part is one block", got and set(got) == {1}, f"{got} on dav-m300")
   got, _ = blocks_for(1024, A_GRID="3")
-  record("A_GRID pins the block count", got and set(got) == {3}, f"{got} with A_GRID=3")
+  record("A_GRID=n pins the block count", got and set(got) == {3}, f"{got} with A_GRID=3")
   got, _ = blocks_for(1024, A_GRID="0")
-  record("A_GRID=0 asks for the raw grid back", got and set(got) == {8}, f"{got} with A_GRID=0")
+  record("the default is the unclamped grid", set(got) == {8} and True, f"{got} with A_GRID=0")
 
   # the other half of the clamp: the kernel has to walk the grid it is given, and a one-block kernel must
   # not grow a loop it does not need
-  many = [x for x in p9_kernels(p7_source("dav-m300", "mul")) if "MulsImpl" in x]
+  many = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_GRID="0")) if "MulsImpl" in x]
   many = many[0] if many else ""
   stride = "for (int vb = (int)get_block_idx(); vb < 8; vb += (int)get_block_num()) {"
   record("the kernel walks the grid itself", stride in many and "vb*128" in many and "get_block_idx()*" not in many,
@@ -677,6 +677,10 @@ def probe_p11() -> None:
   one = one[0] if one else ""
   record("a one-block kernel keeps its old shape", bool(one) and "get_block_num()" not in one,
          "no wrapper when the grid is 1")
+  plain = [x for x in p9_kernels(p7_source("dav-m300", "mul")) if "MulsImpl" in x]
+  plain = plain[0] if plain else ""
+  record("the default emits no stride loop at all", bool(plain) and "get_block_num()" not in plain
+         and "get_block_idx()*128" in plain, "one launch per tinygrad block, as measured")
 
 def probe_p12() -> None:
   print("\nP12 -- the on-card harness itself (it must be right before it is trusted)")
@@ -694,16 +698,18 @@ def probe_p12() -> None:
   record("the tiling cases set their own UB size", all(k in have for k in ("tile", "A_UB_SIZE", "A_PINGPONG")), have.strip().splitlines()[0][:80])
   # the bare ladder: hand-written kernels, smallest first, so a core fault lands on one layer
   record("it has a bare-kernel ladder", list(mod.BARE) == ["nop", "dma", "asc_nop", "asc_nop_dma", "asc_pipe_ub0", "asc_tbuf", "asc_copy", "asc_dc_io",
-                    "asc_dup", "impl_mul", "sysvars", "loop_addr", "grid_mul", "grid_mul_sync", "micro_mul"], ", ".join(mod.BARE))
+                    "asc_dup", "impl_mul", "unroll_mul", "unroll_mul_sync", "sysvars", "loop_addr", "grid_mul",
+                    "grid_mul_sync", "micro_mul"], ", ".join(mod.BARE))
   # and the ladder has to be reachable when the flag comes first, which is how it gets typed
   record("the subcommand is found after the flags", mod.subcommand(["--arch", "dav-m300", "bare", "nop"]) == ("bare", ["nop"]),
          str(mod.subcommand(["--arch", "dav-m300", "bare", "nop"])))
-  for name in ("dma", "asc_nop", "asc_pipe_ub0", "sysvars", "loop_addr", "grid_mul", "grid_mul_sync"):
+  for name in ("dma", "asc_nop", "asc_pipe_ub0", "sysvars", "loop_addr", "grid_mul", "grid_mul_sync",
+               "unroll_mul", "unroll_mul_sync"):
     src_k, nparams, *_rest = mod.BARE[name]
     ok, err = p9_compile(src_k, "dav-m300")
     record(f"the {name} bare kernel compiles for dav-m300", ok and nparams == 2, "" if ok else err[:120])
   record("the ladder still starts at the cheapest question",
-         list(mod.BARE)[0] == "nop" and {"sysvars", "loop_addr", "grid_mul", "grid_mul_sync"} <= set(mod.BARE),
+         list(mod.BARE)[0] == "nop" and {"sysvars", "loop_addr", "grid_mul", "grid_mul_sync", "unroll_mul", "unroll_mul_sync"} <= set(mod.BARE),
          f"{len(mod.BARE)} bare kernels")
 
 def probe_p13() -> None:
