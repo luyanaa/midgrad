@@ -464,3 +464,21 @@ body: int gidx0 = get_block_idx(); int lidx0 = lid;  /* 2 blocks x 128 lanes */
 | 张量层给 `Tensor.dot` 一个专用路径 | 最干净 | 要离开现有 kernel 生成流程，等于自建一条 matmul 通道 |
 
 倾向第一个：它留在现有流程内，fp32 的路径完全不受影响（只在 fp16 且 16³ 时命中）。
+
+### ccec 不允许 aicore 函数里做 fp16 的标量运算
+
+实测（`model16` 第一次跑）：把 MLP 写成 fp16 走向量路径，ccec 直接拒绝：
+
+```
+error: half precision operation is not allowed in aicore function
+  float alu4 = ((float)(((half)(((float)(val15*val31)) + ... )))) + val32;
+```
+
+16 个错误全指向同一个东西：逐元素路径里 `half` 的乘加/转换。这不是我们渲染器的 bug，是这条工具链的规则——
+**在这颗核上 fp16 只能走 Cube，走不到向量单元**。所以：
+
+- 想用 fp16，就必须整层交给 Cube（这也反过来解释了为什么 `emit_f16` 这类 rung 有意义）；
+- 逐元素的部分（bias、relu、cast）只能留在 fp32；
+- 任何"fp16 模型"在这块硬件上都得是"Cube 做矩阵乘 + fp32 做逐元素"，不是全 fp16。
+
+`model16` 因此把向量对照改成 fp32，并在文件里写明为什么。

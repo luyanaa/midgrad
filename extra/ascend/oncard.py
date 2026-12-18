@@ -1077,9 +1077,17 @@ def model16() -> int:
   """A 16x16 two-layer MLP whose two matmuls both run on the cube, against a numpy fp32 reference.
 
   The tile envelope is the measured one, so the layers are 16x16 and the batch is exactly a tile: this is not a
-  benchmark of a real model, it is the first place the cube does work that a tinygrad user asked for. Both paths
-  are timed on the same arithmetic with the operands already resident, so the number is the maths and not the
-  host-to-device copies, and both include their synchronisation — a cube step is synchronous by construction.
+  benchmark of a real model, it is the first place the cube does work that a tinygrad user asked for.
+
+  The vector path is compared in fp32, not fp16, because it has to be: ccec rejects half-precision arithmetic
+  inside an aicore function ("half precision operation is not allowed in aicore function"), so this backend's
+  element-wise path cannot compile fp16 at all. On this part fp16 is reachable through the cube and nowhere
+  else, which is worth knowing before anyone writes an fp16 model against it.
+
+  Timing is reported in three pieces so the number can be attributed: one cube launch on its own, the whole
+  cube step (which adds the element-wise bias/relu/cast, one realize each), and the fp32 vector step. The device
+  work of a cube launch is around 60-70us; anything above that is host dispatch, which is what the earlier
+  sweep measured at ~2.4ms per realize.
   """
   import time
   import numpy as np
@@ -1092,30 +1100,38 @@ def model16() -> int:
   # the reference is the same arithmetic carried out in fp32 from the fp16 inputs, so any error is the cube's
   h_ref = (x.astype(np.float32) @ w1.astype(np.float32) + b1).clip(min=0)
   o_ref = h_ref @ w2.astype(np.float32) + b2
+  print("MODEL16 dav-m300: 16x16 -> relu -> 16x16, fp16 in, fp32 accumulate, cube matmuls")
   if getattr(dev, "mock", False):
-    print("MODEL16 dav-m300: mock, nothing executed")
+    print("  mock, nothing executed")
     return 0
-  dev_t = {n: Tensor(v, device="ASCEND") for n, v in (("x", x), ("w1", w1), ("w2", w2))}
-  dev_t["b1"], dev_t["b2"] = Tensor(b1.astype(np.float32), device="ASCEND"), Tensor(b2.astype(np.float32), device="ASCEND")
+  t16 = {n: Tensor(v, device="ASCEND") for n, v in (("x", x), ("w1", w1), ("w2", w2))}
+  t16["b1"], t16["b2"] = Tensor(b1.astype(np.float32), device="ASCEND"), Tensor(b2.astype(np.float32), device="ASCEND")
+  t32 = {n: t16[n].cast(dtypes.float32) for n in ("x", "w1", "w2")}
+  t32["b1"], t32["b2"] = t16["b1"], t16["b2"]
   def step_cube() -> Tensor:
-    h = (cube_mm(dev_t["x"], dev_t["w1"]) + dev_t["b1"]).relu().cast(dtypes.float16)
-    return cube_mm(h, dev_t["w2"]) + dev_t["b2"]
+    h = (cube_mm(t16["x"], t16["w1"]) + t16["b1"]).relu().cast(dtypes.float16)
+    return cube_mm(h, t16["w2"]) + t16["b2"]
   def step_vec() -> Tensor:
-    # the same shapes and the same accumulation width, through the vector path the backend had before the cube
-    h = ((dev_t["x"] @ dev_t["w1"]).cast(dtypes.float32) + dev_t["b1"]).relu().cast(dtypes.float16)
-    return (h @ dev_t["w2"]).cast(dtypes.float32) + dev_t["b2"]
+    # fp32 because fp16 element-wise does not compile here; same shapes, same accumulate width
+    h = ((t32["x"] @ t32["w1"]) + t32["b1"]).relu()
+    return (h @ t32["w2"]) + t32["b2"]
   got = step_cube().numpy()
   err = np.abs(got - o_ref)
   tol = 2e-2 * max(1.0, float(np.abs(o_ref).max()))
   ok = float(err.max()) <= tol
-  print("MODEL16 dav-m300: 16x16 -> relu -> 16x16, fp16 in, fp32 accumulate, cube matmuls")
   print(f"  output   {'OK   ' if ok else 'WRONG'} max_abs_err={float(err.max()):.3g} (tol {tol:.3g}), "
         f"want {o_ref[0][0]:+.4f} got {got[0][0]:+.4f}")
-  for name, fn in (("cube", step_cube), ("vector", step_vec)):
-    fn().numpy()                                        # one warm step: lower, compile, register
-    t = time.perf_counter()
-    for _ in range(10): fn().numpy()
-    print(f"  {name:6s}  {(time.perf_counter() - t) / 10 * 1e3:8.3f} ms per step")
+  def bench(label: str, fn, n: int = 10) -> None:
+    try:
+      fn()
+      t = time.perf_counter()
+      for _ in range(n): fn()
+      print(f"  {label:22s} {(time.perf_counter() - t) / n * 1e3:8.3f} ms")
+    except Exception as e:
+      print(f"  {label:22s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:90]}")
+  bench("cube launch alone", lambda: cube_mm(t16["x"], t16["w1"]).numpy(), 20)
+  bench("cube step (2 matmuls)", step_cube, 5)
+  bench("vector step (fp32)", step_vec, 5)
   return 0 if ok else 1
 
 def model() -> int:
