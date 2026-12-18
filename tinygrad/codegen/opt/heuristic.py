@@ -78,7 +78,13 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             return k
 
   # are we grouping? (requires local shape support)
-  if resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
+  # a reduce split into LOCAL is a *cross-lane* reduce: one lane writes the partial, another reads it, and
+  # the shared buffer plus its barrier come from fix_group_for_reduce. That is sound only where the local
+  # axis is really parallel. On CCE it is a serial `for (int lid ...)`, so the read happens before the write
+  # and the kernel sums whatever was in the array (measured on a 310B1: a whole-tensor `sum()` came back
+  # NaN). `no_local_reduce` is how a renderer says so.
+  if not getattr(k.ren, "no_local_reduce", False) and \
+     resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
     for axis in k.axes_of(AxisType.WEAK, reduce=True)[:3]:
       try:
         k.apply_opt(Opt(OptOps.SPLIT, axis, (16, AxisType.LOCAL, True)))

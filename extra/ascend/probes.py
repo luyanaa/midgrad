@@ -408,7 +408,10 @@ GRAPH = {"fill": "Tensor.ones(1024, dtype=dtypes.float32).realize()\n",
          "int": "(lambda a: (a + 2).realize())(Tensor.ones(1024, dtype=dtypes.int32).realize())\n",
          "fma": "(lambda a, b: (a + b * 2.0).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize(),\n"
                 "                                                     Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
-         "tiny": "(lambda a: (a * 3.0).realize())(Tensor.ones(128, dtype=dtypes.float32).realize())\n"}
+         "tiny": "(lambda a: (a * 3.0).realize())(Tensor.ones(128, dtype=dtypes.float32).realize())\n",
+         "sum": "(lambda a: a.sum().realize())(Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
+         "matmul": "(lambda a, b: (a @ b).realize())(Tensor.ones((8, 16), dtype=dtypes.float32).realize(),\n"
+                   "                                       Tensor.ones((16, 32), dtype=dtypes.float32).realize())\n"}
 
 def p7_source(name: str, graph: str = "mul", **env_extra: str) -> str:
   """The generated kernel source for one arch and one graph: DEBUG=4 prints it, and a fresh process
@@ -695,6 +698,19 @@ def probe_p11() -> None:
   # unrolling is gone: three variants of the multi-slice body failed on a 310B1 (two of them with the
   # *same* machine code and different wrong answers -- `bare unroll_mul_blocks` / `unroll_mul_guard`), while
   # the coalesced single pass is exact. So A_UNROLL is not a knob any more, and the renderer cannot slice.
+  # a reduce must not be split across lanes here: `l` is a serial `for (int lid ...)`, so the shared-array
+  # form that fix_group_for_reduce builds reads a slot before any lane writes it. Measured on a 310B1:
+  # a whole-tensor `sum()` came back NaN, and the MLP's loss with it.
+  from tinygrad.renderer.cce import CCERenderer
+  record("a renderer can forbid a cross-lane reduce", getattr(CCERenderer, "no_local_reduce", False) is True,
+         "cce: `l` is a serial loop, not a wave of threads")
+  sum_src = p7_source("dav-m300", "sum")
+  shared = [l.strip() for l in sum_src.splitlines() if "buf" in l and "[" in l and ")" not in l and ";" in l]
+  record("so a reduction sums in one lane", "for (int lid = 0; lid < 1; ++lid)" in sum_src and not
+         [a for a in shared if "[1]" not in a], f"arrays {shared} ")
+  mm = p7_source("dav-m300", "matmul")
+  record("and a matmul's contraction too", "_ubuf__" not in "".join(l for l in mm.splitlines() if "[" in l and ";" in l),
+         "no attributed array: ccec rejects those")
   un = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="1", A_COALESCE="0")) if "MulsImpl" in x]
   un = un[0] if un else ""
   record("A_UNROLL is not a knob any more: one slice per launch", bool(un) and un.count("MulsImpl") == 1

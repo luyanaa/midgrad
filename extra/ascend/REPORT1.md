@@ -331,3 +331,46 @@ x[8,16] @ w1[16,32] + b1  ->  relu  ->  @ w2[32,8] + b2  ->  mse(o, y)  ->  back
 一个坑记在这里：**`backward()` 必须在 realize 之前调**。这个 fork 的 `realize()` 会把图折叠掉，
 之后再读 `.grad` 全是 `None`（`DEV=CPU` 上一样，所以不是卡的问题）。fork 自己的 `test_tiny.py`
 也是先 `backward()` 再 `Tensor.realize(*[x.grad ...])`。
+
+## `model` 第二次：找错了层 —— 归约被拆到"并行 lane"上
+
+第一次上卡（`30ca2b9a5`）的结果是：`loss = nan`，4 个梯度全是 0，8 个内核跑了 10.7 秒，
+退出时还有 `507035`。当时看起来像"matmul 不对"，其实不是。
+
+**症状与定位**：整张量 `sum()` 生成的代码是
+
+```c
+for (int lid = 0; lid < 16; ++lid) {
+  float buf1[16];                       // 没有初始化
+  *(buf1+lidx0) = (*(buf1_prev_sum));   // 只写 lidx0 = lid 这一格
+  for (int Lidx101 = 0; Lidx101 < 16; Lidx101++) sum += *(buf1+Lidx101);   // 却读 0..15
+```
+
+这是 tinygrad 的**跨 lane 归约**：由一个 lane 写出部分和，另一个 lane 去读，屏障在 gpudims 步里补
+（`fix_group_for_reduce` 的注释写着 "if/barrier are added in gpudims step"）。它在 GPU 上成立，
+因为那里的 local 轴是真线程。**这颗核的 `l` 是串行的 `for (int lid ...)`**，所以读发生在写之前 ——
+读到未初始化内存，于是 NaN。
+
+来源是 `codegen/opt/heuristic.py` 里那段"保守地"把归约轴 split 成 `LOCAL(16)`：
+门槛只有 `upcastable_dims` 的乘积 ≤ 2048，与"这台机器有没有并行 lane"无关。
+
+**修法**：给渲染器一个能力位 `no_local_reduce`（只有 CCE 打开），把那段 split 关掉。修完：
+
+```
+n=4    for (int lid = 0; lid < 1; ...)                                  ← 单 lane，串行归约
+n=16   for (int lid = 0; lid < 1; ...)                     arrays=[]     
+n=1024 for (int lid = 0; lid < 1; ...) + for (Lidx0 < 256)  arrays=[buf0[1]]  ← 唯一的数组是标量累加器
+```
+
+跨 lane 数组消失，归约变成"一个 lane 里串行累加"。逐元素内核**逐字节不变**（还是
+`E_8_32_4__b1`、一条 `MulsImpl`、`repeats=32`、无数组），所以 13 个已验证 case 的行为没被动。
+
+### `model` 现在是一道阶梯
+
+失败落在哪一层，一眼就能看出来（和 `bare` 同一套纪律）：
+
+```
+sum_all / mean_all / matmul / bias / relu / mse / mlp(fwd+bwd)
+```
+
+每一项都和手写 numpy 比，报 `max_abs_err` 与首元素。第一个 WRONG 就是地板。

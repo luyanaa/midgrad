@@ -727,16 +727,15 @@ def sweep1(n:int) -> int:
   return 0
 
 def model() -> int:
-  """A two-layer MLP, forward and backward, checked against numpy: the first end-to-end number here.
+  """A two-layer MLP forward and backward, smallest step first, each checked against numpy.
 
-  The case list proves the pipeline one elementwise op at a time; none of it proves tinygrad can run a
-  *model* on this core. This does: `x @ w1 + b1` -> ReLU -> `@ w2 + b2`, mean squared error against a
-  target, then the gradients, each compared with a hand-written numpy reference. Sizes are deliberately
-  small because matmul still lowers to the per-lane path (the whole buffer into one core's UB, one scalar
-  loop per output): correct, but nothing you would call fast.
+  The case list proves one elementwise op at a time; it never touched a reduce, and the first network-shaped
+  thing that did came back NaN. So this walks a ladder -- reduce, matmul, broadcast, relu, mse, forward --
+  and then the whole forward+backward, printing the first step that is wrong. That is the same discipline as
+  `bare`: a failure lands on one layer instead of on "the model".
 
   `backward()` has to run *before* the loss is realized -- realize collapses the graph in this fork, and a
-  `.grad` read afterwards is None. That cost an hour; it is not a property of the card.
+  `.grad` read afterwards is None (true on CPU too, so it is not the card).
   """
   import time
   import numpy as np
@@ -744,16 +743,49 @@ def model() -> int:
   from tinygrad.helpers import Context
   rng = np.random.default_rng(0)
   def r(*shape:int, k:float=0.2): return (rng.standard_normal(shape).astype(np.float32) * k)
-  x, w1, b1, w2, b2, y = r(8,16), r(16,32), r(32), r(32,8), r(8), r(8,8)
-  h, hr = x @ w1 + b1, np.maximum(x @ w1 + b1, 0.0)
-  o = hr @ w2 + b2
-  d = o - y
-  g_o = 2.0 * d / d.size
-  g_h = (g_o @ w2.T) * (h > 0)
-  ref = {"loss": np.array((d * d).mean(), np.float32), "w1": x.T @ g_h, "b1": g_h.sum(0),
-         "w2": hr.T @ g_o, "b2": g_o.sum(0)}
+  a1, a2, bv = r(8,16), r(16,32), r(16)
+  yv = r(8,32)
+  bad = 0
+  def chk(name:str, got, want) -> None:
+    nonlocal bad
+    g, w = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    err = float(np.max(np.abs(g - w))) if g.shape == w.shape else float("inf")
+    ok = g.shape == w.shape and np.allclose(g, w, rtol=2e-2, atol=2e-2)
+    bad += 0 if ok else 1
+    print(f"  {name:11s} {'OK   ' if ok else 'WRONG'} max_abs_err={err:.3g}"
+          f"   want {np.ravel(w)[0]:+.4f}, got {np.ravel(g)[0]:+.4f}" + ("" if g.shape == w.shape else f"  shape {g.shape} != {w.shape}"))
   with Context(DEV="ASCEND"):
     dev = Device["ASCEND"]
+    mock = getattr(dev, "mock", False)
+    print(f"MODEL {dev.arch}: reduce -> matmul -> bias -> relu -> mse -> forward -> backward, fp32")
+    ladder = [
+      ("sum_all",   lambda: (Tensor(a1) * Tensor(a1)).sum(),                     float((a1 * a1).sum())),
+      ("mean_all",  lambda: (Tensor(a1) * Tensor(a1)).mean(),                    float((a1 * a1).mean())),
+      ("matmul",    lambda: Tensor(a1) @ Tensor(a2),                             a1 @ a2),
+      ("bias",      lambda: Tensor(a1) + Tensor(bv),                             a1 + bv),
+      ("relu",      lambda: Tensor(a1).maximum(0.0),                             np.maximum(a1, 0.0)),
+      ("mse",       lambda: (lambda d: (d * d).mean())(Tensor(a1) @ Tensor(a2) - Tensor(yv)),
+                     float((((a1 @ a2) - yv) ** 2).mean())),
+    ]
+    for name, fn, want in ladder:
+      try:
+        got = fn()
+        got.realize()
+        if mock: print(f"  {name:11s} built  (A_MOCK: compiled only)"); continue
+        chk(name, got.numpy(), want)
+      except Exception as e:
+        bad += 1
+        print(f"  {name:11s} FAIL  {type(e).__name__}: {str(e).splitlines()[0][:110]}")
+    # the whole thing, forward and backward
+    x, w1, b1, w2, b2, y = r(8,16), r(16,32), r(32), r(32,8), r(8), r(8,8)
+    h = x @ w1 + b1
+    hr = np.maximum(h, 0.0)
+    o = hr @ w2 + b2
+    d = o - y
+    g_o = 2.0 * d / d.size
+    g_h = (g_o @ w2.T) * (h > 0)
+    ref = {"loss": np.array((d * d).mean(), np.float32), "w1": x.T @ g_h, "b1": g_h.sum(0),
+           "w2": hr.T @ g_o, "b2": g_o.sum(0)}
     tx, ty = Tensor(x), Tensor(y)
     tw1, tb1, tw2, tb2 = Tensor(w1), Tensor(b1), Tensor(w2), Tensor(b2)
     hh = tx @ tw1 + tb1
@@ -761,25 +793,21 @@ def model() -> int:
     dd = oo - ty
     loss = (dd * dd).mean()
     tb = time.perf_counter()
-    loss.backward()                      # before realize: realize() collapses the graph, and then no grads
+    loss.backward()
     grads = [tw1.grad, tb1.grad, tw2.grad, tb2.grad]
-    Tensor.realize(loss, *grads)
+    try:
+      Tensor.realize(loss, *grads)
+    except Exception as e:
+      print(f"  mlp         FAIL  {type(e).__name__}: {str(e).splitlines()[0][:110]}")
+      return 1
     ms = (time.perf_counter() - tb) * 1e3
-    got = {"loss": loss, "w1": grads[0], "b1": grads[1], "w2": grads[2], "b2": grads[3]}
-    if getattr(dev, "mock", False):
-      print(f"MODEL {dev.arch}: {len(dev.launches)} kernels compiled, nothing executed (A_MOCK)")
-      print("  fwd: x@w1+b1 -> relu -> @w2+b2, loss = mean((o-y)^2), then backward through all of it")
+    if mock:
+      print(f"  mlp         built  {len(dev.launches)} kernels, nothing executed (A_MOCK)")
       return 0
-    print(f"MODEL {dev.arch}: x[8,16] @ w1[16,32] + b1 -> relu -> @ w2[32,8] + b2, mse, backward")
-    print(f"  {ms:.1f} ms, {len(dev.launches)} launches")
-    bad = 0
-    for name, t in got.items():
-      a, want = np.asarray(t.numpy(), np.float32), ref[name]
-      err = float(np.max(np.abs(a - want)))
-      ok = np.allclose(a, want, rtol=2e-2, atol=2e-2)
-      bad += 0 if ok else 1
-      print(f"  {name:5s} {'OK  ' if ok else 'WRONG'} max_abs_err={err:.3g}   want {np.ravel(want)[0]:+.4f}, got {np.ravel(a)[0]:+.4f}")
-    print(f"\n{len(got)} quantities, {len(got) - bad} ok, {bad} failed (fp32, rtol/atol 2e-2)")
+    print(f"  mlp         {ms:.1f} ms, {len(dev.launches)} launches")
+    for name, t in {"loss": loss, "w1": grads[0], "b1": grads[1], "w2": grads[2], "b2": grads[3]}.items():
+      chk(name, t.numpy(), ref[name])
+    print(f"\n{bad} wrong (fp32, rtol/atol 2e-2)")
     return 1 if bad else 0
 
 def prof(n:int=1<<16, top:int=18) -> int:

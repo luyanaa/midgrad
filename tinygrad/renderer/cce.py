@@ -78,6 +78,10 @@ class CCERenderer(CStyleLanguage):
   device = "ASCEND"
   has_local = True
   has_shared = False
+  # `l` here is a serial `for (int lid ...)` loop, not a wave of threads, so a reduce may never be split
+  # into LOCAL: one lane would write the partial and another read it before it exists (heuristic.py's
+  # "grouping" step is where that split happens, and it is gated on this flag).
+  no_local_reduce = True
   supports_float4 = False
   # a 32B burst over-reads the tail of a buffer that isn't 32B aligned
   overread = 32
