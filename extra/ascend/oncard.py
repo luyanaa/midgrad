@@ -665,35 +665,32 @@ def sweep() -> int:
       print(line)
   return 0
 
-# The cube ladder, smallest question first. "It ran and wrote zeros" has one symptom on the host side and
-# several very different causes, so each one gets its own kernel:
+# The cube ladder, smallest question first. Each rung is its own kernel and its own process, because a bad
+# wait_flag hangs the core and one hang must not eat the rest of the table.
 #
 #   store      an AIC body that only stores a constant: does the body run, is the arg pack right
 #   tpipe      the same store behind TPipe + InitBuffer: is TPipe::Init() valid on the AIC branch
-#   regs       the offsets TPipe hands out for A1/B1/A2/B2/CO1, written to GM as integers
-#   l0c_store  a scalar store into an L0C tensor, then the L0C->GM copy: is that copy alive on its own
-#   mm         the full matmul, no flags between the pipes
-#   mm_sync    the same with the flag pairs the AscendC TBuf path leaves out
-#   mm_nz0     mm_sync with nz2ndEn=false and a block-count stride, in case the nz2nd path is the dead one
+#   regs       the addresses TPipe hands out for A1/B1/A2/B2/CO1, written back as integers
+#   l0c_store  a scalar store into L0C, then the L0C->GM copy: is the fixpipe alive without Mmad
+#   mm_blk     the 16x16x16 fp16 matmul, no flags between the pipes, block-count output stride
+#   mm_ok      the same with the three flag pairs -- the pair that works today
+#   mm_pat     the same on patterned inputs (A = 0..255, B = identity), so a wrong fractal layout shows
+#   mm_nz2nd   the same with nz2ndEn=true and an element stride: a silent no-op on this part
 #
-# Three things from the headers bite here. There is no cross-pipe synchronization in the TBuf (as opposed
-# to TQue) path -- M_FIX appears only in kernel_event.h, nowhere in the dav-m300 impls -- so LoadData can
-# read L1 before the DataCopy lands and the fixpipe can read L0C before Mmad writes it. The only DataCopy
-# taking a plain count is the *UB*->GM one, so an L0C tensor passed to it is read as a UB address. And
-# DataCopyL0C2L1 is explicitly disabled on this part ("can not move data from CO1 to A1"), so L0C has
-# exactly one way out: the fixpipe.
-#
-# The output buffer is prefilled with 5.0, not 0: "read back 0" has to mean "something wrote a 0", and a
-# rung that never wrote must read back its sentinel to say so.
+# What the card taught us, in order: an AIC body runs and TPipe::Init() is fine on the AIC branch (unlike
+# AIV); the AscendC TBuf path inserts no cross-pipe sync at all, so the flags are ours to place; DataCopy
+# with a plain count is the UB->GM overload and reads an L0C tensor as a UB address; and of the two output
+# stride conventions the fixpipe accepts, only the block-count one writes anything -- nz2ndEn=true with an
+# element stride produces no output and no error. That last one is what made every earlier run read zeros.
 CUBE_HEAD = '''#include "kernel_operator.h"
 using namespace AscendC;
-// nSize, mSize, dstStride, srcStride, quant, relu, channelSplit, nz2nd
-__aicore__ inline DataCopyCO12DstParams CO12Dst() {
-  return DataCopyCO12DstParams(16, 16, 16, 0, QuantMode_t::NoQuant, 0, false, true);
-}
-// the same, but stride counted in 32B blocks as the non-nz2nd path expects: 16 fp32 = 64B = 2 blocks
+// nSize, mSize, dstStride, srcStride, quant, relu, channelSplit, nz2nd. dstStride counts 32B blocks when
+// nz2nd is off: 16 fp32 is 64B, so two blocks per row, and that is the only form the fixpipe acts on here.
 __aicore__ inline DataCopyCO12DstParams CO12DstBlk() {
   return DataCopyCO12DstParams(16, 16, 2, 0, QuantMode_t::NoQuant, 0, false, false);
+}
+__aicore__ inline DataCopyCO12DstParams CO12DstNz() {
+  return DataCopyCO12DstParams(16, 16, 16, 0, QuantMode_t::NoQuant, 0, false, true);
 }
 '''
 CUBE_STORE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
@@ -717,8 +714,8 @@ CUBE_REGS = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_regs(__gm__ 
   TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
   TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
   TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
-  // what TPipe thinks each position starts at, as integers: a CO1 address equal to an A1 address means
-  // the buffer handed to the fixpipe is not in L0C at all
+  // what TPipe thinks each position starts at, as integers: a CO1 address equal to an A1 address would
+  // mean the buffer handed to the fixpipe is not in L0C at all
   GlobalTensor<int32_t> gi; gi.SetGlobalBuffer((__gm__ int32_t*)c);
   gi.SetValue(0, (int32_t)bufA1.Get<half>().GetPhyAddr());
   gi.SetValue(1, (int32_t)bufB1.Get<half>().GetPhyAddr());
@@ -737,7 +734,7 @@ CUBE_L0C_STORE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_l0c_sto
   GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
   for (int i = 0; i < 256; i++) l0c.SetValue(i, 7.0f);   // L0C by the scalar pipe, no Mmad involved
   SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-  DataCopy(gc, l0c, CO12Dst());        // the same L0C->GM copy the matmul would end with
+  DataCopy(gc, l0c, CO12DstBlk());     // the copy that works, on an L0C nobody else filled
   (void)a; (void)b;
 }
 '''
@@ -767,26 +764,33 @@ CUBE_MM_BODY = '''  TPipe pipe;
 SYNC_L1 = "  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);\n"
 SYNC_L0 = "  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);\n"
 SYNC_C  = "  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);\n"
+NO_FLAGS = ("", "", "")
 
-def _mm(name:str, flags:tuple[str, str, str], dst:str) -> str:
-  head = f'extern "C" __global__ [aicore] void {name}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{\n'
+def _mm(sym:str, flags:tuple[str, str, str], dst:str) -> str:
+  head = f'extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{\n'
   return CUBE_HEAD + head + CUBE_MM_BODY % (*flags, dst) + "}\n"
-CUBE_MM = _mm("cube_mm16", ("", "", ""), "CO12Dst()")
-CUBE_MM_SYNC = _mm("cube_mm16s", (SYNC_L1, SYNC_L0, SYNC_C), "CO12Dst()")
-CUBE_MM_NZ0 = _mm("cube_mm16n", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
+CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
+CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
+CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
+CUBE_MM_NZ2ND = _mm("cube_mm_nz2nd", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstNz()")
 
-def cube() -> int:
-  """The cube ladder: does an AIC body run, what offsets does TPipe hand out, is the L0C->GM fixpipe alive,
-  does Mmad compute, and does it need the flag pairs the AscendC TBuf path leaves out.
+# name -> (source, what to check). `want` is the expected first element; `full` also demands that all 256
+# floats were written, which is what separates "wrote zeros" from "wrote nothing"; `matrix` compares the
+# whole 16x16 result against numpy on patterned inputs, which is the only way a fractal layout error shows.
+CUBE_RUNGS = {
+  "store":     (CUBE_STORE,     dict(want=123.0)),
+  "tpipe":     (CUBE_TPIPE,     dict(want=123.0)),
+  "regs":      (CUBE_REGS,      dict(want=None)),
+  "l0c_store": (CUBE_L0C_STORE, dict(want=7.0, full=True)),
+  "mm_blk":    (CUBE_MM_BLK,    dict(want=16.0, full=True)),
+  "mm_ok":     (CUBE_MM_OK,     dict(want=16.0, full=True)),
+  "mm_pat":    (CUBE_MM_PAT,    dict(matrix=True)),
+  "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, full=True)),
+}
+CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 
-  All ones in, 16 out per element: the value only comes out right if Mmad ran, and it does not depend on
-  the fractal layout, so a wrong answer here is not a layout error. The magic has to be CUBE -- an AIC
-  kernel registered as AARF is dispatched to the vector core, which fails with 507015 or 507035.
-
-  The output buffer is prefilled with a sentinel instead of zeros, and `touched` counts how many of the 256
-  floats differ from it: a rung that wrote nothing and a rung that wrote zeros both read back 0 if the
-  buffer starts at zero, and that is the difference between "the fixpipe is dead" and "L0C was empty".
-  """
+def cube_rung(name:str) -> int:
+  """One rung, in its own process. Prints a single CUBE line the parent parses."""
   import ctypes
   import numpy as np
   from tinygrad import Device
@@ -794,70 +798,112 @@ def cube() -> int:
   from tinygrad.renderer.cce import CCECompiler
   from tinygrad.runtime import ops_ascend as ops
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
-  import re  # for the symbol name out of the source; the module level one is aliased as _re elsewhere
+  import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
+  src, spec = CUBE_RUNGS[name]
   dev = Device["ASCEND"]
-  SENTINEL = 5.0
-  # name, source, expected first element (None for a rung that only reports), must the whole buffer be written
-  cases = [("store", CUBE_STORE, 123.0, False), ("tpipe", CUBE_TPIPE, 123.0, False), ("regs", CUBE_REGS, None, False),
-           ("l0c_store", CUBE_L0C_STORE, 7.0, True), ("mm_sync", CUBE_MM_SYNC, 16.0, True),
-           ("mm_nz0", CUBE_MM_NZ0, 16.0, True), ("mm", CUBE_MM, 16.0, True)]
   if getattr(dev, "mock", False):
-    for name, src, _, _ in cases: CCECompiler(dev.arch, ascendc=True).compile(src)
-    print(f"CUBE {dev.arch}: {len(cases)} kernels compiled, nothing executed (A_MOCK)")
+    CCECompiler(dev.arch, ascendc=True).compile(src)
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
     return 0
-  a = np.ascontiguousarray(np.ones((16, 16), np.float16))
-  b = np.ascontiguousarray(np.ones((16, 16), np.float16))
-  want_buf = np.full(256, SENTINEL, np.float32)
-  bad = 0
-  for name, src, want, full in cases:
-    bufs = []
+  expect = None
+  if spec.get("matrix"):
+    # A @ I must be A, so the output has to equal the input reshaped. Any fractal or transposed layout
+    # shows up as a permutation, and the permutation names the bug.
+    a, b = np.arange(256, dtype=np.float16).reshape(16, 16), np.eye(16, dtype=np.float16)
+    expect = a.astype(np.float32) @ b.astype(np.float32)
+  else:
+    a = np.ones((16, 16), np.float16); b = np.ones((16, 16), np.float16)
+    if (want := spec.get("want")) is not None: expect = np.full((16, 16), want, np.float32)
+  bufs = []
+  try:
+    lib = CCECompiler(dev.arch, ascendc=True).compile(src)
+  except Exception as e:
+    print(f"CUBE {name}|COMPILE-FAIL|{str(e).splitlines()[0][:120]}")
+    return 1
+  try:
+    bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
+            dev.allocator._alloc(1024, BufferSpec())]
+    # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
+    dev.allocator._copyin(int(bufs[0].buf), memoryview(np.ascontiguousarray(a)))
+    dev.allocator._copyin(int(bufs[1].buf), memoryview(np.ascontiguousarray(b)))
+    dev.allocator._copyin(int(bufs[2].buf), memoryview(np.full(256, CUBE_SENTINEL, np.float32)))
+    # hand-rolled registration: these are AIC kernels, so the magic is CUBE, not AARF
+    hbuf = ctypes.create_string_buffer(lib, len(lib))
+    handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
+    sym = re.search(r"void (\w+)\(", src).group(1).encode()
+    info = ctypes.create_string_buffer(sym, len(sym) + 1)
+    bindata = ops.rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF, version=0,
+                                data=ctypes.cast(hbuf, ctypes.c_void_p), length=len(lib))
+    ops.rt("rtDevBinaryRegister", ctypes.byref(bindata), ctypes.byref(handle))
+    ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), sym,
+           ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
+    args = b"".join(int(x.buf).to_bytes(8, "little") for x in bufs)
+    cbuf = ctypes.create_string_buffer(args, len(args))
+    ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
+           ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
+    ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
+    out = np.full(256, CUBE_SENTINEL, np.float32)
+    dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
+    touched = int(np.count_nonzero(out != CUBE_SENTINEL))
+    if spec.get("want") is None and not spec.get("matrix"):
+      ri = out.view(np.int32)
+      print(f"CUBE {name}|INFO|addr A1={ri[0]} B1={ri[1]} A2={ri[2]} B2={ri[3]} CO1={ri[4]}, "
+            f"CO1 size={ri[5]} pos={ri[6]}")
+      return 0
+    err = np.abs(out.reshape(16, 16) - expect)
+    mx, off = float(err.max()), int(np.count_nonzero(err > 1e-2))
+    ok = mx <= 1e-2 and (touched == 256 or not spec.get("full"))
+    if ok: print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written")
+    else:
+      flat = out.reshape(-1)
+      i = int(np.argmax(err.reshape(-1)))
+      print(f"CUBE {name}|WRONG|max_abs_err={mx:g}, {touched}/256 written, {off}/256 off; "
+            f"first bad [{i}] got {flat[i]:g} want {expect.reshape(-1)[i]:g}")
+    return 0 if ok else 1
+  except Exception as e:
+    print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:120]}")
+    return 1
+  finally:
+    for x in bufs:
+      try: ops.rt("rtFree", ctypes.c_void_p(x.buf))
+      except Exception: pass
+
+def cube(names:list[str]|None = None) -> int:
+  """Run the cube rungs, one child process each: a bad wait_flag hangs the core, and a hang has to cost one
+  rung, not the whole table. The child prints one CUBE line; the parent only formats it.
+
+  The card so far: store and tpipe pass (an AIC body runs, TPipe::Init() is fine on the AIC branch), the L0C
+  tensor TPipe hands out sits at CO1 offset 0 with 256 float elements, and the 16x16x16 fp16 matmul comes out
+  exactly right -- but only with nz2ndEn off and dstStride counted in 32B blocks. The nz2nd form writes
+  nothing at all, which is what every earlier all-zero run was.
+  """
+  rungs = names or list(CUBE_RUNGS)
+  unknown = [n for n in rungs if n not in CUBE_RUNGS]
+  if unknown: raise SystemExit(f"cube: unknown rung(s) {', '.join(unknown)}; pick from {', '.join(CUBE_RUNGS)}")
+  if len(rungs) == 1 and os.environ.get("A_CUBE_CHILD") == "1": return cube_rung(rungs[0])
+  env = dict(os.environ, CCACHE="0", CACHELEVEL="0")
+  results, bad = {}, 0
+  for n in rungs:
     try:
-      lib = CCECompiler(dev.arch, ascendc=True).compile(src)
-    except Exception as e:
-      print(f"  {name:9s} COMPILE-FAIL {str(e).splitlines()[0][:130]}"); bad += 1; continue
-    try:
-      bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
-              dev.allocator._alloc(1024, BufferSpec())]
-      # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
-      dev.allocator._copyin(int(bufs[0].buf), memoryview(a))
-      dev.allocator._copyin(int(bufs[1].buf), memoryview(b))
-      dev.allocator._copyin(int(bufs[2].buf), memoryview(want_buf))
-      # hand-rolled registration: this kernel is AIC, so the magic is CUBE
-      hbuf = ctypes.create_string_buffer(lib, len(lib))
-      handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
-      sym = re.search(r"void (\w+)\(", src).group(1).encode()
-      info = ctypes.create_string_buffer(sym, len(sym) + 1)
-      bin = ops.rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF, version=0,
-                             data=ctypes.cast(hbuf, ctypes.c_void_p), length=len(lib))
-      ops.rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
-      ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), sym,
-             ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
-      args = b"".join(int(x.buf).to_bytes(8, "little") for x in bufs)
-      cbuf = ctypes.create_string_buffer(args, len(args))
-      ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
-             ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
-      ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-      out = np.full(256, SENTINEL, np.float32)
-      dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
-      touched = int(np.count_nonzero(out != SENTINEL))
-      if want is None:
-        # the regs rung: A1, B1, A2, B2, CO1 offsets and the CO1 element count
-        ri = out.view(np.int32)
-        print(f"  {name:9s} INFO  addr A1={ri[0]} B1={ri[1]} A2={ri[2]} B2={ri[3]} CO1={ri[4]}, "
-              f"CO1 size={ri[5]} pos={ri[6]}")
-        continue
-      ok = abs(float(out[0]) - want) < 1e-3 and (touched == 256 or not full)
-      bad += 0 if ok else 1
-      print(f"  {name:9s} {'OK   ' if ok else 'WRONG'} got[0]={out[0]:.3f} want {want:.3f}, "
-            f"{touched}/256 written")
-    except Exception as e:
-      print(f"  {name:9s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:130]}"); bad += 1
-    finally:
-      for x in bufs:
-        try: ops.rt("rtFree", ctypes.c_void_p(x.buf))
-        except Exception: pass
-  graded = len([c for c in cases if c[2] is not None])
-  print(f"\n{len(cases)} cube steps, {graded-bad} ok, {bad} failed")
+      r = subprocess.run([sys.executable, os.path.abspath(__file__), "cube", n], env=dict(env, A_CUBE_CHILD="1"),
+                         capture_output=True, text=True, timeout=int(os.environ.get("A_TIMEOUT", 90)))
+      line = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith(f"CUBE {n}|")), None)
+      log = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ascend_cube_{n}.log")
+      with open(log, "w") as f: f.write(r.stdout + r.stderr)
+      if line is None:
+        tail = (r.stderr or r.stdout).strip().splitlines()
+        results[n] = ("FAIL", f"no output, last line: {tail[-1] if tail else '<empty>'} [{log}]")
+      else:
+        status, detail = line.split("|", 2)[1:]
+        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED") else f"{detail} [{log}]")
+    except subprocess.TimeoutExpired:
+      results[n] = ("TIMEOUT", f"the launch never returned (a wait_flag with no set_flag does that) "
+                               f"[{os.path.join(os.environ.get('TMPDIR', '/tmp'), f'ascend_cube_{n}.log')}]")
+    if results[n][0] not in ("OK", "INFO", "COMPILED"): bad += 1
+  for n in rungs:
+    status, detail = results[n]
+    print(f"  {n:9s} {status:6s} {detail}")
+  print(f"\n{len(rungs)} cube rungs, {len(rungs)-bad} ok, {bad} failed")
   return 1 if bad else 0
 
 def record_calls(fn) -> list[tuple]:
@@ -1184,7 +1230,7 @@ def main() -> int:
   if cmd == "sweep": return sweep()
   if cmd == "prof": return prof(int(rest[0]) if rest else (1 << 16))
   if cmd == "model": return model()
-  if cmd == "cube": return cube()
+  if cmd == "cube": return cube(rest or None)
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
 
