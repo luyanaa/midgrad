@@ -670,20 +670,30 @@ def sweep() -> int:
 #
 #   store      an AIC body that only stores a constant: does the body run, is the arg pack right
 #   tpipe      the same store behind TPipe + InitBuffer: is TPipe::Init() valid on the AIC branch
+#   regs       the offsets TPipe hands out for A1/B1/A2/B2/CO1, written to GM as integers
 #   l0c_store  a scalar store into an L0C tensor, then the L0C->GM copy: is that copy alive on its own
 #   mm         the full matmul, no flags between the pipes
 #   mm_sync    the same with the flag pairs the AscendC TBuf path leaves out
+#   mm_nz0     mm_sync with nz2ndEn=false and a block-count stride, in case the nz2nd path is the dead one
 #
-# Two things from the headers bite here. There is no cross-pipe synchronization in the TBuf (as opposed to
-# TQue) path -- M_FIX appears only in kernel_event.h, nowhere in the dav-m300 impls -- so LoadData can read
-# L1 before the DataCopy lands and the fixpipe can read L0C before Mmad writes it. And the only DataCopy
-# taking a plain count is the *UB*->GM one, so an L0C tensor passed to it is read as a UB address: 256
-# zeros, no error, on any card. The L0C path needs DataCopyCO12DstParams.
+# Three things from the headers bite here. There is no cross-pipe synchronization in the TBuf (as opposed
+# to TQue) path -- M_FIX appears only in kernel_event.h, nowhere in the dav-m300 impls -- so LoadData can
+# read L1 before the DataCopy lands and the fixpipe can read L0C before Mmad writes it. The only DataCopy
+# taking a plain count is the *UB*->GM one, so an L0C tensor passed to it is read as a UB address. And
+# DataCopyL0C2L1 is explicitly disabled on this part ("can not move data from CO1 to A1"), so L0C has
+# exactly one way out: the fixpipe.
+#
+# The output buffer is prefilled with 5.0, not 0: "read back 0" has to mean "something wrote a 0", and a
+# rung that never wrote must read back its sentinel to say so.
 CUBE_HEAD = '''#include "kernel_operator.h"
 using namespace AscendC;
-// nSize, mSize, dstStride, srcStride, quant, relu, channelSplit, nz2nd -- 16x16 fp32, rows packed
+// nSize, mSize, dstStride, srcStride, quant, relu, channelSplit, nz2nd
 __aicore__ inline DataCopyCO12DstParams CO12Dst() {
   return DataCopyCO12DstParams(16, 16, 16, 0, QuantMode_t::NoQuant, 0, false, true);
+}
+// the same, but stride counted in 32B blocks as the non-nz2nd path expects: 16 fp32 = 64B = 2 blocks
+__aicore__ inline DataCopyCO12DstParams CO12DstBlk() {
+  return DataCopyCO12DstParams(16, 16, 2, 0, QuantMode_t::NoQuant, 0, false, false);
 }
 '''
 CUBE_STORE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
@@ -698,6 +708,26 @@ CUBE_TPIPE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_tpipe(__gm_
   GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
   gc.SetValue(0, (float)123.0);        // TPipe::Init() on the AIC branch, nothing else
   (void)a; (void)b; (void)bufA1;
+}
+'''
+CUBE_REGS = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_regs(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  // what TPipe thinks each position starts at, as integers: a CO1 address equal to an A1 address means
+  // the buffer handed to the fixpipe is not in L0C at all
+  GlobalTensor<int32_t> gi; gi.SetGlobalBuffer((__gm__ int32_t*)c);
+  gi.SetValue(0, (int32_t)bufA1.Get<half>().GetPhyAddr());
+  gi.SetValue(1, (int32_t)bufB1.Get<half>().GetPhyAddr());
+  gi.SetValue(2, (int32_t)bufA2.Get<half>().GetPhyAddr());
+  gi.SetValue(3, (int32_t)bufB2.Get<half>().GetPhyAddr());
+  gi.SetValue(4, (int32_t)bufC1.Get<float>().GetPhyAddr());
+  gi.SetValue(5, (int32_t)bufC1.Get<float>().GetSize());
+  gi.SetValue(6, bufC1.Get<float>().GetPosition());
+  (void)a; (void)b;
 }
 '''
 CUBE_L0C_STORE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_l0c_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
@@ -730,7 +760,7 @@ CUBE_MM_BODY = '''  TPipe pipe;
   LoadData(l0b, l1b, ld);
 %s  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
-%s  DataCopy(gc, l0c, CO12Dst());
+%s  DataCopy(gc, l0c, %s);
 '''
 # the three points where the pipes must meet: L1 filled (MTE2) before L1 is read (MTE1), L0A/L0B filled
 # before the Mmad reads them, L0C written before the fixpipe drains it
@@ -738,20 +768,24 @@ SYNC_L1 = "  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_
 SYNC_L0 = "  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);\n"
 SYNC_C  = "  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);\n"
 
-def _mm(name:str, *flags:str) -> str:
+def _mm(name:str, flags:tuple[str, str, str], dst:str) -> str:
   head = f'extern "C" __global__ [aicore] void {name}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{\n'
-  return CUBE_HEAD + head + CUBE_MM_BODY % flags + "}\n"
-CUBE_MM = _mm("cube_mm16", "", "", "")
-CUBE_MM_SYNC = _mm("cube_mm16s", SYNC_L1, SYNC_L0, SYNC_C)
+  return CUBE_HEAD + head + CUBE_MM_BODY % (*flags, dst) + "}\n"
+CUBE_MM = _mm("cube_mm16", ("", "", ""), "CO12Dst()")
+CUBE_MM_SYNC = _mm("cube_mm16s", (SYNC_L1, SYNC_L0, SYNC_C), "CO12Dst()")
+CUBE_MM_NZ0 = _mm("cube_mm16n", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 
 def cube() -> int:
-  """The cube ladder: does an AIC body run, does TPipe survive on AIC, is the L0C->GM copy alive, does Mmad
-  compute -- and does it need the flag pairs the AscendC TBuf path leaves out.
+  """The cube ladder: does an AIC body run, what offsets does TPipe hand out, is the L0C->GM fixpipe alive,
+  does Mmad compute, and does it need the flag pairs the AscendC TBuf path leaves out.
 
   All ones in, 16 out per element: the value only comes out right if Mmad ran, and it does not depend on
   the fractal layout, so a wrong answer here is not a layout error. The magic has to be CUBE -- an AIC
-  kernel registered as AARF is dispatched to the vector core. See ARCHS.md for why TPipe is expected to
-  work on this branch at all.
+  kernel registered as AARF is dispatched to the vector core, which fails with 507015 or 507035.
+
+  The output buffer is prefilled with a sentinel instead of zeros, and `touched` counts how many of the 256
+  floats differ from it: a rung that wrote nothing and a rung that wrote zeros both read back 0 if the
+  buffer starts at zero, and that is the difference between "the fixpipe is dead" and "L0C was empty".
   """
   import ctypes
   import numpy as np
@@ -762,16 +796,20 @@ def cube() -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # for the symbol name out of the source; the module level one is aliased as _re elsewhere
   dev = Device["ASCEND"]
-  cases = [("store", CUBE_STORE, 123.0), ("tpipe", CUBE_TPIPE, 123.0), ("l0c_store", CUBE_L0C_STORE, 7.0),
-           ("mm_sync", CUBE_MM_SYNC, 16.0), ("mm", CUBE_MM, 16.0)]
+  SENTINEL = 5.0
+  # name, source, expected first element (None for a rung that only reports), must the whole buffer be written
+  cases = [("store", CUBE_STORE, 123.0, False), ("tpipe", CUBE_TPIPE, 123.0, False), ("regs", CUBE_REGS, None, False),
+           ("l0c_store", CUBE_L0C_STORE, 7.0, True), ("mm_sync", CUBE_MM_SYNC, 16.0, True),
+           ("mm_nz0", CUBE_MM_NZ0, 16.0, True), ("mm", CUBE_MM, 16.0, True)]
   if getattr(dev, "mock", False):
-    for name, src, _ in cases: CCECompiler(dev.arch, ascendc=True).compile(src)
+    for name, src, _, _ in cases: CCECompiler(dev.arch, ascendc=True).compile(src)
     print(f"CUBE {dev.arch}: {len(cases)} kernels compiled, nothing executed (A_MOCK)")
     return 0
   a = np.ascontiguousarray(np.ones((16, 16), np.float16))
   b = np.ascontiguousarray(np.ones((16, 16), np.float16))
+  want_buf = np.full(256, SENTINEL, np.float32)
   bad = 0
-  for name, src, want in cases:
+  for name, src, want, full in cases:
     bufs = []
     try:
       lib = CCECompiler(dev.arch, ascendc=True).compile(src)
@@ -783,7 +821,7 @@ def cube() -> int:
       # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
       dev.allocator._copyin(int(bufs[0].buf), memoryview(a))
       dev.allocator._copyin(int(bufs[1].buf), memoryview(b))
-      dev.allocator._copyin(int(bufs[2].buf), memoryview(np.zeros(256, np.float32)))
+      dev.allocator._copyin(int(bufs[2].buf), memoryview(want_buf))
       # hand-rolled registration: this kernel is AIC, so the magic is CUBE
       hbuf = ctypes.create_string_buffer(lib, len(lib))
       handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
@@ -799,19 +837,27 @@ def cube() -> int:
       ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
              ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
       ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-      out = np.zeros(256, np.float32)
+      out = np.full(256, SENTINEL, np.float32)
       dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
-      ok = abs(float(out[0]) - want) < 1e-3
+      touched = int(np.count_nonzero(out != SENTINEL))
+      if want is None:
+        # the regs rung: A1, B1, A2, B2, CO1 offsets and the CO1 element count
+        ri = out.view(np.int32)
+        print(f"  {name:9s} INFO  addr A1={ri[0]} B1={ri[1]} A2={ri[2]} B2={ri[3]} CO1={ri[4]}, "
+              f"CO1 size={ri[5]} pos={ri[6]}")
+        continue
+      ok = abs(float(out[0]) - want) < 1e-3 and (touched == 256 or not full)
       bad += 0 if ok else 1
-      nz = int(np.count_nonzero(out))
-      print(f"  {name:9s} {'OK   ' if ok else 'WRONG'} got[0]={out[0]:.3f} want {want:.3f}, {nz}/256 non-zero")
+      print(f"  {name:9s} {'OK   ' if ok else 'WRONG'} got[0]={out[0]:.3f} want {want:.3f}, "
+            f"{touched}/256 written")
     except Exception as e:
       print(f"  {name:9s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:130]}"); bad += 1
     finally:
       for x in bufs:
         try: ops.rt("rtFree", ctypes.c_void_p(x.buf))
         except Exception: pass
-  print(f"\n{len(cases)} cube steps, {len(cases)-bad} ok, {bad} failed")
+  graded = len([c for c in cases if c[2] is not None])
+  print(f"\n{len(cases)} cube steps, {graded-bad} ok, {bad} failed")
   return 1 if bad else 0
 
 def record_calls(fn) -> list[tuple]:
