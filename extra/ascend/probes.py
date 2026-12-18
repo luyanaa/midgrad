@@ -303,7 +303,7 @@ def probe_p6() -> None:
   from tinygrad.renderer.cce import CCEAscendCRenderer, CCERenderer
 
   # tier assignment is measured, and the AscendC set lines up with the impl dirs the toolkit ships
-  for name, tier in (("dav-m300", "ascendc"), ("dav-m310", "ascendc"), ("dav-c310", "no-kernel-api"),
+  for name, tier in (("dav-m300", "micro"), ("dav-m310", "micro"), ("dav-c310", "no-kernel-api"),
                      ("dav-t300", "no-kernel-api"), ("dav-l300", "no-kernel-api"), ("dav-c100", "classic")):
     record(f"{name} tier", cce_arch.arch(name).tier == tier, cce_arch.arch(name).tier)
   from tinygrad.renderer.cce import ascendc_includes
@@ -311,13 +311,15 @@ def probe_p6() -> None:
   impl = sorted(p.name for p in impl_dir.glob("dav_*"))
   record("toolkit ships a per-arch AscendC impl dir", impl == ["dav_c100", "dav_c220", "dav_m200", "dav_m300", "dav_m310"], ", ".join(impl))
 
-  # m300/m310 only have AscendC; the classic emitter must refuse them rather than emit dead code
+  # m300/m310 take the raw emitter, but in the micro form: the pointer-level *Impl entry points, because
+  # ccec rejects the memory-based intrinsics there (measured: "no matching function for call to vmuls")
   for name in ("dav-m300", "dav-m310"):
     try:
-      CCERenderer(target=_Target(cce_arch.arch(name).name))
-      record(f"raw emitter refuses {name}", False)
+      r = CCERenderer(target=_Target(cce_arch.arch(name).name))
+      record(f"raw emitter takes {name} in the micro form", r.arch_info.tier == "micro" and r.compiler.ascendc,
+             f"tier={r.arch_info.tier} ascendc_includes={r.compiler.ascendc}")
     except Exception as e:
-      record(f"raw emitter refuses {name}", "AscendC" in str(e), str(e).splitlines()[0][:110])
+      record(f"raw emitter takes {name} in the micro form", False, str(e).splitlines()[0][:110])
     try:
       r = CCEAscendCRenderer(target=_Target(cce_arch.arch(name).name))
       record(f"AscendC emitter accepts {name}", r.compiler.ascendc, r.arch_info.name)
@@ -333,10 +335,10 @@ def probe_p6() -> None:
 
   def one(name: str) -> str: return run([sys.executable, str(HERE/"probes.py"), "arch", name]).stdout
 
-  # end to end: the AscendC tier compiles a real tinygrad graph, through the AscendC emitter
+  # end to end: the micro tier compiles a real tinygrad graph, through the raw emitter's micro form
   for name in ("dav-m300", "dav-m310"):
     out = one(name)
-    record(f"AscendC graph on {name}", "INT OK" in out and "emit=ascendc" in out and "FP OK" in out, out.replace(chr(10), " | ")[:150])
+    record(f"micro graph on {name}", "INT OK" in out and "emit=raw" in out and "FP OK" in out, out.replace(chr(10), " | ")[:150])
 
   # and the classic archs keep using the raw intrinsics unless AscendC is asked for explicitly
   out = one("dav-c100")
@@ -394,7 +396,8 @@ def probe_p8() -> None:
 # (arch, emitter, a whole-tile call the source must contain, a per-tile broadcast the fill must use)
 P7_ARCHS = [("dav-m100", "raw", "vmuls(ub", "1065353216"), ("dav-c100", "raw", "vmuls(ub", "1065353216"),
              ("dav-c220-vec", "raw", "vmuls(ub", "1065353216"), ("dav-m200-vec", "raw", "vmuls(ub", "1065353216"),
-             ("dav-m300", "ascendc", "Muls(d", "Duplicate(d"), ("dav-m310", "ascendc", "Muls(d", "Duplicate(d")]
+             ("dav-m300", "micro", "MulsImpl<float>(ub", "DuplicateImpl<float>(ub"),
+             ("dav-m310", "micro", "MulsImpl<float>(ub", "DuplicateImpl<float>(ub")]
 
 # One kernel per realize() call on purpose: a graph with two kernels gets compiled in a worker process whose
 # DEBUG output can be lost before exit, which made this probe flaky (verified: same command, 6 runs, 4/6 saw
@@ -437,9 +440,11 @@ def probe_p7() -> None:
       if (call in src and fill in fsrc) or attempt == 2: break
     record(f"{name} emits whole-tile {emit} calls", call in src and fill in fsrc,
            f"{call}={'y' if call in src else 'n'} fill={fill in fsrc} bytes={len(src)} attempt={attempt}")
-  # the classic tier keeps the raw intrinsics; the third-gen tier can only speak AscendC
+  # the micro tier keeps the raw DMA (it works there) and replaces only the vector math
   src = p7_source("dav-m300", "add")
-  record("AscendC tier has no raw intrinsics left", "vmuls(" not in src and "copy_gm_to_ubuf" not in src)
+  record("micro tier keeps the raw DMA and drops the memory-based math",
+         "copy_gm_to_ubuf" in src and "vmuls(" not in src
+         and ("AddImpl<float>(ub" in src or "MulsImpl<float>(ub" in src))  # a+a normalises to a*2
   src = p7_source("dav-m100", "add")
   record("raw tier has no AscendC left", "kernel_operator" not in src and "DataCopy" not in src)
   # the same plan, forced through AscendC on a classic arch: the tile model must not depend on the emitter

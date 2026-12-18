@@ -103,7 +103,8 @@ class CCERenderer(CStyleLanguage):
     # is that one block == one vector core, and that a grid above the core count only costs waves
     # (AscendProgram.warn_grid says so once).
     self.local_max = (LANES, 1, 1)
-    self.compiler = CCECompiler(self.arch_info.name)
+    # a micro core's kernel includes kernel_operator.h for the *Impl entry points, so it needs the roots
+    self.compiler = CCECompiler(self.arch_info.name, ascendc=(self.arch_info.tier == "micro"))
 
   def _gate(self) -> None:
     """Refuse the arch if this emitter can not target it. Each emitter overrides this."""
@@ -122,6 +123,13 @@ class CCERenderer(CStyleLanguage):
     # intrinsic at all (dav-310r6 / dav-s200 carry different signatures) keeps the per-lane body
     # instead of getting code this emitter would be guessing at.
     kind = "half" if plan.dtype == dtypes.float16 else "float" if dtypes.is_float(plan.dtype) else "int"
+    # a micro core's ISA row says "no" to the *memory* intrinsics on purpose (vadd nnn); what it has is the
+    # pointer-level form, so gate on the mapping tables instead of the ISA row
+    if self.arch_info.tier == "micro":
+      for st in plan.steps:
+        if not (st.arity == "s" and st.ascendc in MICRO_SCALAR or st.arity == "b" and st.ascendc in MICRO_BINARY):
+          return None
+      return plan
     for st in plan.steps:
       if self.arch_info.has(st.raw, kind) is not True: return None
     return plan
@@ -174,7 +182,9 @@ class CCERenderer(CStyleLanguage):
     blk, params, defines, ubslot = self.arch_info.ub_block, [], [], {}
     tile = plan is not None          # the vector path keeps only this aicore's slice in UB
     glob = [b for b in bufs if b[1][0].addrspace != AddrSpace.ALU]
-    chunk, nchunks, banks = self._tiling(plan, len(glob)) if tile else (0, 1, 1)
+    micro = tile and self.arch_info.tier == "micro"
+    # a micro tile is one call per statement with repeats, so there is nothing to ping-pong or to split
+    chunk, nchunks, banks = (plan.per_block, 1, 1) if micro else (self._tiling(plan, len(glob)) if tile else (0, 1, 1))
     ub_off, ub, ubname_i = 0, 0, []
     for i,(name,(u,mutable)) in enumerate(bufs):
       if u.addrspace == AddrSpace.ALU:  # a scalar kernel argument, passed by value
@@ -190,7 +200,7 @@ class CCERenderer(CStyleLanguage):
       ub_off += ulen
       ub += ulen
     if tile:
-      tsz = round_up(plan.dtype.itemsize * plan.lanes, blk)
+      tsz = round_up(plan.dtype.itemsize * (plan.per_block if micro else plan.lanes), blk)
       for t in range(plan.ntemps):
         defines.append(f"#define t{t} ((__ubuf__ {self._render_dtype(plan.dtype, 1, AddrSpace.REG, override_ptr=True)}){ub_off})")
         ub_off += tsz
@@ -233,11 +243,13 @@ class CCERenderer(CStyleLanguage):
       inner = [*("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, hd), nb, blk)
                  for i,u in ins),
                *("  " + x for x in sync_in), "",
-               *vec_body_raw(self, plan, ubslot, chunk), "",
+               *(vec_body_micro(plan, {k: v[0] for k, v in ubslot.items()}, chunk) if micro
+                 else vec_body_raw(self, plan, ubslot, chunk)), "",
                *("  " + x for x in sync_out),
                *("  " + dma_copy("ubuf_to_gm", gmptr(i, hd), ubptr(u.arg.slot, ""), nb, blk)
                  for i,u in outs)]
-      text = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
+      pre = ['#include "kernel_operator.h"', "using namespace AscendC;", ""] if micro else []
+      text = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
               f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }", "}"]
       return "\n".join((prefix or []) + text)
 
@@ -273,6 +285,44 @@ class CCERenderer(CStyleLanguage):
             # the core carries two set events into whatever runs next
             "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);", "}"]
     return "\n".join((prefix or []) + text)
+
+# dav-m300 / dav-m310 drive the vector unit through registers and a predicate, and their memory-based
+# intrinsics (vmuls(dst, src, s, rep, ...)) do not exist: ccec rejects them. The pointer-level entry points
+# below are what the AscendC tensor API calls itself (basic_api/impl/dav_m300/*), and they take raw
+# `__ubuf__` pointers -- so the same tile plan drives them with no TPipe, no LocalTensor and no UB allocator.
+MICRO_REPEAT_BYTES = 128          # one repeat is 4 blocks of 32B, measured on a 310B1
+MICRO_T = {dtypes.float32: "float", dtypes.float16: "half", dtypes.int32: "int32_t"}
+MICRO_SCALAR = {"Adds": "AddsImpl", "Muls": "MulsImpl"}
+MICRO_BINARY = {"Add": "AddImpl", "Sub": "SubImpl", "Mul": "MulImpl", "Max": "MaxImpl"}
+
+def vec_body_micro(plan:"cce_vec.VecPlan", names:dict[int, str], chunk:int|None=None) -> list[str]:
+  """One call per statement over the whole chunk, in the vendor's pointer-level form.
+
+  The repeat count is bytes/128, so a 512B fp32 tile is 4 repeats and a 256B fp16 tile is 2 -- the same
+  instruction covers a different number of elements per dtype, which is why this is computed from bytes.
+  """
+  chunk = chunk or plan.per_block
+  nbytes = plan.dtype.itemsize * chunk
+  if nbytes % MICRO_REPEAT_BYTES:
+    raise cce_vec._Bail(f"a {nbytes}B tile is not a whole number of {MICRO_REPEAT_BYTES}B repeats")
+  reps, stride, t = nbytes // MICRO_REPEAT_BYTES, MICRO_REPEAT_BYTES // 32, MICRO_T[plan.dtype]
+  def ptr(slot:str) -> str: return names[int(slot[2:])] if slot.startswith("ub") else f"t{slot[1:]}"
+  out = ["  uint64_t vmask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+         f"  UnaryRepeatParams urp; urp.srcRepStride = {stride}; urp.dstRepStride = {stride};",
+         f"  BinaryRepeatParams brp; brp.src0RepStride = {stride}; brp.src1RepStride = {stride}; brp.dstRepStride = {stride};"]
+  if plan.fill is not None:
+    out.append(f"  DuplicateImpl<{t}>({ptr(plan.out)}, ({t})({plan.fill}), vmask, {reps}, 1, {stride});")
+    return out
+  for st in plan.steps:
+    d, srcs = ptr(st.dst), [ptr(x) for x in st.srcs]
+    if st.arity == "s":
+      if (fn:=MICRO_SCALAR.get(st.ascendc)) is None: raise cce_vec._Bail(f"no pointer-level {st.ascendc} here")
+      out.append(f"  {fn}<{t}>({d}, {srcs[0]}, ({t})({st.scalar}), vmask, {reps}, urp);")
+    elif st.arity == "b":
+      if (fn:=MICRO_BINARY.get(st.ascendc)) is None: raise cce_vec._Bail(f"no pointer-level {st.ascendc} here")
+      out.append(f"  {fn}<{t}>({d}, {srcs[0]}, {srcs[1]}, vmask, {reps}, brp);")
+    else: raise cce_vec._Bail(f"unary {st.ascendc} has no pointer-level form yet")
+  return out
 
 def _slot(u:UOp) -> int: return u.arg.slot
 
