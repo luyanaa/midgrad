@@ -8,7 +8,7 @@ Nothing here needs an Ascend card: the probes are compile, link and ELF inspecti
   python extra/ascend/probes.py p2 p4      # a subset
 """
 from __future__ import annotations
-import ctypes, os, pathlib, shutil, struct, subprocess, sys, tempfile, textwrap
+import ctypes, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, textwrap
 
 os.environ.setdefault("CCACHE", "0")     # keep the probes honest: no cached kernel binaries
 os.environ.setdefault("CACHELEVEL", "0")  # ... and no cached kernels from tinygrad's own cache either
@@ -441,10 +441,78 @@ def cce_arch_tier(name: str) -> str:
   known = [a.has(op) for op in ("vadd", "vmul", "vmuls")]
   return f"tier={a.tier} known={known}"
 
+# ---------------------------------------------------------------- tiling
+
+def p9_kernels(text: str) -> list[str]:
+  """Pull the kernel sources out of a DEBUG=4 run: they start at a #define / #include and end at `}`."""
+  blocks, cur = [], None
+  for ln in text.splitlines():
+    if ln.startswith(("CCEC ", "*** ")):
+      if cur: blocks.append("\n".join(cur)); cur = None
+      continue
+    if cur is None:
+      if ln.startswith(("#define ", '#include "kernel_operator.h"')): cur = [ln]
+    elif ln.rstrip() == "}":
+      cur.append(ln); blocks.append("\n".join(cur)); cur = None
+    else: cur.append(ln)
+  return blocks
+
+def p9_compile(src: str, arch: str) -> tuple[bool, str]:
+  """Push one captured kernel through ccec for real: a tiling loop is only worth anything if it builds."""
+  from tinygrad.renderer.cce import ascendc_includes
+  inc = ascendc_includes() if "kernel_operator" in src else []
+  with tempfile.TemporaryDirectory() as d:
+    f = pathlib.Path(d) / "k.cce"
+    f.write_text(src)
+    r = run([str(CCEC), f"--cce-aicore-arch={arch}", "-x", "cce", "-std=c++17", "-O2", "-c", *inc, str(f),
+             "-o", str(pathlib.Path(d) / "k.o")])
+    return r.returncode == 0, (r.stderr or "")[:300]
+
+def p9_plan(text: str) -> tuple[int, int, int, str] | None:
+  """(chunk, chunks, per_block, source) for the element-wise kernel in a DEBUG dump."""
+  for src in p9_kernels(text):
+    chunk = sorted({int(m) for m in re.findall(r"c\*(\d+)", src)})
+    loop = re.search(r"for \(int c = 0; c < (\d+); \+\+c\)", src)
+    per_block = sorted({int(m) for m in re.findall(r"(?:get_block_idx|GetBlockIdx)\(\)\*(\d+)", src)})
+    if loop and len(chunk) == 1 and per_block: return chunk[0], int(loop.group(1)), per_block[0], src
+  return None
+
+def probe_p9() -> None:
+  print("\nP9 -- UB tiling (a tile larger than UB becomes a loop, not a build error)")
+  # A_UB_SIZE shrinks UB for any arch, so the split can be exercised without a card and without needing a
+  # tensor big enough to overflow 192KB.
+  for arch, emit, env in (("dav-m100", "raw", {}), ("dav-c100", "ascendc", {"A_ASCENDC": "1"})):
+    plan = p9_plan(p7_source(arch, "mul", A_UB_SIZE="768", **env))
+    if plan is None:
+      record(f"{arch} ({emit}) tiles a 768B UB", False, "no chunk loop emitted")
+      continue
+    chunk, chunks, per_block, src = plan
+    built, err = p9_compile(src, arch)
+    record(f"{arch} ({emit}) tiles a 768B UB", chunks * chunk == per_block and built,
+           f"chunk={chunk} x {chunks} chunks = {per_block}" + ("" if built else f" BUILD FAIL {err}"))
+
+  # the chunk has to divide the block's slice exactly, or the last pass would run past the end
+  plan = p9_plan(p7_source("dav-m100", "mul", A_UB_SIZE="640"))
+  record("the chunk divides the block slice", plan is not None and plan[2] % plan[0] == 0,
+         f"{plan[2]} % {plan[0]} == 0" if plan else "no tiling")
+
+  # a big UB means no loop at all; an unknown UB (dav-m100 without A_UB_SIZE) must not invent a split
+  record("plenty of UB emits no chunk loop", p9_plan(p7_source("dav-c100", "mul", A_ASCENDC="1")) is None)
+  record("unknown UB does not invent a split", p9_plan(p7_source("dav-m100", "mul")) is None)
+
+  # the fill kernel tiles too: its broadcast has to cover exactly one chunk, not the whole tile
+  fill = [k for k in p9_kernels(p7_source("dav-m100", "fill", A_UB_SIZE="300")) if "unsigned int" in k]
+  c = re.search(r"c\*(\d+)", fill[0]) if fill else None
+  b = re.search(r"lid < (\d+); \+\+lid\)[^\n]*unsigned int", fill[0]) if fill else None
+  n = re.search(r"for \(int c = 0; c < (\d+); \+\+c\)", fill[0]) if fill else None
+  record("fill broadcasts one chunk, not the tile",
+         bool(c and b and n) and b.group(1) == c.group(1) and int(n.group(1)) * int(c.group(1)) == 128,
+         f"broadcast={b.group(1) if b else '-'} chunk={c.group(1) if c else '-'} chunks={n.group(1) if n else '-'}")
+
 # ---------------------------------------------------------------- main
 
 PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
-          "p7": probe_p7, "p8": probe_p8}
+          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9}
 
 def main() -> int:
   if len(sys.argv) > 2 and sys.argv[1] == "arch": probe_arch_one(sys.argv[2]); return 0
