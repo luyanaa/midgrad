@@ -401,3 +401,32 @@ MLP 的 loss 和 4 个梯度也是同一批撞名，所以一起错。
 同一批还收紧了一处**测量自身的问题**：`model` 的容差原来固定 `atol=2e-2`，导致 MLP 的 `w1`
 在"全 0 梯度"下也显示 OK（`max_abs_err=0.0184`）。现在 `atol` 随该张量自身的幅值缩放，
 全 0 不可能蒙过去。
+
+## 第一期结论（`1637a2cd1` 之后，真 310B1 实测）
+
+```
+sum_all  OK  4.77e-07     mean_all OK  3.73e-09     matmul OK  2.98e-08
+bias     OK  0            relu     OK  0            mse    OK  1.86e-08
+mlp 1051 ms, 14 launches
+  loss OK  0        w1 OK  1.86e-09     b1 OK  7.45e-09
+  w2   OK  1.86e-09 b2 OK  0
+0 wrong
+```
+
+一个两层 MLP 的**前向 + 反向**在这张卡上数值精确（误差 ~1e-9，fp32），`max_abs_err` 全为 0 或
+机器精度量级。至此第一期能说清的三件事：
+
+1. **逐元素、拷贝、归约、matmul、反向**都能出码并在 310B1 上算对（13 个 case + 7 级 `model` 阶梯）。
+2. 这条路上修的六个真 bug 全部在**我们自己的代码或对这颗核的错误假设**里，没有一个是"驱动不配合"：
+   `elf64-hiipu`、`TPipe` 在 AIV-only 下必挂、UB 越界/临时槽、只写 buffer 也做 GM→UB、
+   `__ubuf__` 数组、跨 lane 归约、内核符号撞名。
+3. **性能还不是问题，但已经是下一个问题**：这个 MLP 要 1.05 秒。matmul 与反向走的是 per-lane
+   标量路径（整块 DMA 进一个核的 UB + 每个输出一条标量循环），单核 14GB/s 的向量路径完全没参与。
+
+下一步按这个顺序（`model` 现在会打印 per-kernel 耗时，谁慢会自己报名字）：
+
+| 顺序 | 做什么 | 依据 |
+|---|---|---|
+| 1 | 把归约/矩阵乘的标量体换成向量体 | 1.05s 全在标量循环里；向量路径实测 14GB/s 且已精确 |
+| 2 | Cube（`mad`/`load_cbuf_to_ca`/`copy_matrix_cc_to_ubuf`）接 `Ops.WMMA` | 唯一能真正提升 matmul 的东西 |
+| 3 | host dispatch 2.4ms/realize | 小张量时的固定成本；tinygrad 级，不是后端 |

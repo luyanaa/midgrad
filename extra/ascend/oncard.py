@@ -799,7 +799,7 @@ def model() -> int:
     loss.backward()
     grads = [tw1.grad, tb1.grad, tw2.grad, tb2.grad]
     try:
-      Tensor.realize(loss, *grads)
+      calls = record_calls(lambda: Tensor.realize(loss, *grads))
     except Exception as e:
       print(f"  mlp         FAIL  {type(e).__name__}: {str(e).splitlines()[0][:110]}")
       return 1
@@ -810,6 +810,19 @@ def model() -> int:
     print(f"  mlp         {ms:.1f} ms, {len(dev.launches)} launches")
     for name, t in {"loss": loss, "w1": grads[0], "b1": grads[1], "w2": grads[2], "b2": grads[3]}.items():
       chk(name, t.numpy(), ref[name])
+    # and where that time goes: replay each recorded launch on its own, twice round, so a slow kernel names
+    # itself instead of hiding inside a total. `lch` in `sweep` is the same trick for one kernel.
+    if calls:
+      rows = []
+      for prog, args, gs in calls:
+        t0 = time.perf_counter()
+        for _ in range(2): prog(*args, global_size=gs)
+        dev.synchronize()
+        rows.append(((time.perf_counter() - t0) / 2 * 1e3, prog.name, gs))
+      total = sum(t for t, _, _ in rows)
+      print(f"  per kernel, {len(rows)} of them, {total:.1f} ms replayed:")
+      for t, name, gs in sorted(rows, reverse=True)[:8]:
+        print(f"    {t:8.2f} ms  {name:14s} grid {gs}")
     print(f"\n{bad} wrong (fp32, rtol/atol 2e-2)")
     return 1 if bad else 0
 
