@@ -206,6 +206,20 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
             "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
           "one vector op (Duplicate over 128 floats) -- the body of tinygrad's fill kernel", None),
+  "impl_mul": (BARE_MICRO.format(fn="bare_impl_mul", body="\n  ".join([
+            "using namespace AscendC;",
+            "__ubuf__ float* src = (__ubuf__ float*)0;",
+            "__ubuf__ float* dst = (__ubuf__ float*)512;",
+            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+            "UnaryRepeatParams rp;",
+            "MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)2, rp);",
+            "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
+          "the vendor's own pointer loop (MulsImpl) instead of hand-written vsldb/vmuls/vsstb", 1),
   "micro_mul": (BARE_MICRO.format(fn="bare_micro_mul", body="\n  ".join([
             "__ubuf__ float* src = (__ubuf__ float*)0;",
             "__ubuf__ float* dst = (__ubuf__ float*)512;",
@@ -217,12 +231,11 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  vector_bool preg;",
             "  preg = movp_b32();",
             "  uint32_t stride = (1u << 16);",
-            "  vsldb(v0, src, stride, preg);",
-            "  vmuls(v1, v0, (float)3.0, preg, MODE_ZEROING);",
-            "  vsstb(v1, dst, stride, preg);",
-            "  vsldb(v0, src + 64, stride, preg);",
-            "  vmuls(v1, v0, (float)3.0, preg, MODE_ZEROING);",
-            "  vsstb(v1, dst + 64, stride, preg);",
+            "  for (uint16_t i = 0; i < 4; ++i) {",  # a __VEC_SCOPE__ loop counter must be uint16_t
+            "    vsldb(v0, src + i*32, stride, preg);",
+            "    vmuls(v1, v0, (float)3.0, preg, MODE_ZEROING);",
+            "    vsstb(v1, dst + i*32, stride, preg);",
+            "  }",
             "}",
             "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
@@ -231,7 +244,7 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
 }
 
 # cases whose output can be checked here: the kernel reads p0 and writes p1
-BARE_CHECK:dict[str, float] = {"micro_mul": 3.0}
+BARE_CHECK:dict[str, float] = {"micro_mul": 3.0, "impl_mul": 3.0}
 
 def bare(only:list[str]|None=None) -> int:
   """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
