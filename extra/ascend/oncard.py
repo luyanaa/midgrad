@@ -177,10 +177,14 @@ def bare(only:list[str]|None=None) -> int:
     src, nparams, why = BARE[name]
     try: lib = CCECompiler(dev.arch, ascendc="kernel_operator" in src).compile(src)
     except Exception as e:
-      print(f"  {name:9s} COMPILE-FAIL {type(e).__name__}: {str(e).splitlines()[0][:150]}"); bad += 1; continue
+      err = [l for l in str(e).splitlines() if "error" in l.lower()][:3] or [str(e).splitlines()[0]]
+      print(f"  {name:9s} COMPILE-FAIL {err[0][:150]}")
+      for l in err[1:]: print(f"              {l[:150]}")
+      bad += 1; continue
     stores = [dev.allocator._alloc(512, BufferSpec()) for _ in range(nparams)]
     try:
-      stub = dev.register_kernel(name, lib)
+      # rtFunctionRegister looks the symbol up inside the ELF, so the name has to be the C one
+      stub = dev.register_kernel(f"bare_{name}", lib)
       args = b"".join(int(st.buf).to_bytes(8, "little") for st in stores[:nparams])
       cbuf = ctypes.create_string_buffer(args, len(args))
       ops.rt("rtKernelLaunch", ctypes.c_void_p(stub), ctypes.c_uint32(8), ctypes.cast(cbuf, ctypes.c_void_p),
@@ -311,21 +315,24 @@ def subcommand(argv:list[str]) -> tuple[str, list[str]]:
 
 def main() -> int:
   argv = sys.argv[1:]
-  cmd, rest = subcommand(argv)
-  if cmd == "case": return child(rest[0])
-  if cmd == "sweep": return sweep()
-  if cmd == "whoami": return whoami()
-  if cmd == "bare": return bare(rest or None)
+  # --arch and --mock take effect for the whole process, subcommands included: `bare` used to compile for
+  # the default dav-m100 while the card is a dav-m300, and the ELF then failed to register
   arch = next((a.split("=", 1)[1] for a in argv if a.startswith("--arch=")), None)
   only = next((a.split("=", 1)[1].split(",") for a in argv if a.startswith("--only=")), None)
   if "--arch" in argv: arch = argv[argv.index("--arch") + 1]
   if "--only" in argv: only = argv[argv.index("--only") + 1].split(",")
   mock = "--mock" in argv or os.environ.get("A_MOCK") == "1"
+  if arch: os.environ["A_ARCH"] = arch
+  if mock: os.environ["A_MOCK"] = "1"
+
+  cmd, rest = subcommand(argv)
+  if cmd == "case": return child(rest[0])
+  if cmd == "sweep": return sweep()
+  if cmd == "whoami": return whoami()
+  if cmd == "bare": return bare(rest or None)
 
   names = [n for n in CASES if only is None or n in only]
   env = dict(os.environ, CCACHE="0", CACHELEVEL="0")
-  if arch: env["A_ARCH"] = arch
-  if mock: env["A_MOCK"] = "1"
 
   print(f"arch={arch or env.get('A_ARCH', 'dav-m100 (default)')} mock={mock} cases={len(names)}")
   results = {}

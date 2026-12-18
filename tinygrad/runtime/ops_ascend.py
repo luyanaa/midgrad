@@ -75,6 +75,7 @@ def runtime_lib() -> ctypes.CDLL:
 # the runtime's own names for the codes we are likely to meet (rt_error_codes.h), so a failure says
 # "the vector core faulted" instead of 507035
 RT_ERRORS = {
+  507000: "runtime internal error", 507001: "ts internal error", 507002: "stream task full",
   507015: "aicore exception", 507016: "aicore trap exception", 507017: "aicpu timeout",
   507018: "aicpu exception", 507024: "kernel unregistering", 507027: "kernel lookup failed",
   507028: "kernel registered twice", 507033: "device setup error", 507034: "vector core timeout",
