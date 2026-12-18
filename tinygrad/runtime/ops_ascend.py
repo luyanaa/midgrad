@@ -1,5 +1,6 @@
 from __future__ import annotations
-import ctypes, functools, os, re, struct
+import ctypes
+import hashlib, functools, os, re, struct
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, HostAllocator, Program
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import getenv, prod, mv_address
@@ -199,7 +200,7 @@ class AscendDevice(Compiled):
     self.mock = flag("A_MOCK")
     self.launches:list[tuple[str, int, int]] = []  # (kernel, blocks, elf bytes), only filled in mock
     self.warned:set[str] = set()                   # one-shot diagnostics, so a hot loop does not spam
-    self.binaries:dict[str, int] = {}
+    self.binaries:dict[tuple[str, str], int] = {}
     self.stream = None
     self._keep:list = []
     # fail at open with one readable reason, instead of a "no renderer available" ExceptionGroup at
@@ -219,7 +220,16 @@ class AscendDevice(Compiled):
     super().__init__(device, AscendAllocator(self), AscendProgram, arch=arch)
 
   def register_kernel(self, name:str, lib:bytes) -> int:
-    if (stub:=self.binaries.get(name)) is not None: return stub
+    """The stub for one ELF, cached on the *binary*, not on the name.
+
+    tinygrad names a kernel after its shape pattern (`r_32_4`) and lets two different bodies share that
+    name -- it is safe there because the program cache keys on the source. Here the name is the symbol the
+    runtime looks up, so caching on it meant the second kernel silently launched the first one's code:
+    measured on a 310B1, `mean()` returned the sum, and an MLP's loss and gradients were wrong for the
+    same reason. The ELF bytes are the identity that matters.
+    """
+    key = (name, hashlib.sha256(lib).hexdigest()[:16])
+    if (stub:=self.binaries.get(key)) is not None: return stub
     buf = ctypes.create_string_buffer(lib, len(lib))
     magic = binary_magic(self.arch_info)
     if magic != RT_DEV_BINARY_MAGIC_ELF_AIVEC and "magic" not in self.warned:
@@ -230,10 +240,14 @@ class AscendDevice(Compiled):
     bin = rtDevBinary_t(magic=magic, version=0, data=ctypes.cast(buf, ctypes.c_void_p), length=len(lib))
     handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)  # a stable unique address per function
     info = ctypes.create_string_buffer(name.encode(), len(name)+1)       # kernelInfoExt, the runtime keeps the pointer
+    if any(k[0] == name for k in self.binaries) and "dupe" not in self.warned:
+      self.warned.add("dupe")
+      print(f"ASCEND: {name} is registered twice with different code -- tinygrad names kernels by shape, "
+            f"so this is expected; each ELF keeps its own stub")
     rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
     rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), name.encode(), ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
     self._keep += [buf, stubbuf, info, handle]
-    self.binaries[name] = stub = ctypes.cast(stubbuf, ctypes.c_void_p).value
+    self.binaries[key] = stub = ctypes.cast(stubbuf, ctypes.c_void_p).value
     return stub
 
   def grid_cap(self) -> int|None:

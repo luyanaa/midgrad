@@ -698,6 +698,24 @@ def probe_p11() -> None:
   # unrolling is gone: three variants of the multi-slice body failed on a 310B1 (two of them with the
   # *same* machine code and different wrong answers -- `bare unroll_mul_blocks` / `unroll_mul_guard`), while
   # the coalesced single pass is exact. So A_UNROLL is not a knob any more, and the renderer cannot slice.
+  # the stub cache must key on the ELF, not on the name: tinygrad names kernels by shape, so `sum()` and
+  # `mean()` over one tensor are both `r_32_4`, and a name-keyed cache launched the sum's code for the mean
+  # (measured on a 310B1: mean returned 4.6517 where 0.0363 was right)
+  import types
+  from tinygrad.runtime import ops_ascend as ops
+  from tinygrad.runtime.support import cce_arch
+  class _Fake: pass
+  fake = _Fake(); fake.binaries, fake._keep, fake.warned = {}, [], set()
+  fake.arch_info = cce_arch.arch("dav-m300")
+  saved_rt = ops.rt
+  ops.rt = lambda *a, **k: 0            # no driver here: this checks the cache key, not the register
+  try:
+    ops.AscendDevice.register_kernel(fake, "r_32_4", b"\x7fELF-one")
+    ops.AscendDevice.register_kernel(fake, "r_32_4", b"\x7fELF-two")
+  finally: ops.rt = saved_rt
+  stubs = list(fake.binaries.values())
+  record("the stub cache keys on the ELF, not the name", len(fake.binaries) == 2 and stubs[0] != stubs[1],
+         f"{len(fake.binaries)} entries for one name and two binaries")
   # a reduce must not be split across lanes here: `l` is a serial `for (int lid ...)`, so the shared-array
   # form that fix_group_for_reduce builds reads a slot before any lane writes it. Measured on a 310B1:
   # a whole-tensor `sum()` came back NaN, and the MLP's loss with it.

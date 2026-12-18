@@ -374,3 +374,30 @@ sum_all / mean_all / matmul / bias / relu / mse / mlp(fwd+bwd)
 ```
 
 每一项都和手写 numpy 比，报 `max_abs_err` 与首元素。第一个 WRONG 就是地板。
+
+## 第六个真 bug：内核符号按名字缓存，`sum` 和 `mean` 撞名
+
+第二次 `model` 的阶梯给出了一件很干净的事：`sum_all` / `matmul` / `bias` / `relu` / `mse` 全对，
+只有 `mean_all` 错，而且**错得正好是 sum 的值**（`want +0.0363, got +4.6517`，而 4.6517 正是 sum，
+0.0363 = 4.6517/128）。生成的代码是对的（`*(data0_1+0) = ((*(buf0+0))*0.0078125f);`），CPU 上也对。
+
+根因在内核名字：
+
+```
+p = a*a;  p.sum();  p.mean()   ->  kernel names: ['r_32_4', 'r_32_4']
+```
+
+tinygrad 用**形状模式**给内核起名，两个体不同的内核可以同名（它自己不怕，因为程序缓存按源码哈希）。
+但这个名字在这里是**运行期查符号的名字**，而 `AscendDevice.register_kernel` 是按名字缓存的：
+
+```python
+if (stub:=self.binaries.get(name)) is not None: return stub
+```
+
+于是 mean 的 ELF 从没注册过，launch 拿到的是 sum 的 stub ⇒ 卡上跑的是 sum 的代码。
+MLP 的 loss 和 4 个梯度也是同一批撞名，所以一起错。
+
+修法：缓存键换成 `(name, sha256(ELF))`，并在同名不同体时打一行提示（这是预期内的，不是错误）。
+同一批还收紧了一处**测量自身的问题**：`model` 的容差原来固定 `atol=2e-2`，导致 MLP 的 `w1`
+在"全 0 梯度"下也显示 OK（`max_abs_err=0.0184`）。现在 `atol` 随该张量自身的幅值缩放，
+全 0 不可能蒙过去。

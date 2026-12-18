@@ -750,7 +750,10 @@ def model() -> int:
     nonlocal bad
     g, w = np.asarray(got, np.float32), np.asarray(want, np.float32)
     err = float(np.max(np.abs(g - w))) if g.shape == w.shape else float("inf")
-    ok = g.shape == w.shape and np.allclose(g, w, rtol=2e-2, atol=2e-2)
+    # the tolerance scales with this tensor: a fixed atol let an all-zero gradient pass once (the MLP's w1
+    # "OK" with max_abs_err=0.0184 was a zero buffer under a 2e-2 atol)
+    atol = max(1e-6, 2e-2 * float(np.abs(w).max()))
+    ok = g.shape == w.shape and np.allclose(g, w, rtol=2e-2, atol=atol)
     bad += 0 if ok else 1
     print(f"  {name:11s} {'OK   ' if ok else 'WRONG'} max_abs_err={err:.3g}"
           f"   want {np.ravel(w)[0]:+.4f}, got {np.ravel(g)[0]:+.4f}" + ("" if g.shape == w.shape else f"  shape {g.shape} != {w.shape}"))
