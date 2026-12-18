@@ -613,7 +613,7 @@ def probe_p12() -> None:
   record("the subcommand is found after the flags", mod.subcommand(["--arch", "dav-m300", "bare", "nop"]) == ("bare", ["nop"]),
          str(mod.subcommand(["--arch", "dav-m300", "bare", "nop"])))
   for name in ("dma", "asc_copy"):
-    src_k, nparams, _ = mod.BARE[name]
+    src_k, nparams, *_rest = mod.BARE[name]
     ok, err = p9_compile(src_k, "dav-m300")
     record(f"the {name} bare kernel compiles for dav-m300", ok and nparams == 2, "" if ok else err[:120])
 

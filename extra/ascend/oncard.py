@@ -129,10 +129,10 @@ def run_case(name: str, np, Tensor, dtypes):
 BARE_GM = 'extern "C" __global__ [aicore] void {fn}(__gm__ float* p0, __gm__ float* p1) {{\n{body}\n}}\n'
 BARE_AS = ('#include "kernel_operator.h"\nusing namespace AscendC;\n\n'
            'extern "C" __global__ [aicore] void {fn}(GM_ADDR p0, GM_ADDR p1) {{\n{body}\n}}\n')
-BARE:dict[str, tuple[str, int, str]] = {
-  # name: (source, params, what it proves when it passes)
+BARE:dict[str, tuple[str, int, str, int|None]] = {
+  # name: (source, params, what it proves when it passes, blockDim or None for A_BLOCKS)
   "nop": (BARE_GM.format(fn="bare_nop", body="  (void)p0; (void)p1;"), 2,
-          "dispatch: register, launch, sync -- no instruction executed"),
+          "dispatch: register, launch, sync -- no instruction executed", None),
   "dma": (BARE_GM.format(fn="bare_dma", body="\n".join([
             "  __ubuf__ float* u = (__ubuf__ float*)0;",
             "  copy_gm_to_ubuf(u, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
@@ -141,7 +141,7 @@ BARE:dict[str, tuple[str, int, str]] = {
             "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
-          "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute"),
+          "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute", None),
   "asc_copy": (BARE_AS.format(fn="bare_asc_copy", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
@@ -151,7 +151,7 @@ BARE:dict[str, tuple[str, int, str]] = {
             "  SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);",
             "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
             "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
-          "the AscendC wrapper: TPipe/TBuf/GlobalTensor/DataCopy, still no vector op"),
+          "the AscendC wrapper: TPipe/TBuf/GlobalTensor/DataCopy, still no vector op", None),
   "asc_dup": (BARE_AS.format(fn="bare_asc_dup", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
@@ -159,7 +159,7 @@ BARE:dict[str, tuple[str, int, str]] = {
             "  Duplicate(u, (float)(1.0), 128);",
             "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
             "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
-          "one vector op (Duplicate over 128 floats) -- the body of tinygrad's fill kernel"),
+          "one vector op (Duplicate over 128 floats) -- the body of tinygrad's fill kernel", None),
 }
 
 def bare(only:list[str]|None=None) -> int:
@@ -169,12 +169,16 @@ def bare(only:list[str]|None=None) -> int:
   from tinygrad.device import BufferSpec
   from tinygrad.renderer.cce import CCECompiler
   from tinygrad.runtime import ops_ascend as ops
+  from tinygrad.runtime.ops_ascend import binary_magic
   dev = Device["ASCEND"]
-  print(f"BARE on {dev.arch} (blockDim=8, 128 floats per block, 512B)")
+  blocks_env = int(os.environ.get("A_BLOCKS", "8"))
+  print(f"BARE on {dev.arch}: magic 0x{binary_magic(dev.arch_info):08x} ({os.environ.get('A_MAGIC', 'aivec')}), "
+        f"blockDim {blocks_env} unless the case pins one")
   names = [n for n in BARE if only is None or n in only]
   bad = 0
   for name in names:
-    src, nparams, why = BARE[name]
+    src, nparams, why, own_blocks = BARE[name]
+    blocks = own_blocks or blocks_env
     try: lib = CCECompiler(dev.arch, ascendc="kernel_operator" in src).compile(src)
     except Exception as e:
       err = [l for l in str(e).splitlines() if "error" in l.lower()][:3] or [str(e).splitlines()[0]]
@@ -187,7 +191,7 @@ def bare(only:list[str]|None=None) -> int:
       stub = dev.register_kernel(f"bare_{name}", lib)
       args = b"".join(int(st.buf).to_bytes(8, "little") for st in stores[:nparams])
       cbuf = ctypes.create_string_buffer(args, len(args))
-      ops.rt("rtKernelLaunch", ctypes.c_void_p(stub), ctypes.c_uint32(8), ctypes.cast(cbuf, ctypes.c_void_p),
+      ops.rt("rtKernelLaunch", ctypes.c_void_p(stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p),
              ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
       ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
       print(f"  {name:9s} OK         {why}")
