@@ -912,6 +912,40 @@ CUBE_K32C = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32c(__gm__ 
   DataCopy(gc, l0c, CO12DstBlk());
 }
 '''
+# K=32 in ONE mad instead of two accumulating ones. Accumulation through this API is not reachable: initVal=true
+# clears C (so it cannot add), and initVal=false reads a C that is not what the previous mad wrote -- 1.00, -1.4e38
+# and 3.07 accumulations from the three flag combinations say the same thing. So the k dimension has to fit in a
+# single mad, which means two fractals in L0A/L0B and k=32 in the params.
+#
+# repeatTimes=2 with srcStride=0 and dstGap=0 is "two adjacent 512B fragments in L1, concatenated in L0", which is
+# exactly the layout the host-stacked k32b inputs already have.
+CUBE_K32D = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32d(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 1024);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 1024);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 1024);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 1024);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  DataCopy(l1a, ga, 512);              // both k fragments for A
+  DataCopy(l1b, gb, 512);              // and for B
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+  LoadData2DParams ld;
+  ld.startIndex = 0; ld.repeatTimes = 2; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);
+  ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+  MmadParams mp(16, 16, 32, 0, false, true);   // one mad over the whole k
+  Mmad(l0c, l0a, l0b, mp);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  DataCopy(gc, l0c, CO12DstBlk());
+}
+'''
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -949,7 +983,8 @@ CUBE_RUNGS = {
   "twice_tf":  (CUBE_MM_TWICE_TF, dict(mat="rand", times=2)),   # source=1 initVal=0
   "twice_tt":  (CUBE_MM_TWICE_TT, dict(mat="rand", times=2)),   # source=1 initVal=1
   "k32":       (CUBE_K32,       dict(mat="k32")),
-  "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # the same maths with the k slices laid out by the host
+  "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # two accumulating mads: accumulation is unreachable here
+  "k32d":      (CUBE_K32D,      dict(mat="k32b")),   # the whole k in one mad, two fractals per operand
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
