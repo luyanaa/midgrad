@@ -66,7 +66,8 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   sym = f"cce_cube_mm{FRACTAL}"
   _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym))
-  args = b"".join(int(x.buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
+  # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
+  args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
   cbuf = ctypes.create_string_buffer(args, len(args))        # a stack copy is fine: rtKernelLaunch copies it
   ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
          ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
