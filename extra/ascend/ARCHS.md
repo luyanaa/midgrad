@@ -133,7 +133,8 @@ vector 目标的 `[128]`。设成 128B 会让它一次 upcast 到 128 个元素 
 | tier | arch | 可用接口 | codegen |
 |---|---|---|---|
 | `classic` | c100, m100, c220-vec, m200(-vec), m201, l100, l200, s200, t100, t200, 310r6 | 裸 intrinsic（部分还有 AscendC） | `CCERenderer` |
-| `ascendc` | **m300, m310** | 只有 AscendC | `CCEAscendCRenderer` |
+| `micro` | **m300, m310** | 只有寄存器+谓词形式（`vsldb/vmuls/vsstb`），内存形式被 ccec 拒绝 | `CCERenderer`（micro body） |
+| `ascendc` | c100, c220-vec, m200(-vec) | AscendC 张量层（`TPipe`/`TBuf`/`DataCopy`） | `CCEAscendCRenderer` |
 | `no-kernel-api` | c310, c310-vec, t300, l300 | 两套都没有 | 无法 target |
 | `no-dma` | c220-cube, n350, l210, m210-vec | 连 `copy_gm_to_ubuf` 都没有 | 无法 target |
 | `unprobed` | — | 名字 ccec 认识但没测 | 不 gate，让 ccec 判定 |
@@ -258,3 +259,33 @@ dav-310r6       int 被拒绝（ccec 认识 copy_ubuf_to_gm 的签名，但对�
 gate 写成 `has(op, kind) is not True -> 退回逐 lane`（kind ∈ half/float/int）。
 AscendC 侧同理：int 的 `Adds/Muls/Duplicate` 在 c100/m300 上会命中一个被 gate 掉的 `vadds` 变体，
 所以 AscendC 只对 float tile 走向量路径，int 保留原来的逐 lane body。
+
+## 一块真 310B1（dav-m300）量出来的事
+
+本机没有卡，所以这一节每一条都来自用户那张 310B1 的实测（`oncard.py bare` 的九级阶梯 + `--only=` 系列）。
+它推翻了"m300 应该走 AscendC 张量层"这个纯离线推断：
+
+| 事实 | 证据 |
+|---|---|
+| 产物必须是 `elf64-hiipu` | 不加 `--cce-aicore-only` 时 ccec 出的是 `elf64-littleaarch64` 主机对象（`.text` 是 aarch64 桩、内核塞在 `__aicore_rel_binary` 里），驱动把 `.text` 当内核跑 → 空内核也报 507035/507015 |
+| `AARF` 派到 AIV，`CUBE` 派到 AIC | 同一批内核换个 magic，错误码从 507035（vector core exception）变成 507015（aicore exception） |
+| **`TPipe` 在 AIV-only 下发必挂** | `impl/kernel_tpipe_impl.h` 的 `TPipe::Init()` 里，`__NPU_ARCH__ == 3002` 分支**没有** 2201 分支那句 `if ASCEND_IS_AIC` 守卫，直接 `SetFlag<HardEvent::M_MTE1>`（cube 的 M 流水）×3 → 507035，函数体为空也一样 |
+| 内存形式向量指令在这块硅上不存在 | `vmuls(dst, src, s, rep, ...)` 对 dav-m300 报 `no matching function`；同一条源码 m100/m200 能过 |
+| 寄存器+谓词形式能跑且精确 | `__VEC_SCOPE__{ preg=movp_b32(); vsldb/vmuls/vsstb }`，`max_abs_err=0`；`__VEC_SCOPE__` 的循环计数器必须是 `uint16_t` |
+| 一次 repeat = 128B = 32 个 fp32 | 只写一条 256B 的猜想被证伪：前 32 个元素对、后面是 0 |
+| 厂商的指针级 `*Impl` 也能直接调 | `MulsImpl<float>(dst, src, s, mask, repeats, UnaryRepeatParams)` 取裸 `__ubuf__` 指针，同样 `max_abs_err=0` —— 这是 micro tier 采用的形态 |
+| `copy_*` 的 lenBurst 单位是 32B 块 | 128 个 float 要 16 而不是 4；写错时不会报错，只是搬得少（`dma` case 因为没有数值校验活过了六轮） |
+
+所以 tier 从"m300/m310 用 AscendC"改成 **micro**：同一个 tile planner、同一套 DMA 与事件（实测可用），
+向量语句换成 `MulsImpl/AddImpl/DuplicateImpl` 这类指针级入口，`repeats = bytes/128`。
+`TPipe`/`LocalTensor`/UB 分配器一概不要 —— UB 布局仍归离线 planner。
+
+实测的端到端结果（1024 元素，8 个 block，每 block 512B）：
+
+```
+fill  max_abs_err=0  5.3 ms      mul  max_abs_err=0  6.9 ms
+add   max_abs_err=0 13.3 ms      half max_abs_err=0 13.2 ms
+```
+
+毫秒级不是算力问题，是 P11 里那个 grid：每 block 只有 128 元素，8 波 512B 的启动/搬运开销。
+性能工作（grid-stride / persistent block、dual-buffer）排在数值正确之后。
