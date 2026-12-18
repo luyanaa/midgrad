@@ -860,6 +860,55 @@ CUBE_MM_TWICE = _mm("cube_mm_twice", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
   MmadParams mp2(16, 16, 16, 0, false, false);
   Mmad(l0c, l0a, l0b, mp2);
 """)
+# cmatrixInitVal=true does not look like it clears C on this part: two Mmads of the same operands came back as
+# ~3x the product, and one element exceeded twice it, which no accumulation of two identical products can do.
+# L0C is on-chip SRAM and survives a process, so a kernel that assumes a clean C is only right by luck.
+#
+# The way out is to clear it with a multiply that cannot contribute: a Mmad with k=0 computes C = 0 + 0*0 = 0
+# whatever C held. These two rungs test the clear on its own, then use it for the K loop.
+CUBE_CLEAR_ONE = _mm("cube_clear_one", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()").replace(
+  """  MmadParams mp(16, 16, 16, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+""",
+  """  MmadParams clear(16, 16, 0, 0, false, true);   // k=0: C = 0 + 0*0, so C ends up zero
+  Mmad(l0c, l0a, l0b, clear);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  MmadParams mp(16, 16, 16, 0, false, false);    // one real product added to the zeroed C
+  Mmad(l0c, l0a, l0b, mp);
+""")
+CUBE_K32C = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32c(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  MmadParams clear(16, 16, 0, 0, false, true);   // zero C explicitly, k=0 cannot contribute anything
+  Mmad(l0c, l0a, l0b, clear);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  for (int kt = 0; kt < 2; ++kt) {
+    DataCopy(l1a, ga[kt * 256], 256);
+    DataCopy(l1b, gb[kt * 256], 256);
+    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+    LoadData2DParams ld;
+    ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+    LoadData(l0a, l1a, ld);
+    ld.ifTranspose = true;
+    LoadData(l0b, l1b, ld);
+    SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+    MmadParams mp(16, 16, 16, 0, false, false);  // always accumulate, never initialise
+    Mmad(l0c, l0a, l0b, mp);
+    SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID0); WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+  }
+  DataCopy(gc, l0c, CO12DstBlk());
+}
+'''
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -894,6 +943,9 @@ CUBE_RUNGS = {
   # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
   # accumulation on its own: the same tile twice, so 2*A@B means it adds and A@B means it overwrote
   "twice":     (CUBE_MM_TWICE,  dict(mat="rand", times=2)),
+  # the clear on its own, then the same K=32 with an explicitly zeroed C and no initVal at all
+  "tw0":       (CUBE_CLEAR_ONE, dict(mat="rand")),
+  "k32c":      (CUBE_K32C,      dict(mat="k32b")),
   "k32":       (CUBE_K32,       dict(mat="k32")),
   "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # the same maths with the k slices laid out by the host
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
