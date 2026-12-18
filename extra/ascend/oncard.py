@@ -831,8 +831,11 @@ def model() -> int:
       oo = hh.maximum(0.0) @ tw2 + tb2
       dd = oo - ty
       loss = (dd * dd).mean()
-      loss.backward()
-      return loss, tw1.grad, tb1.grad, tw2.grad, tb2.grad
+      # `loss.gradient(...)`, not `backward()`: backward accumulates into `t.grad` with an assign *kernel*,
+      # and a captured replay re-runs that kernel every step while `t.grad = None` is Python and happens
+      # once. Measured on a 310B1: the replayed gradients came back four times too large, and `w1`'s first
+      # element was exactly 4x its true value. Functional gradients have no such carry-over.
+      return (loss, *loss.gradient(tw1, tb1, tw2, tb2))
     try:
       jf = TinyJit(fwd_bwd)
       jargs = (Tensor(x), Tensor(y), Tensor(w1), Tensor(b1), Tensor(w2), Tensor(b2))
@@ -840,7 +843,8 @@ def model() -> int:
       for _ in range(4):
         t0 = time.perf_counter(); jout = jf(*jargs); jt.append((time.perf_counter() - t0) * 1e3)
       print(f"  mlp jit     capture {jt[0]:.0f} ms, replay {sorted(jt[2:])[1]:.0f} ms per step")
-      for name, t in {"jit loss": jout[0], "jit w1": jout[1], "jit b1": jout[2], "jit w2": jout[3], "jit b2": jout[4]}.items():
+      for name, t in {"jit loss": jout[0], "jit w1": jout[1], "jit b1": jout[2],
+                      "jit w2": jout[3], "jit b2": jout[4]}.items():
         chk(name, t.numpy(), ref[name.replace("jit ", "")])
     except Exception as e:
       print(f"  mlp jit     FAIL  {type(e).__name__}: {str(e).splitlines()[0][:110]}")

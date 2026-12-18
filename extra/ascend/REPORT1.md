@@ -444,7 +444,19 @@ call 3 (replay):     0.9 ms
 
 即**每步 20ms → 1ms**，而且设备侧那 0.9ms 没变 —— 省掉的全是 host 的重复调度。
 `model` 现在会跑这一段，并对**重放出来的 loss 和四个梯度**做同样的 numpy 校验（重放必须给同样的数，
-否则这个加速没意义）。卡上的 capture/replay 数字还没测。
+否则这个加速没意义）。卡上第一次跑就抓到了它：`replay 5 ms`，loss 精确，但四个梯度错了，而且
+`w1` 的首元素正好是真值的 4 倍 —— 因为**捕获重放会重复累加**：
+
+```python
+# tinygrad/tensor.py 的 backward()
+if t.grad is None: t.grad = g
+else: t.grad.assign(t.grad + g.to(t.grad.device))   # 这是内核
+```
+
+`t.grad = None` 是 Python，只在捕获时发生一次；`assign(grad + g)` 是内核，每次重放都再跑一遍。
+所以 **jit 里的反向必须用函数式的 `loss.gradient(*params)`**（每次都算出新的 buffer，没有累加）。
+换成它之后 CPU 上 0.7ms/步、五个量全部精确（~1e-9）。这是使用约定，不是这颗卡的毛病 ——
+但它会安静地把梯度乘以步数，所以写在这儿。
 
 ### 第二期按这个排序
 
