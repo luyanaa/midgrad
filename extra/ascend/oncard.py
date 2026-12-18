@@ -777,6 +777,42 @@ def _mm(sym:str, flags:tuple[str, str, str], dst:str, load_b:str = LOAD_B_ND) ->
   body = (CUBE_MM_BODY.replace("{flags_l1}", flags[0]).replace("{load_b}", load_b)
           .replace("{flags_l0}", flags[1]).replace("{flags_c}", flags[2]).replace("{dst}", dst))
   return CUBE_HEAD + head + body + "}\n"
+# K=32 as two accumulating fractals: the same 16x16x16 kernel twice over, second time into the same L0C with
+# cmatrixInitVal=false. A is 16x32 row-major, so each k slice is 16 half-rows of 32B with a 32B gap between
+# them -- a strided copy. B is 32x16 row-major, so each k slice is rows 0-15 or 16-31, already contiguous.
+CUBE_K32 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  // 16 rows, one 32B block each (= 16 halves), 1 block of gap between rows on the A side
+  DataCopyParams cpA(16, 1, 1, 0);
+  for (int kt = 0; kt < 2; ++kt) {
+    DataCopy(l1a, ga[kt * 16], cpA);
+    DataCopy(l1b, gb[kt * 256], 256);
+    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+    LoadData2DParams ld;
+    ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+    LoadData(l0a, l1a, ld);
+    ld.ifTranspose = true;
+    LoadData(l0b, l1b, ld);
+    SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+    // first slice initialises C, the second adds into it
+    MmadParams mp(16, 16, 16, 0, false, kt == 0);
+    Mmad(l0c, l0a, l0b, mp);
+    SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID0); WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);  // L0A/L0B free again
+  }
+  DataCopy(gc, l0c, CO12DstBlk());
+}
+'''
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -808,6 +844,8 @@ CUBE_RUNGS = {
   "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),
   "mm_bt_race": (CUBE_MM_BT_RACE, dict(mat="rand", race=True)),
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
+  # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
+  "k32":       (CUBE_K32,       dict(mat="k32")),
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
@@ -883,7 +921,10 @@ def cube_rung(name:str) -> int:
     return 0
   expect = None
   if (mode := spec.get("mat")) is not None:
-    if mode == "eye":   # layout cancels: proves self-consistency only
+    if mode == "k32":   # 16x32 @ 32x16, small integers so fp16 is exact and 32-deep sums stay under 2048
+      i, j = np.indices((16, 32)); k, l = np.indices((32, 16))
+      a, b = (i * 3 + j) % 5, (k + l * 2) % 7
+    elif mode == "eye":   # layout cancels: proves self-consistency only
       a, b = np.arange(256).reshape(16, 16), np.eye(16)
     else:               # small integers, so fp16 and int8 are both exact and a k-accumulation bug cannot hide
       i, j = np.indices((16, 16))
