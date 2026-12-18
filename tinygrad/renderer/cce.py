@@ -214,8 +214,12 @@ class CCERenderer(CStyleLanguage):
     # visible and the ping-pong has events to hang the prefetch on. A_SYNC=0 drops only our own flags, which
     # is the first thing to try if the two ever disagree on a real core (it also forces a single bank).
     sync = bool(getenv("A_SYNC", 1))
-    sync_in = ["set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);", "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);"] if sync else []
-    sync_out = ["set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);", "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);"] if sync else []
+    # the per-lane body stores into UB from the scalar unit; the tiled body uses vector instructions. A
+    # PIPE_V flag would wait on a unit that did nothing and the store DMA would read stale UB (measured:
+    # a copy kernel came back all zeros on a 310B1).
+    pipe = "PIPE_V" if tile else "PIPE_S"
+    sync_in = [f"set_flag(PIPE_MTE2, {pipe}, EVENT_ID0);", f"wait_flag(PIPE_MTE2, {pipe}, EVENT_ID0);"] if sync else []
+    sync_out = [f"set_flag({pipe}, PIPE_MTE3, EVENT_ID0);", f"wait_flag({pipe}, PIPE_MTE3, EVENT_ID0);"] if sync else []
     if not tile:  # the per-lane body still moves the whole buffer in one DMA: tiling is the vector path's job
       prologue = [dma_copy("gm_to_ubuf", ubname_i[i], f"g{i}", u.max_numel() * u.dtype.itemsize, blk)
                   for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
