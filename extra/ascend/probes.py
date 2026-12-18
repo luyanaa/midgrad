@@ -673,7 +673,7 @@ def probe_p11() -> None:
 
   # the other half of the clamp: the kernel has to walk the grid it is given, and a one-block kernel must
   # not grow a loop it does not need
-  many = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_GRID="0")) if "MulsImpl" in x]
+  many = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_GRID="0", A_COALESCE="0")) if "MulsImpl" in x]
   many = many[0] if many else ""
   stride = "for (int vb = (int)get_block_idx(); vb < 8; vb += (int)get_block_num()) {"
   record("the kernel walks the grid itself", stride in many and "vb*128" in many and "get_block_idx()*" not in many,
@@ -686,10 +686,14 @@ def probe_p11() -> None:
   # card measured eight written-out slices as exact (bare unroll_mul_sync) while the loop version was not
   plain = [x for x in p9_kernels(p7_source("dav-m300", "mul")) if "MulsImpl" in x]
   plain = plain[0] if plain else ""
-  record("the default is one slice per launch", bool(plain) and plain.count("MulsImpl") == 1
-         and "__b" not in plain and "get_block_num()" not in plain,
-         "the shape measured exact on the card; unrolling is opt-in")
-  un = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="1")) if "MulsImpl" in x]
+  # coalescing: one DMA + one call over eight tinygrad blocks, still a single pass (the verified shape)
+  record("the default coalesces eight blocks into one call", bool(plain) and plain.count("MulsImpl") == 1
+         and "__b1" in plain and "get_block_num()" not in plain and "vmask, 32, urp" in plain,
+         "4KB per DMA, 32 repeats, one launch")
+  one = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_COALESCE="0")) if "MulsImpl" in x]
+  record("A_COALESCE=0 goes back to one tinygrad block per launch",
+         bool(one) and "__b" not in one[0] and "vmask, 4, urp" in one[0], "128 elements, 4 repeats")
+  un = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="1", A_COALESCE="0")) if "MulsImpl" in x]
   un = un[0] if un else ""
   record("A_UNROLL=1 writes the slices out", bool(un) and un.count("MulsImpl") == 8 and "__b1" in un,
          f"{un.count('MulsImpl')} slices, launch suffix {'__b1' if '__b1' in un else '-'}")

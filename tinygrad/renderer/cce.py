@@ -148,6 +148,27 @@ class CCERenderer(CStyleLanguage):
         except (TypeError, ValueError): return None
     return n
 
+  def _coalesce(self, nblk:int|None, plan:"cce_vec.VecPlan") -> int:
+    """How many tinygrad blocks one vector call and one DMA can cover, contiguously.
+
+    This is the shape that is already measured exact on the card -- one load, one vector call, one store,
+    two flag pairs -- with bigger sizes: `repeats` up to 255 (each 128B) and `lenBurst` up to 65535 (each
+    32B). Nothing new has to be trusted, and it needs no loop and no second slice, which is where the
+    emitted bodies kept going wrong.
+
+    Only a divisor of the grid is used, so every block covers exactly the same range: a partial tail
+    would need a runtime DMA length, and over-writing the tensor is not an option.
+    """
+    knob = getenv("A_COALESCE", 1)
+    per = plan.per_block
+    if nblk is None or nblk <= 1 or knob == 0 or per <= 0: return 1
+    reps_per_block = max(1, plan.dtype.itemsize * per // MICRO_REPEAT_BYTES)
+    k_max = min(nblk, 255 // reps_per_block)              # one instruction, one mask
+    if (ub := self.arch_info.ub_size) is not None:        # in + out have to fit, temps are per chunk
+      k_max = min(k_max, max(1, ub // (2 * per * plan.dtype.itemsize)))
+    k_max = min(k_max, knob) if knob > 1 else k_max
+    return max([d for d in range(1, k_max + 1) if nblk % d == 0] or [1])
+
   def _unroll(self, nblk:int|None, max_slices:int=32) -> int:
     """How many tinygrad blocks one block covers, written out as straight-line code.
 
@@ -243,8 +264,12 @@ class CCERenderer(CStyleLanguage):
     tile = plan is not None          # the vector path keeps only this aicore's slice in UB
     glob = [b for b in bufs if b[1][0].addrspace != AddrSpace.ALU]
     micro = tile and self.arch_info.tier == "micro"
-    # a micro tile is one call per statement with repeats, so there is nothing to ping-pong or to split
-    chunk, nchunks, banks = (plan.per_block, 1, 1) if micro else (self._tiling(plan, len(glob)) if tile else (0, 1, 1))
+    # a micro tile is one call per statement with repeats, so there is nothing to ping-pong or to split.
+    # Coalescing folds several tinygrad blocks into that one call (`repeats` and `lenBurst` both scale),
+    # which shrinks the launch without adding a slice or a loop.
+    coal = self._coalesce(self._grid_count(uops), plan) if micro else 1
+    chunk, nchunks, banks = (coal * plan.per_block, 1, 1) if micro else \
+                            (self._tiling(plan, len(glob)) if tile else (0, 1, 1))
     ub_off, ub, ubname_i = 0, 0, []
     for i,(name,(u,mutable)) in enumerate(bufs):
       if u.addrspace == AddrSpace.ALU:  # a scalar kernel argument, passed by value
@@ -260,7 +285,7 @@ class CCERenderer(CStyleLanguage):
       ub_off += ulen
       ub += ulen
     if tile:
-      tsz = round_up(plan.dtype.itemsize * (plan.per_block if micro else plan.lanes), blk)
+      tsz = round_up(plan.dtype.itemsize * (chunk if micro else plan.lanes), blk)
       for t in range(plan.ntemps):
         defines.append(f"#define t{t} ((__ubuf__ {self._render_dtype(plan.dtype, 1, AddrSpace.REG, override_ptr=True)}){ub_off})")
         ub_off += tsz
@@ -300,8 +325,9 @@ class CCERenderer(CStyleLanguage):
     nblk = self._grid_count(uops)
     persistent = nblk is not None and nblk > 1 and cce_arch.grid_override() is not None
     blkidx = "vb" if persistent else "(int)get_block_idx()"
+    span = chunk if micro else plan.per_block   # coalesced: one block covers `chunk` elements
     def gmptr(i:int, off:str) -> str:
-      return f"(g{i}+{blkidx}*{plan.per_block}" + (f"+{off}" if off else "") + ")"
+      return f"(g{i}+{blkidx}*{span}" + (f"+{off}" if off else "") + ")"
     def ubptr(slot:int, off:str) -> str: return f"{ubslot[slot][0]}{off}"
     nb = plan.dtype.itemsize * chunk
     # a buffer that is only written has nothing to fetch: loading it costs a full MTE2 pass and, for a
@@ -322,7 +348,9 @@ class CCERenderer(CStyleLanguage):
       # four pairs, four ids: one pool slot each, or the waits would eat each other's flags
       # one pass needs none of the loop-carried pairs: ub-in and ub-out are touched once. Keep the minimal
       # two pairs there (that is the shape measured exact on a 310B1) and pay for four only when looping.
-      unroll = self._unroll(nblk) if (sync and nchunks == 1 and not persistent) else 1
+      # the two ways to cover more than one tinygrad block do not mix: coalescing is the one measured
+      # exact on the card, unrolling is still an experiment (see REPORT1.md)
+      unroll = self._unroll(nblk) if (sync and nchunks == 1 and not persistent and coal == 1) else 1
       loops = nchunks > 1 or persistent or unroll > 1
       free_in = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync and loops else []  # ub-in is free
       release_in = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync and loops else []
@@ -359,7 +387,7 @@ class CCERenderer(CStyleLanguage):
           lines = [*free_in,
                    *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), slice_ptr(i, off), nb, blk) for i,u in ins),
                    *load_sync, *free_out, "",
-                   *(vec_body_micro(plan, {k2: v[0] for k2, v in ubslot.items()}, chunk) if micro
+                   *(vec_body_micro(plan, {k2: v[0] for k2, v in ubslot.items()}, chunk, decls=False) if micro
                      else vec_body_raw(self, plan, ubslot, chunk)), "",
                    *release_in, *store_sync,
                    *("  " + dma_copy("ubuf_to_gm", slice_ptr(i, off), ubptr(u.arg.slot, ""), nb, blk) for i,u in outs),
@@ -368,12 +396,14 @@ class CCERenderer(CStyleLanguage):
           return [f"  if ((int)get_block_idx()*{unroll} + {j} < {nblk}) {{", *("  " + x for x in lines), "  }"]
         drain = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});",
                  f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
-        body = [*seed, *[ln for j in range(unroll) for ln in one(j)], *drain]
+        params_once = micro_decls(plan) if micro else []   # once, above every slice: see micro_decls
+        body = [*seed, *params_once, *[ln for j in range(unroll) for ln in one(j)], *drain]
         blocks = -(-nblk // unroll)
         head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}__b{blocks}({', '.join(params)}) {{"]
         return "\n".join((prefix or []) + [*head, *body, "}"])
       body = [*seed, f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
-      head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
+      name = f"{function_name}__b{nblk // coal}" if (micro and coal > 1 and nblk) else function_name
+      head = [*pre, *defines, "", f"{self.kernel_typedef} {name}({', '.join(params)}) {{"]
       return "\n".join((prefix or []) + wrap_persistent(head, body, nblk if persistent else None))
 
     # Two banks: chunk c lives in bank c&1, and the loop is unrolled in pairs because a flag takes a
@@ -422,7 +452,19 @@ MICRO_T = {dtypes.float32: "float", dtypes.float16: "half", dtypes.int32: "int32
 MICRO_SCALAR = {"Adds": "AddsImpl", "Muls": "MulsImpl"}
 MICRO_BINARY = {"Add": "AddImpl", "Sub": "SubImpl", "Mul": "MulImpl", "Max": "MaxImpl"}
 
-def vec_body_micro(plan:"cce_vec.VecPlan", names:dict[int, str], chunk:int|None=None) -> list[str]:
+def micro_decls(plan:"cce_vec.VecPlan") -> list[str]:
+  """The repeat/mask parameters the micro calls take, declared once.
+
+  They are constants for a given chunk, so the unrolled body hoists them above every slice: the card
+  showed the emitted multi-slice body wrong while the hand-written one -- which declares these once, at
+  the top -- is exact (`bare emitted` vs `bare unroll_mul_sync`).
+  """
+  stride = MICRO_REPEAT_BYTES // 32
+  return ["  uint64_t vmask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+          f"  UnaryRepeatParams urp; urp.srcRepStride = {stride}; urp.dstRepStride = {stride};",
+          f"  BinaryRepeatParams brp; brp.src0RepStride = {stride}; brp.src1RepStride = {stride}; brp.dstRepStride = {stride};"]
+
+def vec_body_micro(plan:"cce_vec.VecPlan", names:dict[int, str], chunk:int|None=None, decls:bool=True) -> list[str]:
   """One call per statement over the whole chunk, in the vendor's pointer-level form.
 
   The repeat count is bytes/128, so a 512B fp32 tile is 4 repeats and a 256B fp16 tile is 2 -- the same
@@ -434,9 +476,7 @@ def vec_body_micro(plan:"cce_vec.VecPlan", names:dict[int, str], chunk:int|None=
     raise cce_vec._Bail(f"a {nbytes}B tile is not a whole number of {MICRO_REPEAT_BYTES}B repeats")
   reps, stride, t = nbytes // MICRO_REPEAT_BYTES, MICRO_REPEAT_BYTES // 32, MICRO_T[plan.dtype]
   def ptr(slot:str) -> str: return names[int(slot[2:])] if slot.startswith("ub") else f"t{slot[1:]}"
-  out = ["  uint64_t vmask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
-         f"  UnaryRepeatParams urp; urp.srcRepStride = {stride}; urp.dstRepStride = {stride};",
-         f"  BinaryRepeatParams brp; brp.src0RepStride = {stride}; brp.src1RepStride = {stride}; brp.dstRepStride = {stride};"]
+  out = micro_decls(plan) if decls else []
   if plan.fill is not None:
     out.append(f"  DuplicateImpl<{t}>({ptr(plan.out)}, ({t})({plan.fill}), vmask, {reps}, 1, {stride});")
     return out

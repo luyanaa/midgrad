@@ -225,9 +225,24 @@ launch，实测精确）；`A_GRID=0`（每核一块）或 `A_GRID=n` 才会钳�
 而结构等价的手写 `unroll_mul_sync` 是精确的。所以差异藏在发射文本里（每片重复声明
 `vmask/urp/brp`、`#define` 的 UB 指针、或那个运行期守卫里），不在地址、也不在 flag 方案本身。
 
-结论：`A_UNROLL` **默认关闭**，卡上默认行为回到"一 block 一 launch"（实测 10/13 精确）。展开保留为
-opt-in 实验（`A_UNROLL=1` 走默认上限，`A_UNROLL=n` 钉住片数），下一步要么把发射文本对齐到手写那一版，
-要么改走"抬高 per_block、一次 DMA + 一个大 repeat"的路子（不涉及多切片）。
+结论：`A_UNROLL` **默认关闭**，改成 **coalescing**（`A_COALESCE`，默认开）：把相邻的 K 个 tinygrad
+block 合并成**一次 DMA + 一条向量调用**，形状与实测精确的单趟内核完全相同，只是尺寸变大：
+
+```c
+extern "C" __global__ [aicore] void E_8_32_4__b1(__gm__ float* g0, __gm__ float* g1) {
+  copy_gm_to_ubuf(ub1, (g1+(int)get_block_idx()*1024), 0, 1, 128, 0, 0);   // 4KB, 128 个 32B 块
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+  MulsImpl<float>(ub0, ub1, (float)(3.0), vmask, 32, urp);                // 32 × 128B = 4KB
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+  copy_ubuf_to_gm((g0+(int)get_block_idx()*1024), ub0, 0, 1, 128, 0, 0);
+}
+```
+
+K 取 `nblk` 的**约数**（除不尽就会需要运行期 DMA 长度，或者越界写），上限由 `repeats ≤ 255` 与 UB 容量
+共同决定。8192 元素因此从 64 次 launch 变成 **2 次**（每次 16KB、`repeats=128`）；1024 元素变成 1 次。
+
+同时把发射文本对齐到手写那一版：`vmask/urp/brp` 现在**只声明一次、在所有切片之前**（`micro_decls`），
+这是 `A_UNROLL=2` 那条实验要验证的假设。
 
 **没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬
