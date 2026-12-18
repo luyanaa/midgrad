@@ -801,10 +801,10 @@ CUBE_RUNGS = {
   # A @ I = A cancels any permutation applied to both the load and the store, so it proves the layout is
   # self-consistent, not that it is right. mm_rand needs a B that is not a permutation of the identity.
   "mm_pat":    (CUBE_MM_PAT,    dict(mat="eye")),
-  "mm_rand":   (CUBE_MM_OK,     dict(mat="rand")),   # k-major B: the layout fit says B:nz
+  "mm_rand":   (CUBE_MM_OK,     dict(mat="rand", xfail="k-major B is read as nz, see the layout fit")),
   "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),   # the same with ifTranspose on the L0B load
   "mm_bt_race": (CUBE_MM_BT_RACE, dict(mat="rand", race=True)),
-  "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0)),
+  "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
   # not a literal: the generator that will feed the renderer, so the shippable code is what gets measured
   "emit":      (None,           dict(mat="rand")),
 }
@@ -904,6 +904,12 @@ def cube_rung(name:str) -> int:
     err = np.abs(out.reshape(16, 16) - expect)
     mx, off = float(err.max()), int(np.count_nonzero(err > 1e-2))
     ok = mx <= 1e-2
+    if (xf := spec.get("xfail")) is not None:
+      # a documented dead end: it has to keep failing. A pass means the hardware or our params changed, which
+      # is news either way, so report it as the failure it is.
+      print(f"CUBE {name}|{'XPASS' if ok else 'XFAIL'}|{xf}; "
+            f"{'it passed, so the reason on record is wrong' if ok else 'still dead, as documented'}")
+      return 0 if not ok else 1
     if spec.get("race"):
       # no flag pairs: the pipes are separate queues, so a pass here only says who won this time
       print(f"CUBE {name}|RACE|{'pass' if ok else 'fail'} this run, max_abs_err={mx:g}; "
@@ -952,11 +958,11 @@ def cube(names:list[str]|None = None) -> int:
         results[n] = ("FAIL", f"no output, last line: {tail[-1] if tail else '<empty>'} [{log}]")
       else:
         status, detail = line.split("|", 2)[1:]
-        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED", "RACE") else f"{detail} [{log}]")
+        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED", "RACE", "XFAIL") else f"{detail} [{log}]")
     except subprocess.TimeoutExpired:
       results[n] = ("TIMEOUT", f"the launch never returned (a wait_flag with no set_flag does that) "
                                f"[{os.path.join(os.environ.get('TMPDIR', '/tmp'), f'ascend_cube_{n}.log')}]")
-    if results[n][0] not in ("OK", "INFO", "COMPILED", "RACE"): bad += 1
+    if results[n][0] not in ("OK", "INFO", "COMPILED", "RACE", "XFAIL"): bad += 1
   for n in rungs:
     status, detail = results[n]
     print(f"  {n:9s} {status:6s} {detail}")

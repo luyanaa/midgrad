@@ -402,3 +402,15 @@ M / MTE1 / MTE2 各自排队，无 flag 时指令**可以任意顺序执行**。
 
 判据只看一条：`python extra/ascend/oncard.py --arch dav-m300 cube` 里 `mm_bt` 是否
 `max_abs_err=0`。
+
+### 为什么不走 `Ops.WMMA`
+
+tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
+`TensorCore`（`tinygrad/renderer/tc.py`）。那是**线程级**概念：`frag_a/frag_b` 是 lane 轴上的
+fragment 排布，用于 warp 内每线程持有一小片。Cube 不是 SIMT——整块 16×16 tile 就住在 L0A/L0B 里，
+没有"每线程持有什么"。硬套 `TensorCore` 是范畴错误，会把 lane 轴塞进一个没有 lane 的硬件。
+
+所以接法改成**整内核替换**：tinygrad 的 matmul 通常自成一个 kernel（K 方向是 reduce 轴），在
+`render_kernel` 里识别"整个内核就是 `sum_k a[i,k]*b[k,j]`"这种形态，直接把 `cce_cube` 生成的
+cube 体换进去，其余情况一律走原有向量路径。条件是 fp16 入、fp32 累加、tile 恰好 16³——也就是卡上
+验过的包线。
