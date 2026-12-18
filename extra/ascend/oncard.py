@@ -297,16 +297,25 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
+SUBCMDS = ("case", "sweep", "whoami", "bare")
+
+def subcommand(argv:list[str]) -> tuple[str, list[str]]:
+  """Find the subcommand anywhere in argv, plus its own positional arguments.
+
+  `--arch dav-m300 bare` is how it gets typed, and it used to fall through to the case sweep because the
+  check was `argv[0] == "bare"` -- ten minutes of card time to run a sweep that was already known to fail.
+  """
+  for cmd in SUBCMDS:
+    if cmd in argv: return cmd, [a for a in argv[argv.index(cmd)+1:] if not a.startswith("-")]
+  return "", []
+
 def main() -> int:
   argv = sys.argv[1:]
-  if argv and argv[0] == "case":
-    return child(argv[1])
-  if argv and argv[0] == "sweep":
-    return sweep()
-  if argv and argv[0] == "whoami":
-    return whoami()
-  if argv and argv[0] == "bare":
-    return bare([a for a in argv[1:] if not a.startswith("-")] or None)
+  cmd, rest = subcommand(argv)
+  if cmd == "case": return child(rest[0])
+  if cmd == "sweep": return sweep()
+  if cmd == "whoami": return whoami()
+  if cmd == "bare": return bare(rest or None)
   arch = next((a.split("=", 1)[1] for a in argv if a.startswith("--arch=")), None)
   only = next((a.split("=", 1)[1].split(",") for a in argv if a.startswith("--only=")), None)
   if "--arch" in argv: arch = argv[argv.index("--arch") + 1]
