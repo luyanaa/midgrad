@@ -248,37 +248,47 @@ K 取 `nblk` 的**约数**（除不尽就会需要运行期 DMA 长度，或者�
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬
 128 元素这个上限），那是下一步。
 
-## P2 复核：三项不成立，一项升级为第一优先
+## P2 复核：重读 `lch` 之后，排序全变了
 
-`fd37b3993` 之后卡上的三段计时（`host` 排队 / `copy` D2H，旧的 `dev` 已删）：
+`95e22e9c0` 的三列计时（`host` 整个 realize / `lch` 一次 launch / `copy` D2H）：
 
 ```
-         N     tb  blocks      host       dev      copy     GB/s  us/lch
-       256      2       1     2.587     0.005     1.765     0.40    5.14
-     65536    512      16     2.683     0.005     2.379   103.43    0.32
-   4194304  32768    1024     6.545     0.220    17.252   152.35    0.22
+         N     tb  blocks      host       lch      copy     GB/s
+       256      2       1     2.440     66.50     1.717     0.03
+      1024      8       1     2.449     66.80     1.713     0.12
+     65536    512      16     2.572    111.82     2.069     4.69
+    262144   2048      64     2.887    208.61     2.844    10.05
+   1048576   8192     256     3.637    661.52     5.762    12.68
+   4194304  32768    1024     6.297   2399.90    17.352    13.98
 ```
 
-`dev` 那一列什么都测不到，因为 `tinygrad/engine/realize.py:312` 是
-`ExecContext(..., wait=True)`：**每次 launch 后面都跟一次 `rtStreamSynchronize`**，队列永远是空的。
-所以旧表里的 `GB/s` 全部作废（那是拿"排空耗时"当设备时间算的），`dev` 也换成了重放测出来的 `lch`。
+这里有个陷阱，我第一遍读错了：**每次 realize 只发一次 launch**（coalescing 把 grid 折进 blockDim
+里了，`AscendProgram.__call__` 一次调用带 `blocks=1024`）。所以 `lch` 是"那一次 launch（含全部 block）"
+的价格，设备时间 = `lch × lchs`，其中 `lchs` 现在是独立一列，就是为了让这个读错不可能再发生。据此：
 
-按原来的四条逐项对账：
+| 事实 | 数字 | 证据 |
+|---|---|---|
+| 一次 launch + sync 的地板 | **66µs**，与数据量无关（64.5 / 66.2 / 66.8 全一样） | 1 block 的 4KB 与 32KB 行 |
+| host 侧的调度 | **2.37ms**（`host 2.44` − `lch 0.067`） | `prof` 在 mock 下也是同量级的 1.15ms/realize，全在 `ops.py` 的 rewrite/walk |
+| 设备侧 | **14 GB/s**，单核（CANN 的 `platform.ini` 里 `vector_core_cnt=1`，不是兜底值） | 4M 元素 33.5MB / 2.4ms |
+| D2H | 固定 1.7ms + 边际约 1.0GB/s | 1KB 与 16MB 两端 |
+
+于是原先的四条必须重排：
 
 | 原 P2 候选 | 结论 |
 |---|---|
-| 1. grid-stride / persistent block | **不成立**。动机（"每 launch 成本是全部，1024 元素 13ms"）来自被污染的计时，实际设备侧 4M 元素约 0.22ms；机制（kernel 外层 stride 循环）正是这颗核上不工作的东西（循环不迭代 + 多片竞态）。目标已由 coalescing 达成：32768 → 1024 launch |
-| 2. micro tier 分块 + 双缓冲 | **不成立**，改判为"把 coalescing 加宽"。chunk 循环 = 控制流，双缓冲 = 每迭代两片，两者都在坏掉的那一类里；K 现在被 `repeats <= 255` 卡在 32（fp32） |
-| 3. 并发/流水 | kernel 内**不成立**；但 **launch 层面升级为第一优先**：`wait=True` 让每个 launch 变成一次完整往返（4M：6.5ms / 1024 launches ≈ 6.3µs 每次） |
-| 4. Cube（WMMA） | **不变**，且相对更值：向量路径的瓶颈已经不是它自己的吞吐，而是"它替代不了 matmul" |
+| 1. grid-stride / persistent block | **删**。动机（"per-launch 成本是全部"）来自被污染的计时；机制（kernel 内循环）这颗核不跑 |
+| 2. micro tier 分块 + 双缓冲 | **删**（同上：循环 + 多片都在坏掉的那一类）。剩下的等价物是"把 coalescing 加宽" |
+| 3. 并发/流水 | kernel 内**删**；launch 层面**降级**：地板只有 66µs，而 host 是 2.37ms，去 sync 最多省 2% |
+| 4. Cube（WMMA） | **不变** |
 
 新的排序：
 
 | 优先级 | 项 | 依据 |
 |---|---|---|
-| 1 | 去掉每 launch 的 sync（`engine/realize.py:148` 已有 `skip_wait` 钩子，先看能不能只对 ASCEND 放宽） | host 6.5ms / 1024 launch，是唯一量级正确的瓶颈；差额等新 `lch` 列确认 |
-| 2 | host dispatch 本身（2.6ms/realize） | 小张量时占 60% 以上，真模型会放大；先 profile 分清调度与 launch |
-| 3 | D2H（固定 1.77ms + ~1.0GB/s） | 只影响 `.numpy()`，真训练不每步拷回 |
-| 4 | Cube | 能力项，独立推进 |
+| 1 | **host dispatch 2.37ms/realize** | 占了小张量 realize 的 97%；`prof` 指向 `ops.py` 的 rewrite/walk。这是 tinygrad 级的开销，不是 ASCEND 特有的，但它是现在唯一的墙 |
+| 2 | **设备侧 14GB/s 是带宽还是每 block 延迟** | 未测。`A_COALESCE=8/16` 固定每 block 大小、成倍增加 block 数：若 `lch` 不变 ⇒ 带宽墙（单核到此为止）；若随 block 数变 ⇒ 延迟墙 ⇒ 值得突破 `repeats<=255`（一个 block 里两条直线向量调用，用不同的 UB 对，没有 WAR/RAW —— 和已证伪的"同一对 UB 跑多片"不是一回事） |
+| 3 | D2H（固定 1.7ms + 1.0GB/s） | 只影响 `.numpy()` |
+| 4 | Cube | 能力项 |
 
 `_unroll` / `A_UNROLL` 已删（依据见 `ARCHS.md`：两份同一份机器码在卡上错法不同 ⇒ 竞态）。

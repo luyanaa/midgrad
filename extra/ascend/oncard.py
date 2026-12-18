@@ -646,9 +646,10 @@ def sweep() -> int:
     from tinygrad.runtime.support import cce_arch
     cores = dev.arch_info.max_blocks or 1
     print(f"{dev.arch_info.name}: {cores} vector core(s), UB {dev.arch_info.ub_size}B, {dev.arch_info.coupling}")
-    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'host':>9} {'lch':>9} {'copy':>9} {'GB/s':>8}  (x*3.0, fp32)")
-    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'us':>9} {'ms':>9} {'':>8}  tb = tinygrad's grid (one block per 128 elements),")
-    print(f"{'':>10} {'':>6} {'':>7} {'realize':>9} {'launch':>9} {'D2H':>9} {'kernel':>8}  blocks = what one launch carries; lch = us per launch.")
+    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'host':>9} {'lch':>9} {'copy':>9} {'GB/s':>8} {'lchs':>5}  (x*3.0, fp32)")
+    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'us':>9} {'ms':>9} {'':>8} {'':>5}  tb = tinygrad's grid (one block per 128 elements),")
+    print(f"{'':>10} {'':>6} {'':>7} {'realize':>9} {'launch':>9} {'D2H':>9} {'kernel':>8} {'':>5}  blocks = blocks per launch, lchs = launches per realize.")
+    print(f"{'':>10} {'':>6} {'':>7} {'':>9} {'':>9} {'':>9} {'':>8} {'':>5}  device time = lch * lchs; host - that = tinygrad's dispatch.")
     # one child per size: a wrong pipe sync hangs the core, and a hang must cost one line, not the table
     for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
       try:
@@ -719,7 +720,38 @@ def sweep1(n:int) -> int:
       lch = (time.perf_counter() - t0) / (bursts * len(keep)) * 1e6
   dev_ms = lch * len(calls) / 1e3                            # what the launches of one realize cost
   gbs = (n * 4 * 2) / (dev_ms * 1e6) if dev_ms else 0.0      # one read + one write per element
-  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {lch:>9.2f} {copy:>9.3f} {gbs:>8.2f}")
+  # `lchs` is not decoration: with coalescing a realize is often a *single* launch carrying the whole
+  # grid, so `lch` is the price of that one launch and the device time is `lch * lchs`. Reading `lch` as
+  # "one of 1024 launches" turned 2.4ms of device time into a 0.03 GB/s mystery.
+  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {lch:>9.2f} {copy:>9.3f} {gbs:>8.2f} {len(calls):>5}")
+  return 0
+
+def prof(n:int=1<<16, top:int=18) -> int:
+  """Who spends a realize: cProfile over a warm loop, sorted by own time.
+
+  `sweep` says a realize costs ~2.4ms while one launch is 66us, so ~97% of it is host side and a guess
+  would be worthless. This prints the functions that actually burned it. Runs under A_MOCK too: the
+  scheduling path is the same, only the `rt*` calls drop out.
+  """
+  import cProfile, pstats, io
+  import numpy as np
+  from tinygrad import Tensor, Device
+  from tinygrad.helpers import Context
+  with Context(DEV="ASCEND"):
+    dev = Device["ASCEND"]
+    x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
+    (x * 3.0).realize()                                   # warm: compile, allocate, register once
+    dev.synchronize()
+    pr = cProfile.Profile()
+    pr.enable()
+    for _ in range(20): (x * 3.0).realize()
+    pr.disable()
+    dev.synchronize()
+    out = io.StringIO()
+    pstats.Stats(pr, stream=out).sort_stats("tottime").print_stats(top)
+  lines = [l for l in out.getvalue().splitlines() if l.strip()]
+  print(f"PROF on {dev.arch}, N={n}, 20 realizes, mock={getattr(dev, 'mock', False)}")
+  for l in lines[3:]: print(l)
   return 0
 
 def whoami() -> int:
@@ -790,7 +822,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep1", "sweep", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "prof", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -818,6 +850,7 @@ def main() -> int:
   if cmd == "case": return child(rest[0])
   if cmd == "sweep1": return sweep1(int(rest[0]))
   if cmd == "sweep": return sweep()
+  if cmd == "prof": return prof(int(rest[0]) if rest else (1 << 16))
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
 
