@@ -472,7 +472,8 @@ def p9_plan(text: str) -> tuple[int, int, int, str] | None:
   """(chunk, chunks, per_block, source) for the element-wise kernel in a DEBUG dump."""
   for src in p9_kernels(text):
     chunk = sorted({int(m) for m in re.findall(r"c\*(\d+)", src)})
-    loop = re.search(r"for \(int c = 0; c < (\d+); \+\+c\)", src)
+    # a single-bank loop steps by one, the ping-pong loop (two banks) by two
+    loop = re.search(r"for \(int c = 0; c < (\d+); (?:\+\+c|c \+= 2)\)", src)
     per_block = sorted({int(m) for m in re.findall(r"(?:get_block_idx|GetBlockIdx)\(\)\*(\d+)", src)})
     if loop and len(chunk) == 1 and per_block: return chunk[0], int(loop.group(1)), per_block[0], src
   return None
@@ -509,10 +510,79 @@ def probe_p9() -> None:
          bool(c and b and n) and b.group(1) == c.group(1) and int(n.group(1)) * int(c.group(1)) == 128,
          f"broadcast={b.group(1) if b else '-'} chunk={c.group(1) if c else '-'} chunks={n.group(1) if n else '-'}")
 
+def probe_p10() -> None:
+  print("\nP10 -- double buffering (MTE2 runs ahead of V, two UB banks)")
+  # 768B of UB with two 128B chunks worth of data per bank: the split lands on 32 elements per chunk,
+  # so 4 chunks, which is an even number -- the unrolled pair loop needs that.
+  src = p7_source("dav-m100", "mul", A_UB_SIZE="768")
+  k = [x for x in p9_kernels(src) if "vmuls" in x]
+  k = k[0] if k else ""
+  pair = re.search(r"for \(int c = 0; c < (\d+); c \+= 2\)", k)
+  banks = re.findall(r"#define ub\d+ \(\(__ubuf__ float\*\)(\d+)\)", k)
+  record("two banks are laid out in UB", banks == ["0", "256"] and pair is not None,
+         f"slots={banks} pair loop={pair.group(0) if pair else '-'}")
+  # the whole point: the prefetch of the next chunk is issued before this chunk is computed
+  pre = k.find("get_block_idx()*128+(c+1)*32")
+  cmp = k.find("vmuls(")
+  record("prefetch is issued before the compute", 0 < pre < cmp, f"prefetch@{pre} compute@{cmp}")
+  record("the two banks use their own event ids",
+         "EVENT_ID1);" in k and k.count("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID") == 2
+         and "if (c + 2 < 4) {" in k, "EV0/EV1 alternate, tail guard present")
+  built, err = p9_compile(k, "dav-m100")
+  record("the ping-pong kernel builds", built, "" if built else err)
+
+  # the same shape in AscendC: HardEvent pairs, two banks per TBuf
+  k2 = [x for x in p9_kernels(p7_source("dav-c100", "mul", A_UB_SIZE="768", A_ASCENDC="1")) if "Muls" in x]
+  k2 = k2[0] if k2 else ""
+  record("AscendC ping-pong uses the four HardEvent pairs",
+         all(f"HardEvent::{e}" in k2 for e in ("MTE2_V", "V_MTE2", "V_MTE3", "MTE3_V")) and "d0[32]" in k2)
+  built2, err2 = p9_compile(k2, "dav-c100")
+  record("the AscendC ping-pong kernel builds", built2, "" if built2 else err2)
+
+  # it is a knob, and a fill has nothing to prefetch so it never double buffers
+  off = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="768", A_PINGPONG="0")) if "vmuls" in x]
+  record("A_PINGPONG=0 keeps one bank", bool(off) and "c += 2" not in off[0] and "for (int c = 0; c < 2; ++c)" in off[0])
+  fill = [x for x in p9_kernels(p7_source("dav-m100", "fill", A_UB_SIZE="300")) if "unsigned int" in x]
+  record("a fill never double buffers", bool(fill) and "c += 2" not in fill[0])
+
+def probe_p11() -> None:
+  print("\nP11 -- the grid is tinygrad's decision (and where it comes from)")
+  # the block count is not ours: codegen/opt/heuristic.py caps the local size at 32 and the whole
+  # workgroup at 128 elements, so blocks == N/128 regardless of how many cores the part has. Pin the
+  # two constants this analysis rests on -- if upstream changes them, this probe says so.
+  heur = (REPO/"tinygrad/codegen/opt/heuristic.py").read_text()
+  record("heuristic still caps local at 32 / 128 elements",
+         "[32] * (axis == 0)" in heur and "local_size * x <= 128" in heur,
+         "codegen/opt/heuristic.py, the local-group block")
+
+  from tinygrad.runtime.support import cce_arch
+  cap = cce_arch.arch("Ascend910B1").max_blocks
+  def blocks_for(n:int) -> tuple[list[int], str]:
+    code = ("from tinygrad import Tensor, Device, dtypes\n"
+            "from tinygrad.helpers import Context\n"
+            "with Context(DEV='ASCEND'):\n"
+            "  d = Device['ASCEND']\n"
+            f"  (Tensor.ones({n}, dtype=dtypes.float32) * 3.0).realize()\n"
+            "  print('BLOCKS ' + ' '.join(str(b) for _,b,_ in d.launches))\n")
+    out = run([sys.executable, "-c", code], env=dict(os.environ, A_MOCK="1", A_ARCH="dav-c220-vec", CCACHE="0",
+                                                     CACHELEVEL="0")).stdout
+    got = [int(x) for x in out.split("BLOCKS")[-1].split()] if "BLOCKS" in out else []
+    return got, out
+
+  for n, want in ((1024, 8), (8192, 64), (1 << 20, 8192)):
+    got, out = blocks_for(n)
+    record(f"N={n} gives {want} blocks", got and set(got) == {want}, f"{got} (one block = 128 elements)")
+  # a 48-core part: 8 blocks is 16% occupancy, 8192 blocks is 170 waves of 512B tiles
+  record("the grid under-fills a 48-core part on a small tensor", 8 <= cap // 4, f"8 of {cap} cores")
+  _, out = blocks_for(1024)
+  record("under-fill is reported", "occupancy" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
+  _, out = blocks_for(1 << 20)
+  record("over-subscription is reported", "in waves" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
+
 # ---------------------------------------------------------------- main
 
 PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
-          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9}
+          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11}
 
 def main() -> int:
   if len(sys.argv) > 2 and sys.argv[1] == "arch": probe_arch_one(sys.argv[2]); return 0
