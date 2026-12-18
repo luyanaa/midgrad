@@ -1,0 +1,222 @@
+# `--arch` 分档：三代、两类、每个核自己的 ISA
+
+`--cce-aicore-arch=` 不是一维的开关。三个维度互相独立，必须分开记：
+
+1. **代际（generation）**：Atlas 三代，1 = `dav-c100`/`dav-m100`，2 = `dav-c220`/`dav-m200(-vec)`，3 = `dav-c310`/`dav-m300`/`dav-m310`。
+2. **架构类（family）**：`split` = cube 与 vector 是物理分开的两个核（`cube_vector_combine=split`、`core_type_list=CubeCore,VectorCore`、`vector_core_cnt = 2×ai_core_cnt`）；`fused` = 一个 AICore 内含 cube+vector、共享 UB；`hybrid` = 同一硅片上两种模式都有。
+3. **ISA**：那个核上有哪些 intrinsic、支持哪些 dtype。
+
+**代际和架构类不可互推**：第一代 fused、第二代 split、第三代又 fused 回去。这正是不能只按一个维度分档的原因。
+
+前两个维度在 `compiler/data/platform_config/*.ini` 里能读到；第三个维度**任何文件都没写**，只存在于 ccec 的 feature gate 里，所以是**测出来的**（`extra/ascend/probe_archs.py`）。
+
+## 分档总表（ISA 列全部实测）
+
+| arch | 代 | 类 | tier | UB | core | 标量浮点 | vadd(f32) | vexp(f32) | vsqrt(f32) |
+|---|---|---|---|---|---|---|---|---|---|
+| `dav-c100` | 1 | fused | `classic` | 262144 | 32 | 是 | 是 | 是 | 是 |
+| `dav-m100` | 1 | fused | `classic` | — | — | **否** | 是 | **否** | **否** |
+| `dav-c220-cube` | 2 | split | `no-dma` | — | — | ? | ? | ? | ? |
+| `dav-c220-vec` | 2 | split | `classic` | 196608 | 24 | 是 | 是 | 是 | 是 |
+| `dav-m200` | 2 | fused | `classic` | 262144 | 10 | 是 | 是 | 是 | 是 |
+| `dav-m200-vec` | 2 | fused | `classic` | 262144 | 10 | 是 | 是 | 是 | 是 |
+| `dav-m201` | 2 | fused | `classic` | — | — | 是 | 是 | 是 | 是 |
+| `dav-m210-vec` | 2 | fused | `unprobed` | 262144 | 10 | ? | ? | ? | ? |
+| `dav-c310` | 3 | hybrid | `no-kernel-api` | 253952 | 8 | ? | 否 | 否 | 否 |
+| `dav-c310-vec` | 3 | split | `no-kernel-api` | — | — | 否 | 否 | 否 | 否 |
+| `dav-m300` | 3 | hybrid | `ascendc` | 253952 | 1 | 是 | 否 | 否 | 否 |
+| `dav-m310` | 3 | fused | `ascendc` | 253952 | 4 | 是 | 否 | 否 | 否 |
+| `dav-310r6` | — | hybrid | `unprobed` | 253952 | 24 | ? | ? | ? | ? |
+| `dav-l100` | — | fused | `classic` | — | — | 是 | **否** | 否 | 否 |
+| `dav-l200` | — | fused | `classic` | — | — | 是 | **否** | 否 | 否 |
+| `dav-l210` | — | fused | `no-dma` | — | — | ? | ? | ? | ? |
+| `dav-l300` | — | fused | `no-kernel-api` | — | — | 是 | 否 | 否 | 否 |
+| `dav-n350` | — | fused | `no-dma` | 32768 | 1 | ? | ? | ? | ? |
+| `dav-s200` | — | fused | `classic` | 196608 | 1 | 是 | **否** | 否 | 否 |
+| `dav-t100` | — | fused | `classic` | — | — | 是 | **否** | 否 | 否 |
+| `dav-t200` | — | fused | `classic` | — | — | 是 | **否** | 否 | 否 |
+| `dav-t300` | — | hybrid | `no-kernel-api` | 30720 | 1 | 是 | 否 | 否 | 否 |
+
+`—` = 这个 toolkit 没说（不猜，代码里是 `None`，用之前必须补上）；`?` = 没测。
+
+## 拓扑：A1（紧耦合）vs A2（解耦）—— 排布数据流的分水岭
+
+代际/架构类/ISA 之外还有一条更本质的轴：**Cube 与 Vector 是不是同一个核**。这条轴决定了同一个算子
+该在一个 kernel 里写完，还是拆成两次 launch 加跨核同步。
+
+前一代（Ascend 310 / 310P / 910A）：一个 AI Core 内含 Cube + Vector + Scalar，**共享 UB 与 L0C**，
+Cube 的结果（L0C）可以直接交给 Vector，不经过外部存储。
+
+Atlas A2（Ascend 910B）：AIC 与 AIV 是**物理分离**的两个核，各自有独立的 Scalar 控制流与指令队列，
+**1 AIC : 2 AIV**；L1（512KB）/ L0C（128KB）归 AIC，UB（192KB）归每个 AIV 各自所有。两者之间
+**没有片上私有总线**，只能经 GM（实际驻留 L2）交换，并且要用 `CrossCoreSetFlag/CrossCoreWaitFlag` 显式同步。
+
+这两句话在 `platform_config/*.ini` 里是**明文**的，不需要猜：
+
+| SoC | `core_type_list` | `cube_vector_combine` | ai_core | vector_core | L1 | L0C | UB | 拓扑 |
+|---|---|---|---|---|---|---|---|---|
+| `Ascend910A` | `AICore` | — | 32 | 0 | 1 MB | 256 KB | 256 KB（共享） | `coupled` |
+| `Ascend310P3` | `AICore,VectorCore` | — | 8 | 7 | 1 MB | 256 KB | 256 KB（共享） | `coupled` |
+| `Ascend910B1` | `CubeCore,VectorCore` | `split` | 24 | **48** | 512 KB | 128 KB | **192 KB × 2** | `decoupled` |
+| `Ascend310B1` | `AICore,VectorCore,CubeCore` | `fuse,split` | 1 | 1 | 1 MB | 128 KB | 248 KB | `hybrid` |
+| `dav-m100` | 无 ini | — | — | — | — | — | 未知 | `coupled`（按代际） |
+
+`vector_core_cnt / ai_core_cnt` 就是配比：910B 的 `48 / 24 = 2`，即 1 AIC : 2 AIV。
+代码里对应 `CCEArch.coupling / aiv_per_aic / cube_vector_path / needs_crosscore / ub_total_vector / max_blocks /
+strategy()`，`probes.py p8` 把上表整张固化。
+
+### 数据流：两条路不能混用
+
+```
+【紧耦合, A1】GM ─(MTE2)→ L1 ─(MTE1)→ L0A/L0B → Cube → L0C ─(直连/经 UB)→ Vector ─(MTE3)→ GM
+【解耦,   A2】[AIC] GM ─(MTE2)→ L1 → L0A/L0B → Cube → L0C ─(FixPipe: 量化/转精度/bias/ReLU)→ GM / L2
+              [AIV] GM/L2 ─(MTE2)→ UB(192KB) → Vector ─(MTE3)→ GM
+```
+
+A2 多出来的 **FixPipe + BiasTable / Fixpipe Buffer** 让反量化、FP32→FP16/BF16、加 bias、ReLU 在 L0C
+写回的沿途就做完，不唤醒 AIV；真正需要 Vector 的复杂后处理（Softmax/LayerNorm/RoPE）才落 L2 再被 AIV 读回。
+
+### 对我们的排布的实际影响
+
+1. **UB 预算按 AIV 算**：A2 的 `ub_size=196608` 是**每个 AIV** 的，整芯片 384KB。我们的 emitter 现在的
+   `assert ub <= ub_size` 正好是 per-AIV 口径（对），但绝不能拿 384KB 去分块。
+2. **blockDim = 向量核数**：A2 上 `blockDim` 是 48 而不是 24。按 AI 核数切的 grid 会让一半向量单元闲着
+   ——`AscendProgram.warn_grid()` 现在会在 `blocks > max_blocks` 时打一次提示。
+3. **cube 与 vector 的拆合**：A1 上应该把后处理**融进同一个 kernel**（L0C→UB 不过内存）；A2 上必须拆成
+   两次 launch，中间结果过 GM/L2，并用 `CrossCoreSetFlag/CrossCoreWaitFlag` 同步（FlashAttention 那种
+   Cube-Vector 流水就是靠这个 + L2 带宽掩盖往返延迟）。
+4. **所以 P2 的分块参数要分档**：A1 一个 block 可用满 256KB UB；A2 每 AIV 192KB、块数是 2×AI 核数，
+   ping-pong 双缓冲的粒度也不同。这就是"排布 A1 和 A2 的数据流要用不同策略"的代码落点。
+
+## 五个 tier，各自的规则
+
+`--arch` 的第二条正交轴是**用哪套编程接口**，同样是测出来的：
+
+| tier | arch | 可用接口 | codegen |
+|---|---|---|---|
+| `classic` | c100, m100, c220-vec, m200(-vec), m201, l100, l200, s200, t100, t200, 310r6 | 裸 intrinsic（部分还有 AscendC） | `CCERenderer` |
+| `ascendc` | **m300, m310** | 只有 AscendC | `CCEAscendCRenderer` |
+| `no-kernel-api` | c310, c310-vec, t300, l300 | 两套都没有 | 无法 target |
+| `no-dma` | c220-cube, n350, l210, m210-vec | 连 `copy_gm_to_ubuf` 都没有 | 无法 target |
+| `unprobed` | — | 名字 ccec 认识但没测 | 不 gate，让 ccec 判定 |
+
+`ascendc` 这一列同样是实测的，而且和 toolkit 里每架构的 impl 目录一一对上：
+
+```
+ascendc/include/basic_api/impl/dav_{c100,c220,m200,m300,m310}     ← 有目录
+ascendc=yes : dav-c100 c220-vec m200 m200-vec m300 m310
+ascendc=error: dav-m100 m201 m210-vec c310(-vec) l100 l200 s200 t100 t200 t300 l300 310r6
+```
+
+注意两个反直觉的点：**`dav-m100` 没有 AscendC 后端**（它只能走裸 intrinsic，而裸 intrinsic 又不给标量浮点 —— 所以 m100 的浮点必须由我们自己发向量指令）；**`dav-m201` 也没有**，尽管它和 m200 是同一代。
+
+## AscendC 这条路长什么样
+
+同一套单 tile 模型，只是换一套原语。`CCEAscendCRenderer` 生成的东西：
+
+```cpp
+#include "kernel_operator.h"
+using namespace AscendC;
+#define data0_1024 d0
+#define data1_1024 d1
+
+extern "C" __global__ [aicore] void E_8_32_4(GM_ADDR p0, GM_ADDR p1) {
+  TPipe pipe;
+  TBuf<TPosition::VECCALC> b0;
+  TBuf<TPosition::VECCALC> b1;
+  pipe.InitBuffer(b0, 4096);
+  LocalTensor<float> d0 = b0.Get<float>();
+  GlobalTensor<float> g0;  g0.SetGlobalBuffer((__gm__ float*)p0);
+  ...
+  DataCopy(d1, g1, 1024);
+  SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+  for (int lid = 0; lid < 32; ++lid) {
+    int gidx0 = (int)GetBlockIdx();   /* 8 */
+    data0_1024(alu0) = (val3*3.0f);   /* 元素访问，不是指针运算 */
+  }
+  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+  WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+  DataCopy(g0, d0, 1024);
+}
+```
+
+关键点：AscendC 的 `LocalTensor` **有元素访问 `d(i)` 但没有指针运算**（`d + i` 会被解析成向量加法的重载，直接编译失败）。所以 `render_access` 被重写成 `d(idx)`，tinygrad 逐 lane 的 body 其余部分原样保留。
+
+**选哪个 emitter 不需要配置**：两个 renderer 各自在构造时 gate 自己的 arch，tinygrad 的 `select_first_inited` 自然选出能用的那个；`A_ASCENDC=1` 可以在两套都支持的 classic arch 上强制走 AscendC。
+
+## AscendC 的头文件
+
+```
+-I<toolkit>/aarch64-linux/ascendc/include
+-I.../ascendc/include/basic_api
+-I.../ascendc/include/basic_api/interface
+-I.../ascendc/include/basic_api/impl        ← kernel_tpipe_impl.h / kernel_tensor_impl.h 在这
+-I.../ascendc/include/highlevel_api
+```
+
+注意 toolkit 里有两套 `ascendc`：`aarch64-linux/include/ascendc/`（有 `kernel_operator.h` 但**没有** `impl/`，直接 `#include` 会 `kernel_tpipe_impl.h not found`）和
+`aarch64-linux/ascendc/include/`（完整）。只有后者能用。
+
+## 三条必须遵守的硬规则（都由 probe 得出）
+
+1. **永远不要用 `-cube` 的 arch 名**。`dav-c220-cube` 上 `copy_gm_to_ubuf` 直接
+   `does not support the given target feature` —— 我们的 kernel 是 AIV 代码，必须用 SoC 的 `-vec` arch。
+   `cce_arch.arch("dav-c220")` 会自动解析成 `dav-c220-vec`。
+2. **`vadd` 存在 ≠ 全 dtype 存在**。`dav-s200`/`dav-t100`/`dav-t200`/`dav-l100`/`dav-l200` 上 `vadd` 只有
+   fp16 和 int，**没有 fp32**；`dav-m100` 有 fp32 的 `vadd/vmul`，但 `vexp/vln/vrelu` 只有 fp16、`vsqrt` 完全没有。
+   所以 dtype 必须逐 op 查表，不能按 arch 一把梭。
+3. **标量浮点只有 m100 和 c310 不支持**。其余 arch 上逐 lane 的 `uc[i] = ua[i] + 1.0f` 是合法的，
+   所以"per-lane 标量 emitter"在 `classic` tier 上（除 m100）今天就能跑；m100 才是必须走向量路径的那个。
+
+## 代码里怎么体现
+
+`tinygrad/runtime/support/cce_arch.py`：
+
+- `soc_table()` 解析 65 个 SoC ini → `CCEArch`（ub_size / ub_block / ub_burst / vec_calc / core 数 / l1 / l0c / smask / family / generation）；
+  **优先取 `CCEC_AIV_version`**，绝不悄悄落到 cube arch。
+- `ISA` / `SCALAR_FP` 是上表的机器可读版本，注释里写明是 probe 生成、不要手改。每格三字符
+  `hfi`，取值为 `y`（编译通过）/ `n`（该核 gate 掉）/ `u`（不知道，probe 的签名写错了 → 不 gate）。
+- `arch(name)` 接受 dav 名或 SoC 名；裸 split arch → 落到 `-vec`。
+- `CCEArch.require_vectors()` 按 tier 抛 `ArchNotSupported`，把"为什么不行"写进异常。
+- `CCEArch.require_scalar_fp()` 在 `render_kernel` 里检查 kernel 是否含逐元素浮点运算。
+- `ub_size is None` 时**不**给默认值：`dav-m100` 没有 platform ini，就必须 `A_UB_SIZE` 或从真卡读。
+
+`extra/ascend/probe_archs.py` 重新生成上表：
+
+```
+python extra/ascend/probe_archs.py                       # 打印
+python extra/ascend/probe_archs.py --json arch.json      # 落盘，用来 diff 我们的表
+```
+
+CANN 升级后跑一次 diff，任何一格变了都是必须跟的变更。
+
+## 本机实测的端到端结果
+
+同一段 tinygrad 图（int 一份 + float 一份），每个 arch 一个进程，全部由 ccec 编出真 ELF。
+P1.7 之后 float 不再靠标量浮点，所以 dav-m100 也从"被拒绝"变成"走向量指令编过去"：
+
+```
+dav-c100        int OK, fp OK      裸 intrinsic
+dav-c220-vec    int OK, fp OK      裸 intrinsic
+dav-m200(-vec)  int OK, fp OK      裸 intrinsic
+dav-m201/l200   int OK, fp OK      裸 intrinsic（无 platform ini，UB 未知）
+dav-s200        int OK, fp OK      裸 intrinsic（fp 走标量；向量路径对它拒绝猜）
+dav-t200        int OK, fp OK      裸 intrinsic
+dav-m100        int OK, fp OK      fp = 整块向量指令（fill 走位型存储）
+dav-m300        int OK, fp OK      AscendC emitter（fp 走 Duplicate/Muls/Adds）
+dav-m310        int OK, fp OK      AscendC emitter
+dav-c220-cube   int 被拒绝（cube 核没有 MTE2）
+dav-c310        int 被拒绝（两套接口都没有）
+dav-310r6       int 被拒绝（ccec 认识 copy_ubuf_to_gm 的签名，但对这个 arch 关掉了这个 feature）
+```
+
+`python extra/ascend/probes.py p5` 固化前两项，`p7` 固化"每个 arch 生成的到底是哪种形态"。
+
+## P1.7 之后：ISA 又多了一维 dtype
+
+`arch.has(op, dtype)` 的第二维是必须的：`dav-m100` 的 `vadds/vmuls` 对 half/float 是 `y`，对 **int 是 `n`**，
+而 `vadd/vmul/vmax` 对 int 是 `y`。所以"m100 能不能做这个算子"必须连 dtype 一起问，
+gate 写成 `has(op, kind) is not True -> 退回逐 lane`（kind ∈ half/float/int）。
+AscendC 侧同理：int 的 `Adds/Muls/Duplicate` 在 c100/m300 上会命中一个被 gate 掉的 `vadds` 变体，
+所以 AscendC 只对 float tile 走向量路径，int 保留原来的逐 lane body。
