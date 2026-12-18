@@ -452,6 +452,32 @@ BARE_N:dict[str, int] = {"sysvars": 8, "grid_mul": 1024, "grid_mul_sync": 1024, 
                          "unroll_mul": 1024, "unroll_mul_sync": 1024}
 BARE_PRINT = {"sysvars"}          # no expected values: the numbers themselves are the answer
 
+def emitted_sources() -> list[tuple[str, str]]:
+  """The emitter's own kernel for `x * 3.0`, and the same text with the block index pinned to 0.
+
+  The card says the unrolled body is wrong while the hand-written eight-slice kernel is exact, so the
+  difference is inside the emitted text. These two variants split it in half: if only the pinned one is
+  right, the runtime GM address is the problem; if both are wrong, the body is.
+  """
+  import numpy as np
+  import tinygrad.renderer.cce as cce
+  from tinygrad import Tensor
+  from tinygrad.helpers import Context
+  srcs: list[str] = []
+  orig = cce.CCECompiler.compile
+  cce.CCECompiler.compile = lambda self, src: (srcs.append(src), orig(self, src))[1]  # type: ignore[method-assign]
+  try:
+    with Context(DEV="ASCEND"):
+      x = Tensor(np.linspace(-1, 1, 1024).astype(np.float32))
+      (x * 3.0).realize()
+  finally:
+    cce.CCECompiler.compile = orig  # type: ignore[method-assign]
+  mul = [x for x in srcs if "MulsImpl" in x]
+  if not mul: return []
+  src = mul[0]
+  span = 1024
+  return [("emitted", src), ("emitted_const", src.replace(f"(int)get_block_idx()*{span}", "0"))]
+
 def bare(only:list[str]|None=None) -> int:
   """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
   import ctypes
@@ -466,8 +492,46 @@ def bare(only:list[str]|None=None) -> int:
   print(f"BARE on {dev.arch}: magic 0x{binary_magic(dev.arch_info):08x} ({os.environ.get('A_MAGIC', 'aivec')}), "
         f"blockDim {blocks_env} unless the case pins one, extra ccec flags {os.environ.get('A_CCE_FLAGS', '-')}")
   names = [n for n in BARE if only is None or n in only]
+  if only and "emitted" in only: names = [*names, "emitted"]
   bad = 0
   for name in names:
+    if name == "emitted":
+      # the emitted kernel itself, and the same with the runtime address pinned: see emitted_sources()
+      import re as _re
+      for label, esrc in emitted_sources():
+        try: elib = CCECompiler(dev.arch, ascendc="kernel_operator" in esrc).compile(esrc)
+        except Exception as e:
+          print(f"  {label:14s} COMPILE-FAIL {str(e).splitlines()[0][:150]}"); bad += 1; continue
+        m = _re.search(r"__b(\d+)\(", esrc)
+        eblocks = int(m.group(1)) if m else 8
+        # the emitted signature is (g0 = out, g1 = in) -- the reverse of the hand-written cases here
+        est = [dev.allocator._alloc(512 * 8, BufferSpec()) for _ in range(2)]
+        ex = np.linspace(-1, 1, 1024).astype(np.float32)
+        dev.allocator._copyin(int(est[1].buf), memoryview(ex))
+        efn = _re.search(r"void (\w+)\(", esrc)
+        try:
+          stub = dev.register_kernel(efn.group(1), elib)
+          args = b"".join(int(x.buf).to_bytes(8, "little") for x in est)
+          cbuf = ctypes.create_string_buffer(args, len(args))
+          ops.rt("rtKernelLaunch", ctypes.c_void_p(stub), ctypes.c_uint32(eblocks), ctypes.cast(cbuf, ctypes.c_void_p),
+                 ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
+          ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
+          out = np.empty(1024, np.float32)
+          dev.allocator._copyout(memoryview(out), int(est[0].buf))
+          want = ex * np.float32(3.0)
+          off = np.flatnonzero(~np.isclose(out, want, rtol=1e-3, atol=1e-3))
+          if off.size == 0: print(f"  {label:14s} OK         blockDim={eblocks}, max_abs_err=0")
+          else:
+            print(f"  {label:14s} WRONG      blockDim={eblocks}, {off.size}/1024 off, first {off[:6].tolist()}")
+            print(f"                 got  {out[off[:6]].tolist()}"); print(f"                 want {want[off[:6]].tolist()}")
+            bad += 1
+        except Exception as e:
+          print(f"  {label:14s} FAIL       {e}"); bad += 1
+        finally:
+          for x in est:
+            try: ops.rt("rtFree", ctypes.c_void_p(x.buf))
+            except Exception: pass
+      continue
     src, nparams, why, own_blocks = BARE[name]
     blocks = own_blocks or blocks_env
     try: lib = CCECompiler(dev.arch, ascendc="kernel_operator" in src).compile(src)

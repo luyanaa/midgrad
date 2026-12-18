@@ -160,7 +160,10 @@ class CCERenderer(CStyleLanguage):
     So the emitter unrolls by a constant instead: `k` doubles until the launch fits the vector cores,
     up to `max_slices`. `1` means "do not unroll" and keeps the previous kernel byte for byte.
     """
-    if nblk is None or nblk <= 1 or not getenv("A_UNROLL", 1): return 1
+    # A_UNROLL=0 off, A_UNROLL=1 the default cap, A_UNROLL=n pins how many slices (an experiment knob)
+    knob = getenv("A_UNROLL", 1)
+    if nblk is None or nblk <= 1 or knob == 0: return 1
+    max_slices = max_slices if knob == 1 else knob
     cores = max(1, self.arch_info.max_blocks or 1)
     k = 1
     while k < max_slices and -(-nblk // k) > cores: k *= 2
