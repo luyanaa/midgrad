@@ -195,7 +195,12 @@ def probe_p4() -> None:
         with tempfile.TemporaryDirectory() as d:
           o = pathlib.Path(d) / "k.o"
           o.write_bytes(lib)
-          record("recompiled ELF is an AIV relocatable object", "__aicore_rel_binary" in objdump(o, "-h"), f"{len(lib)} bytes")
+          # --cce-aicore-only: what the driver loads is an elf64-hiipu image with the code in .text.
+          # Without the flag ccec emits a *host* object (elf64-littleaarch64) with the kernel parked in a
+          # relocatable __aicore_rel_binary section -- loading that runs aarch64 host code on the core.
+          hdr = objdump(o, "-h")
+          record("a device kernel is an elf64-hiipu image with .text", "hiipu" in hdr and ".text" in hdr
+                 and "__aicore_rel_binary" not in hdr, f"{len(lib)} bytes")
       # dav-m100 has no scalar float unit at all, so this used to be refused here. Since P1.7 the body is
       # whole-tile vector intrinsics, which m100 does have: this is the check that the fp hole is closed.
       # (the emitted form is checked in P7; here the point is that the gate no longer refuses it)

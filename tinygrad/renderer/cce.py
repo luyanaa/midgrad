@@ -39,8 +39,8 @@ def ascendc_includes() -> list[str]:
           f"-I{root}/highlevel_api"]
 
 class CCECompiler(Compiler):
-  def __init__(self, arch:str="dav-m100", opt:str="-O2", ascendc:bool=False):
-    self.arch, self.opt, self.ascendc = arch, opt, ascendc
+  def __init__(self, arch:str="dav-m100", opt:str="-O2", ascendc:bool=False, aicore_only:bool=True):
+    self.arch, self.opt, self.ascendc, self.aicore_only = arch, opt, ascendc, aicore_only
     super().__init__(f"compile_cce_{'ascendc_' if ascendc else ''}{arch}")
 
   def compile(self, src:str) -> bytes:
@@ -49,6 +49,7 @@ class CCECompiler(Compiler):
       s.write_text(src)
       ccec = find_ccec()
       args = [ccec, f"--cce-aicore-arch={self.arch}", "-x", "cce", "-std=c++17", self.opt, "-c", str(s), "-o", str(o)]
+      if self.aicore_only: args.append("--cce-aicore-only")
       if self.ascendc: args += ascendc_includes()
       if DEBUG >= 3: print("CCEC " + " ".join(args))
       r = subprocess.run(args, capture_output=True)
