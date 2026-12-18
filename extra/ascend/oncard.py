@@ -137,45 +137,45 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
           "dispatch: register, launch, sync -- no instruction executed", None),
   "dma": (BARE_GM.format(fn="bare_dma", body="\n".join([
             "  __ubuf__ float* u = (__ubuf__ float*)0;",
-            "  copy_gm_to_ubuf(u, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  copy_gm_to_ubuf(u, p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
+            "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 16, 0, 0);"])), 2,
           "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute", None),
   "asc_nop": (BARE_AS.format(fn="bare_asc_nop", body="  (void)p0; (void)p1;"), 2,
           "the AscendC translation unit itself: same empty body, only the include and the prologue differ", None),
   "asc_nop_dma": (BARE_AS.format(fn="bare_asc_nop_dma", body="\n".join([
             "  __ubuf__ float* u = (__ubuf__ float*)0;",
-            "  copy_gm_to_ubuf(u, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  copy_gm_to_ubuf(u, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
+            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, u, 0, 1, 16, 0, 0);"])), 2,
           "the dma body, compiled as AscendC instead of raw", None),
   "asc_pipe_ub0": (BARE_AS.format(fn="bare_asc_pipe_ub0", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
             "  (void)u;",
-            "  copy_gm_to_ubuf((__ubuf__ float*)0, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  copy_gm_to_ubuf((__ubuf__ float*)0, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, (__ubuf__ float*)0, 0, 1, 4, 0, 0);"])), 2,
+            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, (__ubuf__ float*)0, 0, 1, 16, 0, 0);"])), 2,
           "TPipe + InitBuffer, but the DMA still at UB 0: separates TPipe itself from the address it hands out", None),
   "asc_tbuf": (BARE_AS.format(fn="bare_asc_tbuf", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
             "  __ubuf__ float* r = (__ubuf__ float*)u.GetPhyAddr();",
-            "  copy_gm_to_ubuf(r, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  copy_gm_to_ubuf(r, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, r, 0, 1, 4, 0, 0);"])), 2,
+            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, r, 0, 1, 16, 0, 0);"])), 2,
           "TPipe/TBuf alone: the AscendC allocator, but the copy done with raw intrinsics", None),
   "asc_copy": (BARE_AS.format(fn="bare_asc_copy", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
@@ -209,7 +209,7 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
   "micro_scope4": (BARE_MICRO.format(fn="bare_micro_scope4", body="\n  ".join([
             "__ubuf__ float* src = (__ubuf__ float*)0;",
             "__ubuf__ float* dst = (__ubuf__ float*)512;",
-            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "{ __VEC_SCOPE__ { vector_f32 v0, v1; vector_bool p; p = movp_b32();",
@@ -226,13 +226,13 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  vsstb(v1, dst + 96, 1u << 16, p); } }",
             "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
+            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 16, 0, 0);"])), 2,
           "four separate __VEC_SCOPE__ blocks, one store each: is it the loop or the second store", 1),
   "impl_mul": (BARE_MICRO.format(fn="bare_impl_mul", body="\n  ".join([
             "using namespace AscendC;",
             "__ubuf__ float* src = (__ubuf__ float*)0;",
             "__ubuf__ float* dst = (__ubuf__ float*)512;",
-            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
@@ -241,12 +241,12 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)4, rp);",
             "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
+            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 16, 0, 0);"])), 2,
           "the vendor's own pointer loop (MulsImpl) instead of hand-written vsldb/vmuls/vsstb", 1),
   "micro_mul": (BARE_MICRO.format(fn="bare_micro_mul", body="\n  ".join([
             "__ubuf__ float* src = (__ubuf__ float*)0;",
             "__ubuf__ float* dst = (__ubuf__ float*)512;",
-            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 16, 0, 0);",
             "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "__VEC_SCOPE__ {",
@@ -262,14 +262,14 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "}",
             "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
-            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
+            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 16, 0, 0);"])), 2,
           "the raw micro ISA (__VEC_SCOPE__, vsldb/vmuls/vsstb) with no TPipe and no LocalTensor", 1),
 }
 
 # cases whose output can be checked here: the kernel reads p0 and writes p1. The factors are per
 # 32-element chunk, which is what one vector operation covers on this die -- so a missing chunk shows up
 # as zeros in exactly that chunk instead of a single average error.
-BARE_CHECK:dict[str, list[float]] = {"micro_mul": [3.0]*4, "impl_mul": [3.0]*4, "micro_scope4": [3.0, 9.0, 27.0, 81.0]}
+BARE_CHECK:dict[str, list[float]] = {"dma": [1.0]*4, "micro_mul": [3.0]*4, "impl_mul": [3.0]*4, "micro_scope4": [3.0, 9.0, 27.0, 81.0]}
 
 def bare(only:list[str]|None=None) -> int:
   """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
