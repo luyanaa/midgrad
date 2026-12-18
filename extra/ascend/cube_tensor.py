@@ -17,7 +17,8 @@ from __future__ import annotations
 import ctypes, os, time
 from typing import cast
 from tinygrad import Device, Tensor, dtypes
-from tinygrad.device import Buffer
+from tinygrad.device import Buffer, BufferSpec
+from tinygrad.uop.ops import UOp
 from tinygrad.helpers import DEBUG
 from tinygrad.renderer.cce import CCECompiler
 from tinygrad.renderer.cce_cube import FRACTAL, cube_mm_src
@@ -76,9 +77,13 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   t = _stamp(t, "cast", acc)
   a_buf, b_buf = _buffer(a16), _buffer(b16)
   t = _stamp(t, "realize in", acc)
-  out = Tensor.empty(FRACTAL, FRACTAL, dtype=dtypes.float32, device=str(a.device))
-  c_buf = _buffer(out)
-  t = _stamp(t, "empty out", acc)
+  # The output must not go through Tensor.empty(): its realize() walks the whole compile-and-launch stack to
+  # produce a buffer nobody reads, and that phase measured 1.3-1.6ms -- six times everything else in this
+  # function. Allocate the tile directly and wrap it, so the only device work left is our own launch.
+  c_buf = Buffer(str(a.device), FRACTAL * FRACTAL * dtypes.float32.itemsize, options=BufferSpec())
+  c_buf.allocate()
+  out = Tensor(UOp.from_buffer(c_buf, dtypes.float32).reshape(FRACTAL, FRACTAL))
+  t = _stamp(t, "alloc out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   sym = f"cce_cube_mm{FRACTAL}"
   _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym))
