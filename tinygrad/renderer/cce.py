@@ -282,16 +282,32 @@ class CCERenderer(CStyleLanguage):
     outs = [(i, u) for i,(_,(u,m)) in enumerate(bufs) if m and u.addrspace != AddrSpace.ALU]
 
     if banks == 1:
-      inner = [*("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, hd), nb, blk)
+      # One bank: every iteration reads and writes the same UB, so consecutive iterations have to be
+      # ordered against the compute in *both* directions. Two of those pairs are new -- with one block
+      # per launch the stream used to give them for free, and inside one kernel it does not:
+      #   V -> MTE2 : the next load must not overwrite ub-in while the compute still reads it
+      #   MTE3 -> V : the next compute must not overwrite ub-out while MTE3 still reads it
+      # Measured on a 310B1: `mul` came back 3x too large and drifting, `add`/`fma` likewise, while
+      # `fill` still passed -- a fill loads nothing, so a clobbered ub-in is invisible there.
+      free_in = ["  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);"] if sync else []     # ub-in is free
+      release_in = ["  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);"] if sync else []  # ... and free again
+      free_out = ["  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);"] if sync else []
+      release_out = ["  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);"] if sync else []
+      inner = [*free_in,
+               *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, hd), nb, blk)
                  for i,u in ins),
-               *("  " + x for x in sync_in), "",
+               *("  " + x for x in sync_in),
+               *free_out, "",
                *(vec_body_micro(plan, {k: v[0] for k, v in ubslot.items()}, chunk) if micro
                  else vec_body_raw(self, plan, ubslot, chunk)), "",
+               *release_in,
                *("  " + x for x in sync_out),
                *("  " + dma_copy("ubuf_to_gm", gmptr(i, hd), ubptr(u.arg.slot, ""), nb, blk)
-                 for i,u in outs)]
+                 for i,u in outs),
+               *release_out]
       pre = ['#include "kernel_operator.h"', "using namespace AscendC;", ""] if micro else []
-      body = [f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
+      seed = ["  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);"] if sync else []
+      body = [*seed, f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
       head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
       return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
 

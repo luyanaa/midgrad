@@ -572,6 +572,24 @@ def probe_p10() -> None:
   fill = [x for x in p9_kernels(p7_source("dav-m100", "fill", A_UB_SIZE="300")) if "unsigned int" in x]
   record("a fill never double buffers", bool(fill) and "c += 2" not in fill[0])
 
+  # One bank reuses the same UB every pass, so the loop has to order the loads and the stores against the
+  # compute in both directions. With one block per launch the stream gave that for free; inside a single
+  # kernel it does not, and the card showed it: `mul` came back 3x too large while `fill` still passed
+  # (a fill loads nothing, so a clobbered ub-in is invisible).
+  single = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_PINGPONG="0")) if "MulsImpl" in x]
+  single = single[0] if single else ""
+  body = single.split("for (int c")[-1]
+  record("a one-bank loop orders the load against the compute",
+         "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" in body and "set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" in body,
+         "V -> MTE2 around ub-in")
+  record("a one-bank loop orders the store against the compute",
+         "wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);" in body and "set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);" in body,
+         "MTE3 -> V around ub-out")
+  head = single.split("for (int c")[0]
+  record("and seeds both before the first pass",
+         "set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" in head and "set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);" in head,
+         "no wait without a matching set")
+
 def probe_p11() -> None:
   print("\nP11 -- the grid is tinygrad's decision (and where it comes from)")
   # the block count is not ours: codegen/opt/heuristic.py caps the local size at 32 and the whole

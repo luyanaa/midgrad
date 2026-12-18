@@ -155,6 +155,17 @@ extern "C" __global__ [aicore] void E_8_32_4(__gm__ float* g0, __gm__ float* g1)
 这层循环（单块内核与之前逐字节相同）。`p11` 现在钉住四条：大 grid 被钳到核数、单核卡拿到 1 个 block、
 `A_GRID=3` 钉住 3、`A_GRID=0` 拿回 8，外加"内核确实有 stride 循环"和"单块内核不长循环"。
 
+**上卡时暴露的第五个 bug（单 bank 的循环从来没排过序）**：改成 stride 循环后 `mul` 立刻算错
+（`got[0]=-8.86` 而 `want[0]=-3.0`，误差随元素线性增长），而 `fill` 仍然精确。原因是单 bank 的循环体
+里只有 `MTE2→V` 和 `V→MTE3` 两对 flag：
+
+- 下一轮的 load 会覆盖 ub-in，而这一轮的 compute 可能还在读它（缺 `V→MTE2`）；
+- 下一轮的 compute 会覆盖 ub-out，而这一轮的 MTE3 可能还在读它（缺 `MTE3→V`）。
+
+一 block 一次 launch 时这两件事由 stream 保证，搬进同一个 kernel 的循环后就没人保证了。`fill` 之所以
+照样过，是因为它没有输入 —— ub-in 被踩也看不出来。tiling 的单 bank 路径本来就有同样的洞（`tile` 在
+micro tier 上是 SKIP，所以从未在硅上跑过）。现在单 bank 循环补齐四对 flag，并在循环前各 seed 一次。
+
 **没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬
 128 元素这个上限），那是下一步。
