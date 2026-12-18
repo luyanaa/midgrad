@@ -160,8 +160,11 @@ class CCERenderer(CStyleLanguage):
     So the emitter unrolls by a constant instead: `k` doubles until the launch fits the vector cores,
     up to `max_slices`. `1` means "do not unroll" and keeps the previous kernel byte for byte.
     """
-    # A_UNROLL=0 off, A_UNROLL=1 the default cap, A_UNROLL=n pins how many slices (an experiment knob)
-    knob = getenv("A_UNROLL", 1)
+    # Off by default: on a 310B1 the emitted multi-slice body is wrong (`bare emitted` and its pinned
+    # twin are both wrong, while the hand-written `unroll_mul_sync` with the same shape is exact), and
+    # `A_UNROLL=2` gets only the first block's range right. So this stays an experiment --
+    # A_UNROLL=1 means "the default cap", A_UNROLL=n>1 pins the slice count.
+    knob = getenv("A_UNROLL", 0)
     if nblk is None or nblk <= 1 or knob == 0: return 1
     max_slices = max_slices if knob == 1 else knob
     cores = max(1, self.arch_info.max_blocks or 1)

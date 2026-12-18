@@ -213,7 +213,21 @@ launch，实测精确）；`A_GRID=0`（每核一块）或 `A_GRID=n` 才会钳�
 `__b<blocks>` 后缀，host 从 ELF 字符串表里把这个后缀读回来再决定 launch 的 blockDim——符号名是
 `rtFunctionRegister` 唯一认的字符串，所以这条契约不会漂。`A_UNROLL=0` 回到一 block 一 launch。
 
-1024 元素现在是 `E_8_32_4__b1`：一个 launch、8 个直线切片、每片四对 flag，尾部把两条 release 排空。
+**但这个"发射出来的多切片"在卡上是错的**（三组数据）：
+
+| 运行 | 结果 |
+|---|---|
+| `A_UNROLL=0`（一 block 一 launch） | `mul/add/half/int32` 全 `max_abs_err=0` |
+| `bare emitted`（发射器自己的内核） | 错，576/1024 |
+| `bare emitted_const`（把 `get_block_idx()*1024` 换成 `0`） | 也错，608/1024 → **不是地址问题，是内核体** |
+| `A_UNROLL=2`（只 2 个切片） | 只有第 0 块的范围（0..255）对，后面全错 |
+
+而结构等价的手写 `unroll_mul_sync` 是精确的。所以差异藏在发射文本里（每片重复声明
+`vmask/urp/brp`、`#define` 的 UB 指针、或那个运行期守卫里），不在地址、也不在 flag 方案本身。
+
+结论：`A_UNROLL` **默认关闭**，卡上默认行为回到"一 block 一 launch"（实测 10/13 精确）。展开保留为
+opt-in 实验（`A_UNROLL=1` 走默认上限，`A_UNROLL=n` 钉住片数），下一步要么把发射文本对齐到手写那一版，
+要么改走"抬高 per_block、一次 DMA + 一个大 repeat"的路子（不涉及多切片）。
 
 **没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬

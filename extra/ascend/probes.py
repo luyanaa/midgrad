@@ -664,8 +664,10 @@ def probe_p11() -> None:
   record("A_GRID=0 on a single-core part is one block", got and set(got) == {1}, f"{got} on dav-m300")
   got, _ = blocks_for(1024, A_GRID="3")
   record("A_GRID=n pins the block count", got and set(got) == {3}, f"{got} with A_GRID=3")
-  got, _ = blocks_for(1 << 20)
+  got, _ = blocks_for(1 << 20, A_UNROLL="1")
   record("unrolling divides the launch, not the work", got and max(got) < 8192, f"{got} for 8192 blocks of work")
+  got, _ = blocks_for(1 << 20)
+  record("...and off by default it does not", got and set(got) == {8192}, f"{got} slices")
   got, _ = blocks_for(1024, A_UNROLL="0")
   record("A_UNROLL=0 keeps the launch equal to the grid", got and set(got) == {8}, f"{got} slices")
 
@@ -684,19 +686,20 @@ def probe_p11() -> None:
   # card measured eight written-out slices as exact (bare unroll_mul_sync) while the loop version was not
   plain = [x for x in p9_kernels(p7_source("dav-m300", "mul")) if "MulsImpl" in x]
   plain = plain[0] if plain else ""
-  record("the default unrolls instead of looping", bool(plain) and "get_block_num()" not in plain
-         and plain.count("MulsImpl") == 8 and "__b1" in plain,
-         f"{plain.count('MulsImpl')} slices in one kernel, launch suffix "
-         f"{'__b1' if '__b1' in plain else '-'}")
-  record("every slice carries the four flag pairs",
-         all(f"{a}({b}" in plain for a in ("set_flag", "wait_flag") for b in
+  record("the default is one slice per launch", bool(plain) and plain.count("MulsImpl") == 1
+         and "__b" not in plain and "get_block_num()" not in plain,
+         "the shape measured exact on the card; unrolling is opt-in")
+  un = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="1")) if "MulsImpl" in x]
+  un = un[0] if un else ""
+  record("A_UNROLL=1 writes the slices out", bool(un) and un.count("MulsImpl") == 8 and "__b1" in un,
+         f"{un.count('MulsImpl')} slices, launch suffix {'__b1' if '__b1' in un else '-'}")
+  record("and every slice carries the four flag pairs",
+         all(f"{a}({b}" in un for a in ("set_flag", "wait_flag") for b in
              ("PIPE_V, PIPE_MTE2, EVENT_ID0", "PIPE_MTE2, PIPE_V, EVENT_ID1",
               "PIPE_V, PIPE_MTE3, EVENT_ID2", "PIPE_MTE3, PIPE_V, EVENT_ID3")),
          "V/MTE2 around ub-in, V/MTE3 around ub-out")
-  off = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="0")) if "MulsImpl" in x]
-  record("A_UNROLL=0 goes back to one slice per launch",
-         bool(off) and off[0].count("MulsImpl") == 1 and "__b" not in off[0],
-         "the shape that was exact before unrolling")
+  record("the emitted body is what the card said is wrong, so it stays off",
+         bool(un) and os.environ.get("A_UNROLL", "0") == "0", "see REPORT1.md: bare emitted / emitted_const")
 
 def probe_p12() -> None:
   print("\nP12 -- the on-card harness itself (it must be right before it is trusted)")
