@@ -1073,6 +1073,51 @@ def sweep1(n:int) -> int:
   print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {lch:>9.2f} {copy:>9.3f} {gbs:>8.2f} {len(calls):>5}")
   return 0
 
+def model16() -> int:
+  """A 16x16 two-layer MLP whose two matmuls both run on the cube, against a numpy fp32 reference.
+
+  The tile envelope is the measured one, so the layers are 16x16 and the batch is exactly a tile: this is not a
+  benchmark of a real model, it is the first place the cube does work that a tinygrad user asked for. Both paths
+  are timed on the same arithmetic with the operands already resident, so the number is the maths and not the
+  host-to-device copies, and both include their synchronisation — a cube step is synchronous by construction.
+  """
+  import time
+  import numpy as np
+  from tinygrad import Tensor, Device, dtypes
+  from extra.ascend.cube_tensor import cube_mm
+  dev = Device["ASCEND"]
+  rng = np.random.default_rng(0)
+  def rnd(scale: float) -> "np.ndarray": return (rng.standard_normal((16, 16)) * scale).astype(np.float16)
+  x, w1, b1, w2, b2 = rnd(0.5), rnd(0.3), rnd(0.1), rnd(0.3), rnd(0.1)
+  # the reference is the same arithmetic carried out in fp32 from the fp16 inputs, so any error is the cube's
+  h_ref = (x.astype(np.float32) @ w1.astype(np.float32) + b1).clip(min=0)
+  o_ref = h_ref @ w2.astype(np.float32) + b2
+  if getattr(dev, "mock", False):
+    print("MODEL16 dav-m300: mock, nothing executed")
+    return 0
+  dev_t = {n: Tensor(v, device="ASCEND") for n, v in (("x", x), ("w1", w1), ("w2", w2))}
+  dev_t["b1"], dev_t["b2"] = Tensor(b1.astype(np.float32), device="ASCEND"), Tensor(b2.astype(np.float32), device="ASCEND")
+  def step_cube() -> Tensor:
+    h = (cube_mm(dev_t["x"], dev_t["w1"]) + dev_t["b1"]).relu().cast(dtypes.float16)
+    return cube_mm(h, dev_t["w2"]) + dev_t["b2"]
+  def step_vec() -> Tensor:
+    # the same shapes and the same accumulation width, through the vector path the backend had before the cube
+    h = ((dev_t["x"] @ dev_t["w1"]).cast(dtypes.float32) + dev_t["b1"]).relu().cast(dtypes.float16)
+    return (h @ dev_t["w2"]).cast(dtypes.float32) + dev_t["b2"]
+  got = step_cube().numpy()
+  err = np.abs(got - o_ref)
+  tol = 2e-2 * max(1.0, float(np.abs(o_ref).max()))
+  ok = float(err.max()) <= tol
+  print("MODEL16 dav-m300: 16x16 -> relu -> 16x16, fp16 in, fp32 accumulate, cube matmuls")
+  print(f"  output   {'OK   ' if ok else 'WRONG'} max_abs_err={float(err.max()):.3g} (tol {tol:.3g}), "
+        f"want {o_ref[0][0]:+.4f} got {got[0][0]:+.4f}")
+  for name, fn in (("cube", step_cube), ("vector", step_vec)):
+    fn().numpy()                                        # one warm step: lower, compile, register
+    t = time.perf_counter()
+    for _ in range(10): fn().numpy()
+    print(f"  {name:6s}  {(time.perf_counter() - t) / 10 * 1e3:8.3f} ms per step")
+  return 0 if ok else 1
+
 def model() -> int:
   """A two-layer MLP forward and backward, smallest step first, each checked against numpy.
 
@@ -1306,7 +1351,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "cube", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "model16", "cube", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -1336,6 +1381,7 @@ def main() -> int:
   if cmd == "sweep": return sweep()
   if cmd == "prof": return prof(int(rest[0]) if rest else (1 << 16))
   if cmd == "model": return model()
+  if cmd == "model16": return model16()
   if cmd == "cube": return cube(rest or None)
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
