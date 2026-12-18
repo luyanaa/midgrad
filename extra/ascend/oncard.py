@@ -786,9 +786,12 @@ CUBE_MM_NZ2ND = _mm("cube_mm_nz2nd", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstNz()")
 CUBE_MM_BT = _mm("cube_mm_bt", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ)
 CUBE_MM_BT_BLK = _mm("cube_mm_bt_blk", NO_FLAGS, "CO12DstBlk()", LOAD_B_NZ)
 
-# name -> (source, what to check). `want` is the expected first element; `full` also demands that all 256
-# floats were written, which is what separates "wrote zeros" from "wrote nothing"; `matrix` compares the
-# whole 16x16 result against numpy on patterned inputs, which is the only way a fractal layout error shows.
+# name -> (source or None to generate, spec). The spec says how to feed the kernel and how to judge it:
+#   gen       arguments for cce_cube.cube_mm_src when the source is generated rather than a literal
+#   mat       "eye" (A @ I = A, layout-blind) or "rand" (two small integer patterns, fp16/int8 exact)
+#   want      a constant expected matrix; first  only element 0 is written; written  the copy moved bytes;
+#   info      print the addresses; race  no flag pairs, so a pass means nothing; xfail  a documented dead end
+#   tol       the tolerance for the value comparison
 CUBE_RUNGS = {
   "store":     (CUBE_STORE,     dict(first=123.0)),
   "tpipe":     (CUBE_TPIPE,     dict(first=123.0)),
@@ -802,13 +805,16 @@ CUBE_RUNGS = {
   # self-consistent, not that it is right. mm_rand needs a B that is not a permutation of the identity.
   "mm_pat":    (CUBE_MM_PAT,    dict(mat="eye")),
   "mm_rand":   (CUBE_MM_OK,     dict(mat="rand", xfail="k-major B is read as nz, see the layout fit")),
-  "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),   # the same with ifTranspose on the L0B load
+  "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),
   "mm_bt_race": (CUBE_MM_BT_RACE, dict(mat="rand", race=True)),
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
-  # not a literal: the generator that will feed the renderer, so the shippable code is what gets measured
+  # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
+  "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
+  "emit_int8": (None,           dict(mat="rand", gen=dict(dtype_in="int8", dtype_out="int32"), tol=0.0)),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
+NUMPY_OF = {"float16": "float16", "int8": "int8", "float32": "float32", "int32": "int32"}
 
 def _layout_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
   """Which nd/nz reading of A, of B and of the output would explain what came back.
@@ -819,7 +825,7 @@ def _layout_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
   """
   import numpy as np
   views = {"nd": lambda x: x, "nz": lambda x: x.T}
-  A, B, O = a.astype(np.float32), b.astype(np.float32), out.reshape(16, 16)
+  A, B, O = a.astype(np.float32), b.astype(np.float32), out.astype(np.float32).reshape(16, 16)
   hits = [f"A:{an} B:{bn} out:{on}" for an, fa in views.items() for bn, fb in views.items()
           for on, fo in views.items() if np.allclose(fo(fa(A) @ fb(B)), O, atol=1e-2)]
   return ", ".join(hits) if hits else "no nd/nz reading of A, B and out fits"
@@ -835,9 +841,12 @@ def cube_rung(name:str) -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
+  gen = spec.get("gen") or {}
   if src is None:
     from tinygrad.renderer.cce_cube import cube_mm_src
-    src = cube_mm_src("cube_emit")
+    src = cube_mm_src(f"cube_{name.replace('_', '')}", **gen)
+  din = np.dtype(NUMPY_OF[gen.get("dtype_in", "float16")])
+  dout = np.dtype(NUMPY_OF[gen.get("dtype_out", "float32")])
   dev = Device["ASCEND"]
   if getattr(dev, "mock", False):
     CCECompiler(dev.arch, ascendc=True).compile(src)
@@ -846,13 +855,15 @@ def cube_rung(name:str) -> int:
   expect = None
   if (mode := spec.get("mat")) is not None:
     if mode == "eye":   # layout cancels: proves self-consistency only
-      a, b = np.arange(256, dtype=np.float16).reshape(16, 16), np.eye(16, dtype=np.float16)
-    else:               # small integers, so fp16 is exact and a k-accumulation bug cannot hide in rounding
+      a, b = np.arange(256).reshape(16, 16), np.eye(16)
+    else:               # small integers, so fp16 and int8 are both exact and a k-accumulation bug cannot hide
       i, j = np.indices((16, 16))
-      a, b = ((i * 3 + j) % 5).astype(np.float16), ((i + j * 2) % 7).astype(np.float16)
-    expect = a.astype(np.float32) @ b.astype(np.float32)
+      a, b = (i * 3 + j) % 5, (i + j * 2) % 7
+    expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout) if dout.kind == "f" \
+             else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
+    a, b = a.astype(din), b.astype(din)
   else:
-    a = np.ones((16, 16), np.float16); b = np.ones((16, 16), np.float16)
+    a = np.ones((16, 16), din); b = np.ones((16, 16), din)
     if (want := spec.get("want")) is not None: expect = np.full((16, 16), want, np.float32)
   bufs = []
   try:
@@ -861,12 +872,12 @@ def cube_rung(name:str) -> int:
     print(f"CUBE {name}|COMPILE-FAIL|{str(e).splitlines()[0][:120]}")
     return 1
   try:
-    bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
-            dev.allocator._alloc(1024, BufferSpec())]
+    bufs = [dev.allocator._alloc(a.nbytes, BufferSpec()), dev.allocator._alloc(b.nbytes, BufferSpec()),
+            dev.allocator._alloc(16 * 16 * dout.itemsize, BufferSpec())]
     # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
     dev.allocator._copyin(int(bufs[0].buf), memoryview(np.ascontiguousarray(a)))
     dev.allocator._copyin(int(bufs[1].buf), memoryview(np.ascontiguousarray(b)))
-    dev.allocator._copyin(int(bufs[2].buf), memoryview(np.full(256, CUBE_SENTINEL, np.float32)))
+    dev.allocator._copyin(int(bufs[2].buf), memoryview(np.full(256, CUBE_SENTINEL, dout)))
     # hand-rolled registration: these are AIC kernels, so the magic is CUBE, not AARF
     hbuf = ctypes.create_string_buffer(lib, len(lib))
     handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
@@ -882,7 +893,7 @@ def cube_rung(name:str) -> int:
     ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
            ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
     ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-    out = np.full(256, CUBE_SENTINEL, np.float32)
+    out = np.full(256, CUBE_SENTINEL, dout)
     dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
     # the count is informational only: an output that happens to equal the sentinel would be miscounted,
     # and the value comparison against `expect` already covers every element
@@ -901,9 +912,10 @@ def cube_rung(name:str) -> int:
       ok = touched == 256
       print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|{touched}/256 written, first value {out[0]:g}")
       return 0 if ok else 1
-    err = np.abs(out.reshape(16, 16) - expect)
-    mx, off = float(err.max()), int(np.count_nonzero(err > 1e-2))
-    ok = mx <= 1e-2
+    tol = spec.get("tol", 1e-2)
+    err = np.abs(out.astype(np.float32).reshape(16, 16) - expect.astype(np.float32))
+    mx, off = float(err.max()), int(np.count_nonzero(err > tol))
+    ok = mx <= tol
     if (xf := spec.get("xfail")) is not None:
       # a documented dead end: it has to keep failing. A pass means the hardware or our params changed, which
       # is news either way, so report it as the failure it is.
@@ -916,12 +928,13 @@ def cube_rung(name:str) -> int:
             f"without flag pairs that is a coin toss, not a result")
       return 0
     fit = "" if ok or spec.get("mat") is None else f"; layout fit: {_layout_fit(a, b, out)}"
-    if ok: print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written{fit}")
+    if ok:
+      print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written, dtype {din}->{dout}{fit}")
     else:
-      flat = out.reshape(-1)
+      flat, want_flat = out.reshape(-1), expect.reshape(-1)
       i = int(np.argmax(err.reshape(-1)))
       print(f"CUBE {name}|WRONG|max_abs_err={mx:g}, {touched}/256 written, {off}/256 off; "
-            f"first bad [{i}] got {flat[i]:g} want {expect.reshape(-1)[i]:g}{fit}")
+            f"first bad [{i}] got {flat[i]:g} want {want_flat[i]:g}, dtype {din}->{dout}{fit}")
     return 0 if ok else 1
   except Exception as e:
     print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:120]}")
