@@ -34,6 +34,21 @@ RT_MEMCPY_HOST_TO_DEVICE, RT_MEMCPY_DEVICE_TO_HOST = 1, 2
 RT_DEV_BINARY_MAGIC_ELF_AIVEC = 0x41415246  # "AARF": what the runtime checks to pick the vector core
 RT_DEV_BINARY_MAGIC_ELF = 0x43554245        # "CUBE"
 
+def binary_magic(p, override:int = 0) -> int:
+  """Which magic to hand rtDevBinaryRegister.
+
+  AARF says "this ELF is vector-core code" and is what a part with a separate VectorCore wants. On a
+  coupled core (dav-m100: one AICore, no VectorCore) the driver may instead expect the plain ELF magic,
+  and a fused cube+vector kernel would want it too -- but that is a guess we can not check without a
+  card, so the default stays AARF (what every probe here builds) and A_MAGIC=cube|aivec|auto picks.
+  """
+  if override: return override
+  mode = getenv("A_MAGIC", "aivec")
+  if mode == "cube": return RT_DEV_BINARY_MAGIC_ELF
+  if mode == "auto": return RT_DEV_BINARY_MAGIC_ELF if p.coupling == "coupled" else RT_DEV_BINARY_MAGIC_ELF_AIVEC
+  if mode == "aivec": return RT_DEV_BINARY_MAGIC_ELF_AIVEC
+  raise RuntimeError(f"ASCEND: A_MAGIC={mode!r} is not one of aivec / cube / auto")
+
 class rtDevBinary_t(ctypes.Structure):
   _fields_ = [("magic", ctypes.c_uint32), ("version", ctypes.c_uint32), ("data", ctypes.c_void_p), ("length", ctypes.c_uint64)]
 
@@ -148,7 +163,13 @@ class AscendDevice(Compiled):
   def register_kernel(self, name:str, lib:bytes) -> int:
     if (stub:=self.binaries.get(name)) is not None: return stub
     buf = ctypes.create_string_buffer(lib, len(lib))
-    bin = rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF_AIVEC, version=0, data=ctypes.cast(buf, ctypes.c_void_p), length=len(lib))
+    magic = binary_magic(self.arch_info)
+    if magic != RT_DEV_BINARY_MAGIC_ELF_AIVEC and "magic" not in self.warned:
+      self.warned.add("magic")
+      print(f"ASCEND: registering {name} with magic 0x{magic:08x} "
+            f"({'CUBE' if magic == RT_DEV_BINARY_MAGIC_ELF else 'AIVEC'}) for {self.arch_info.name} "
+            f"({self.arch_info.coupling}) -- AARF is the default for a part with a separate VectorCore")
+    bin = rtDevBinary_t(magic=magic, version=0, data=ctypes.cast(buf, ctypes.c_void_p), length=len(lib))
     handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)  # a stable unique address per function
     info = ctypes.create_string_buffer(name.encode(), len(name)+1)       # kernelInfoExt, the runtime keeps the pointer
     rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
