@@ -85,12 +85,22 @@ class CCERenderer(CStyleLanguage):
   local_max = (LANES, 1, 1)
   kernel_typedef = 'extern "C" __global__ [aicore] void'
   buffer_prefix = "__gm__ "
+  # A C array may not carry a memory attribute here: ccec says "array buf2 is only valid for Local
+  # Memory(default), which is not allowed to have any memory attribute: __gm__, ..., __ubuf__". So a scalar
+  # local buffer is declared plain (`float buf2[16];`) and stays in the default space, and casts to it are
+  # plain too. UB addressing does not come through here: the tile path emits its own
+  # `#define ub0 ((__ubuf__ float*)0)` and keeps `__ubuf__` where the pointer really is UB.
+  smem_prefix_for_cast = False
   buffer_suffix = ""
   smem_prefix = "__ubuf__ "
   # "g" is the aicore the block runs on. "l" is not a hardware thread here: it is the serial lane
   # loop the kernel body runs in, one vector per iteration after the compiler vectorizes it.
   code_for_workitem = {"g": lambda x: "(int)get_block_idx()", "l": lambda x: "lid"}
   type_map = {**CStyleLanguage.type_map, dtypes.bf16: "bfloat16_t", dtypes.bool: "unsigned char"}
+
+  def render_buffer(self, x:UOp):
+    """A local buffer as a plain array: see smem_prefix_for_cast above for why no attribute."""
+    return f"{self._render_dtype(x.dtype)} {self[x]}[{x.max_numel()}];"
 
   def __init__(self, target=None):
     self.target = target

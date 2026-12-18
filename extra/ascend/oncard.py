@@ -726,6 +726,62 @@ def sweep1(n:int) -> int:
   print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {lch:>9.2f} {copy:>9.3f} {gbs:>8.2f} {len(calls):>5}")
   return 0
 
+def model() -> int:
+  """A two-layer MLP, forward and backward, checked against numpy: the first end-to-end number here.
+
+  The case list proves the pipeline one elementwise op at a time; none of it proves tinygrad can run a
+  *model* on this core. This does: `x @ w1 + b1` -> ReLU -> `@ w2 + b2`, mean squared error against a
+  target, then the gradients, each compared with a hand-written numpy reference. Sizes are deliberately
+  small because matmul still lowers to the per-lane path (the whole buffer into one core's UB, one scalar
+  loop per output): correct, but nothing you would call fast.
+
+  `backward()` has to run *before* the loss is realized -- realize collapses the graph in this fork, and a
+  `.grad` read afterwards is None. That cost an hour; it is not a property of the card.
+  """
+  import time
+  import numpy as np
+  from tinygrad import Tensor, Device
+  from tinygrad.helpers import Context
+  rng = np.random.default_rng(0)
+  def r(*shape:int, k:float=0.2): return (rng.standard_normal(shape).astype(np.float32) * k)
+  x, w1, b1, w2, b2, y = r(8,16), r(16,32), r(32), r(32,8), r(8), r(8,8)
+  h, hr = x @ w1 + b1, np.maximum(x @ w1 + b1, 0.0)
+  o = hr @ w2 + b2
+  d = o - y
+  g_o = 2.0 * d / d.size
+  g_h = (g_o @ w2.T) * (h > 0)
+  ref = {"loss": np.array((d * d).mean(), np.float32), "w1": x.T @ g_h, "b1": g_h.sum(0),
+         "w2": hr.T @ g_o, "b2": g_o.sum(0)}
+  with Context(DEV="ASCEND"):
+    dev = Device["ASCEND"]
+    tx, ty = Tensor(x), Tensor(y)
+    tw1, tb1, tw2, tb2 = Tensor(w1), Tensor(b1), Tensor(w2), Tensor(b2)
+    hh = tx @ tw1 + tb1
+    oo = hh.maximum(0.0) @ tw2 + tb2
+    dd = oo - ty
+    loss = (dd * dd).mean()
+    tb = time.perf_counter()
+    loss.backward()                      # before realize: realize() collapses the graph, and then no grads
+    grads = [tw1.grad, tb1.grad, tw2.grad, tb2.grad]
+    Tensor.realize(loss, *grads)
+    ms = (time.perf_counter() - tb) * 1e3
+    got = {"loss": loss, "w1": grads[0], "b1": grads[1], "w2": grads[2], "b2": grads[3]}
+    if getattr(dev, "mock", False):
+      print(f"MODEL {dev.arch}: {len(dev.launches)} kernels compiled, nothing executed (A_MOCK)")
+      print("  fwd: x@w1+b1 -> relu -> @w2+b2, loss = mean((o-y)^2), then backward through all of it")
+      return 0
+    print(f"MODEL {dev.arch}: x[8,16] @ w1[16,32] + b1 -> relu -> @ w2[32,8] + b2, mse, backward")
+    print(f"  {ms:.1f} ms, {len(dev.launches)} launches")
+    bad = 0
+    for name, t in got.items():
+      a, want = np.asarray(t.numpy(), np.float32), ref[name]
+      err = float(np.max(np.abs(a - want)))
+      ok = np.allclose(a, want, rtol=2e-2, atol=2e-2)
+      bad += 0 if ok else 1
+      print(f"  {name:5s} {'OK  ' if ok else 'WRONG'} max_abs_err={err:.3g}   want {np.ravel(want)[0]:+.4f}, got {np.ravel(a)[0]:+.4f}")
+    print(f"\n{len(got)} quantities, {len(got) - bad} ok, {bad} failed (fp32, rtol/atol 2e-2)")
+    return 1 if bad else 0
+
 def prof(n:int=1<<16, top:int=18) -> int:
   """Who spends a realize: cProfile over a warm loop, sorted by own time.
 
@@ -822,7 +878,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep1", "sweep", "prof", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -851,6 +907,7 @@ def main() -> int:
   if cmd == "sweep1": return sweep1(int(rest[0]))
   if cmd == "sweep": return sweep()
   if cmd == "prof": return prof(int(rest[0]) if rest else (1 << 16))
+  if cmd == "model": return model()
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
 

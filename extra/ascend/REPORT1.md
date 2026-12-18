@@ -292,3 +292,42 @@ K 取 `nblk` 的**约数**（除不尽就会需要运行期 DMA 长度，或者�
 | 4 | Cube | 能力项 |
 
 `_unroll` / `A_UNROLL` 已删（依据见 `ARCHS.md`：两份同一份机器码在卡上错法不同 ⇒ 竞态）。
+
+## `model`：第一个端到端（2 层 MLP，前向 + 反向）
+
+逐元素 case 只能证明管线；它证明不了 tinygrad 能在这颗核上跑**一个网络**。所以在搞清楚
+"设备侧 14GB/s、host 2.4ms 都是别人的账" 之后，下一步是问"除了逐元素，还算得出什么"。
+答案是：出一个网络要求的第一个东西就编不过 —— 而且是我们自己的 bug。
+
+### 修掉的第五个真 bug：`__ubuf__` 数组
+
+```
+error: array buf2 is only valid for Local Memory(default), which is not allowed to have any memory
+       attribute: __gm__, __cbuf__, __ca__, __cb__, __cc__, __ubuf__, __fbuf__, __ssbuf__
+    __ubuf__ float buf2[16];
+```
+
+ccec 规定 **C 数组不能带任何内存属性**。基类 `render_buffer` 给 LOCAL 缓冲加 `smem_prefix`
+（CUDA 的 `__shared__` 很合法），到这颗核上就是硬错误。于是整张量归约（`sum()`/`mean()`）和
+"收缩维要落本地数组"的 matmul 全部编不过 —— `(8,8)@(8,8)` 能过，`(8,16)@(16,32)` 不能。
+
+修法：`smem_prefix_for_cast = False` + 覆写 `render_buffer`，LOCAL 缓冲声明成裸数组
+（`float buf2[16];`，默认就是 local memory）。UB 真身不走这条路 —— tile 路径自己发
+`#define ub0 ((__ubuf__ float*)0)`，那里的 `__ubuf__` 保留。
+
+回归面：13 个逐元素 case 的生成源码里**没有任何 local 数组声明**，所以它们逐字节不变；
+只有以前编不过的内核变了。
+
+### 现在 `model` 做什么
+
+```
+x[8,16] @ w1[16,32] + b1  ->  relu  ->  @ w2[32,8] + b2  ->  mse(o, y)  ->  backward
+```
+
+5 个量（loss + 4 个梯度）逐个和手写 numpy 参考比，报 `max_abs_err`，`rtol/atol=2e-2`。
+8 个内核；matmul 走的是 per-lane 标量路径（整块 DMA 进一个核的 UB + 每个输出一条标量循环），
+所以尺寸故意小 —— 它证明的是"能算对"，不是"算得快"。
+
+一个坑记在这里：**`backward()` 必须在 realize 之前调**。这个 fork 的 `realize()` 会把图折叠掉，
+之后再读 `.grad` 全是 `None`（`DEV=CPU` 上一样，所以不是卡的问题）。fork 自己的 `test_tiny.py`
+也是先 `backward()` 再 `Tensor.realize(*[x.grad ...])`。
