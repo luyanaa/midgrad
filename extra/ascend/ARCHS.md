@@ -88,6 +88,44 @@ A2 多出来的 **FixPipe + BiasTable / Fixpipe Buffer** 让反量化、FP32→F
 4. **所以 P2 的分块参数要分档**：A1 一个 block 可用满 256KB UB；A2 每 AIV 192KB、块数是 2×AI 核数，
    ping-pong 双缓冲的粒度也不同。这就是"排布 A1 和 A2 的数据流要用不同策略"的代码落点。
 
+## grid 是怎么来的：SPLIT 策略（读出来的，不是猜的）
+
+`blockDim` 不是后端定的，也不是 `local_max` 定的。链路是这样：
+
+1. `codegen/opt/heuristic.py` 决定把哪个轴切成 `LOCAL`、切多大：
+   ```python
+   local_sz = next((x for x in ([32] * (axis == 0) + [16,8,4,3,2])
+                    if k.full_shape[axis] % x == 0 and local_size * x <= 128), None)
+   ```
+   —— **local 上限 32、整个 workgroup 上限 128 元素**，写死的（GPU/OpenCL 的直觉）。
+2. `codegen/gpudims.py::get_grouped_dims` 把 `local_shape` 按 `local_max` 重新分组：`local_max` 只是
+   **改变 local 轴的形状，不改变它的乘积**。所以 `A_LOCAL=8` 试过没用——本地元素数还是 32。
+3. 块数 = `N / (upcast × local)`。upcast 来自同一函数里的 `[3,4]`（非 vector 目标），于是：
+
+| N (fp32, 910B) | 生成的 kernel | blocks | 48 个 AIV 上的占用 |
+|---|---|---|---|
+| 256 | `E_2_32_4` | 2 | 4% |
+| 1024 | `E_8_32_4` | 8 | 17% |
+| 4096 | `E_32_32_4` | 32 | 67% |
+| 8192 | `E_64_32_4` | 64 | 1.3 波 |
+| 65536 | `E_512_32_4` | 512 | 10.7 波 |
+| 1M | `E_8192_32_4` | 8192 | 170 波 |
+
+两头都不对：小张量喂不饱 48 个 AIV；大张量每个 block 只有 128 元素 = 512B，DMA 启动开销占比很高。
+对昇腾想要的恰好相反——**per_block 应该按 UB 预算（十几~几十 KB）定，块数按向量核数定**。
+
+**没有改 tinygrad 的启发式**：那是所有后端共享的路径，没有卡没法验证收益，改错了影响面很大。
+现在只做两件事：`AscendProgram.check_grid()` 把两个方向都报出来（占用率过低 / 波次过多），
+`probes.py p11` 把上面这张表和"两个常量还在不在"钉住（上游一改，probe 就响）。
+
+真要做，落点很清楚，二选一：
+- 给 `Renderer` 加一个"每 block 目标字节数"之类的钩子，在 `heuristic.py` 那段读它，而不是写死 32/128；
+- 或者走 `BEAM=1` 让 tinygrad 自己按实测时间搜（需要真卡，且要能跑 benchmark）。
+
+顺带一个没敢碰的相邻问题：`renderer.vector_bytes` 我们没设（默认 0），所以 upcast 走的是 `[3,4]` 而不是
+vector 目标的 `[128]`。设成 128B 会让它一次 upcast 到 128 个元素 = 32 个 fp32 lane 的 4 倍，和我们的
+`lanes`/mask 窗口对不上，得先想清楚再动。
+
 ## 五个 tier，各自的规则
 
 `--arch` 的第二条正交轴是**用哪套编程接口**，同样是测出来的：

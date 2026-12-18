@@ -134,10 +134,17 @@ Muls(d0[lid*4], d1[lid*4], (float)(3.0), 4);   /* LocalTensor 没有指针运算
   - 两个 emitter 同一套计划：raw 用 `+c*CH`，AscendC 用 `d[c*CH]` + `DataCopy(g[c*CH], …)`
   - `A_UB_SIZE=<bytes>` 可覆盖任何 arch 的 UB 大小（不只是没 ini 的 m100），这是无卡环境验证分块的手段
   - 验收：`probes.py p9`（6 条）——两个 emitter 在 768B UB 下都分成 2×64，且**真的经 ccec 编过**
+- **grid 的 SPLIT 策略（已读通，未改）**：块数 = `N/(upcast×local)`，而 local 的上限 32 / workgroup 上限
+  128 元素是 `codegen/opt/heuristic.py` 里写死的，`local_max` 只重排轴不改乘积。详见 `ARCHS.md`「grid 是怎么来的」
 - **多核**：grid 的 g/l 切分是 tinygrad optimizer 的事（它按形状选），本后端负责的是
   "一个 block = 一个向量核"这条口径；块数超过核数只是多跑几波，`AscendProgram.warn_grid()` 提示一次。
   A2 的 1 AIC : 2 AIV 意味着上界是**向量核数**（910B = 48），不是 AI 核数
-- 还没做：**双缓冲**（两块 UB 交替，让 MTE2 与 V 重叠；现在每轮是 in→sync→calc→sync→out 的串行）
+- **双缓冲（本次交付）**：tiling 时每个 buffer 开两块 UB（bank = c&1），循环按 **2 展开**（flag 只吃字面量
+  event id，不能用变量），每半段先预取下一块到另一个 bank，再等本 bank → 算 → 存 → 放行。这样 MTE2 的预取
+  与 V 的计算重叠。代价是 UB 减半（chunk 变小、块数变多），所以 `_tiling()` 会先算两 bank 能不能分；分不出、
+  块数是奇数、或者是 fill（没有东西可预取）就退回单 bank。`A_PINGPONG=0` 可关
+- 还没做：**输出侧双缓冲**（存的那一步仍是 in-order 等 DMA 完成；真要重叠得再开一个 out bank
+  + MTE3→V 的事件，逻辑更绕，没有卡不敢上）
 - 还没做：`vcmp*/vsel/vcvt` 与 `vexp/vln`（fp16-only），CAST/WHERE/归约仍走逐 lane body
 
 ### P3 reduce / 归约 / 其余 dtype

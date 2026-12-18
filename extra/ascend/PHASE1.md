@@ -190,3 +190,35 @@ for (int c = 0; c < 2; ++c) {
 **再次送进 ccec 编译通过**；UB 充裕或 UB 未知（m100 不给 `A_UB_SIZE`）时不产生分块。
 
 剩下：双缓冲（两块 UB 交替，让 MTE2 与 V 重叠）、`vcmp*/vsel/vcvt`。
+
+## P2 续：双缓冲 + grid 的 SPLIT 策略
+
+### 双缓冲（已落地）
+tiling 时每个 buffer 开两块 UB，chunk c 落在 bank `c&1`，循环按 2 展开：
+
+```c
+for (int c = 0; c < 4; c += 2) {
+  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);                       // 另一个 bank 上一轮已放行
+  copy_gm_to_ubuf(ub0+32, (g0+…+(c+1)*32), …);                   // 预取下一块 → bank1
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);                       // 本 bank 数据到位
+  vmuls(ub0+lid*4, ub1+lid*4, (float)(3.0), …);                  // 算 bank0
+  …
+  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);                        // bank0 放行
+  if (c + 2 < 4) { … 预取 (c+2) → bank0 … }
+  …                                                              // 算 bank1、存、放行
+}
+```
+
+为什么按 2 展开：`set_flag/wait_flag` 的 event id 必须是字面量，`EVENT_ID(c&1)` 写不出来，所以两个 bank 的
+语句必须各自成为一段代码。为什么 prologue 要 `set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1)`：bank1 从没被 V 写过，
+但循环里第一个 `wait_flag` 就会等它，没有对应的 set 会**永久阻塞**。
+
+代价与回退：两 bank 让 chunk 减半，`_tiling()` 先按两 bank 试算，块数是奇数（成对循环装不下）或分不开，
+或者 kernel 是 fill（没有可预取的数据），都退回单 bank。`A_PINGPONG=0` 关掉。
+
+### grid 的 SPLIT 策略（读通，未改）
+块数 = `N/(upcast × local)`；local 上限 32、workgroup 上限 128 元素写死在 `codegen/opt/heuristic.py`；
+`local_max` 只重排 local 轴、不改乘积（所以 `A_LOCAL` 那次实验没效果）。实测 910B 上 1024 元素 → 8 块
+（48 个 AIV 的 17%），1M 元素 → 8192 块（170 波、每块 512B）。结论与落点见 `ARCHS.md`「grid 是怎么来的」；
+现在只加了双向诊断 `check_grid()`（占用率过低 / 波次过多）和 `p11` 的钉子，没动共享启发式。
