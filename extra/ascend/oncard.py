@@ -142,6 +142,17 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
           "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute", None),
+  "asc_tbuf": (BARE_AS.format(fn="bare_asc_tbuf", body="\n".join([
+            "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
+            "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
+            "  __ubuf__ float* r = (__ubuf__ float*)u.GetPhyAddr();",
+            "  copy_gm_to_ubuf(r, (__gm__ float*)p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  copy_ubuf_to_gm((__gm__ float*)p1 + (int)get_block_idx()*128, r, 0, 1, 4, 0, 0);"])), 2,
+          "TPipe/TBuf alone: the AscendC allocator, but the copy done with raw intrinsics", None),
   "asc_copy": (BARE_AS.format(fn="bare_asc_copy", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
@@ -152,6 +163,17 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
             "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
           "the AscendC wrapper: TPipe/TBuf/GlobalTensor/DataCopy, still no vector op", None),
+  "asc_dc_io": (BARE_AS.format(fn="bare_asc_dc_io", body="\n".join([
+            "  TPipe pipe; TBuf<TPosition::VECIN> bi; TBuf<TPosition::VECOUT> bo;",
+            "  pipe.InitBuffer(bi, 512); pipe.InitBuffer(bo, 512);",
+            "  LocalTensor<float> u = bi.Get<float>();",
+            "  GlobalTensor<float> g0, g1;",
+            "  g0.SetGlobalBuffer((__gm__ float*)p0); g1.SetGlobalBuffer((__gm__ float*)p1);",
+            "  DataCopy(u, g0[(int)GetBlockIdx()*128], 128);",
+            "  SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);",
+            "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
+            "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
+          "the same DataCopy on VECIN/VECOUT instead of VECCALC", None),
   "asc_dup": (BARE_AS.format(fn="bare_asc_dup", body="\n".join([
             "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
             "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
@@ -173,7 +195,7 @@ def bare(only:list[str]|None=None) -> int:
   dev = Device["ASCEND"]
   blocks_env = int(os.environ.get("A_BLOCKS", "8"))
   print(f"BARE on {dev.arch}: magic 0x{binary_magic(dev.arch_info):08x} ({os.environ.get('A_MAGIC', 'aivec')}), "
-        f"blockDim {blocks_env} unless the case pins one")
+        f"blockDim {blocks_env} unless the case pins one, extra ccec flags {os.environ.get('A_CCE_FLAGS', '-')}")
   names = [n for n in BARE if only is None or n in only]
   bad = 0
   for name in names:

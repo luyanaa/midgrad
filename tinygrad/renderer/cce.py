@@ -1,5 +1,5 @@
 from __future__ import annotations
-import pathlib, shutil, subprocess, tempfile
+import os, pathlib, shlex, shutil, subprocess, tempfile
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import GroupOp
 from tinygrad.helpers import getenv, prod, round_up, DEBUG, cpu_objdump
@@ -50,6 +50,7 @@ class CCECompiler(Compiler):
       ccec = find_ccec()
       args = [ccec, f"--cce-aicore-arch={self.arch}", "-x", "cce", "-std=c++17", self.opt, "-c", str(s), "-o", str(o)]
       if self.aicore_only: args.append("--cce-aicore-only")
+      if (extra:=os.environ.get("A_CCE_FLAGS", "").strip()): args += shlex.split(extra)  # e.g. --cce-aiv
       if self.ascendc: args += ascendc_includes()
       if DEBUG >= 3: print("CCEC " + " ".join(args))
       r = subprocess.run(args, capture_output=True)
