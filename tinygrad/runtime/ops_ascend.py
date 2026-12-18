@@ -82,18 +82,26 @@ def device_count() -> int:
   return 0 if rt("rtGetDeviceCount", ctypes.byref(n)) else n.value
 
 class AscendAllocator(Allocator):
-  """HBM through rtMalloc. Device memory is not host mappable, data moves with rtMemcpy."""
+  """HBM through rtMalloc. Device memory is not host mappable, data moves with rtMemcpy.
+
+  A storage in this fork carries its address in `buf` (there is no `va_addr`), and the allocator hooks are
+  handed the *storage*, not the Buffer: `_copyin(dest._buf, mv)` in engine/realize.py. There is
+  deliberately no `_as_buffer`: Buffer.as_memoryview() treats its presence as "device memory is host
+  mappable", and for HBM the honest answer is the generic path (an NPY buffer plus `_copyout`).
+  """
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     ptr = ctypes.c_void_p()
     rt("rtMalloc", ctypes.byref(ptr), ctypes.c_uint64(max(size, 1)), ctypes.c_int(RT_MEMORY_HBM), ctypes.c_uint16(0))
     return BufferStorage(ptr.value)
-  def _free(self, storage:BufferStorage, options:BufferSpec): rt("rtFree", ctypes.c_void_p(storage.va_addr))
-  def _as_buffer(self, src:Buffer): raise RuntimeError("ASCEND: device memory is not host mappable, use copyout")
-  def _copyin(self, dest:Buffer, src:memoryview):
-    rt("rtMemcpy", ctypes.c_void_p(dest.va_addr), ctypes.c_uint64(src.nbytes), ctypes.c_void_p(mv_address(src)),
+  def _free(self, storage:BufferStorage, options:BufferSpec): rt("rtFree", ctypes.c_void_p(storage.buf))
+  # Buffer._buf is the address (`get_storage().buf`), so copyin/copyout/offset take plain ints -- the same
+  # shape ops_cuda.py uses. Only _free sees the whole storage.
+  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset  # HBM is flat: views are a shift
+  def _copyin(self, dest:int, src:memoryview):
+    rt("rtMemcpy", ctypes.c_void_p(dest), ctypes.c_uint64(src.nbytes), ctypes.c_void_p(mv_address(src)),
        ctypes.c_uint64(src.nbytes), ctypes.c_int(RT_MEMCPY_HOST_TO_DEVICE))
-  def _copyout(self, dest:memoryview, src:Buffer):
-    rt("rtMemcpy", ctypes.c_void_p(mv_address(dest)), ctypes.c_uint64(dest.nbytes), ctypes.c_void_p(src.va_addr),
+  def _copyout(self, dest:memoryview, src:int):
+    rt("rtMemcpy", ctypes.c_void_p(mv_address(dest)), ctypes.c_uint64(dest.nbytes), ctypes.c_void_p(src),
        ctypes.c_uint64(dest.nbytes), ctypes.c_int(RT_MEMCPY_DEVICE_TO_HOST))
 
 def pack_params(args, signature) -> bytes:
@@ -101,13 +109,13 @@ def pack_params(args, signature) -> bytes:
 
   This is the shape the C samples use (`void* args[] = {d_x, d_y, d_z}; rtKernelLaunch(..., args, sizeof(args), ...)`):
   a buffer parameter is 8 bytes of device address, a scalar parameter is its value. The address comes from
-  BufferStorage.va_addr -- `get_buf()` hands back the storage object, not an int. A scalar is packed by its
+  storage's `buf` -- `get_buf()` hands back the BufferStorage, not an int. A scalar is packed by its
   dtype, not cast to int, so a float parameter keeps its bit pattern.
   """
   buf = bytearray()
   for (_, addrspace, dt, _), v in zip(signature, args):
     if addrspace.name == "ALU": buf += struct.pack("<" + dt.fmt, v)
-    else: buf += struct.pack("Q", int(v.va_addr) if hasattr(v, "va_addr") else int(v))
+    else: buf += struct.pack("Q", int(getattr(v, "buf", v)))
   return bytes(buf)
 
 class AscendProgram(Program['AscendDevice']):
@@ -146,7 +154,8 @@ class AscendDevice(Compiled):
 
   def __init__(self, device:str=""):
     # emit-only unless explicitly asked for, so a machine without a driver never silently picks this device
-    self.mock = bool(getenv("A_MOCK", 0))
+    # A_MOCK=0 has to mean off: bool("0") is True, which would quietly turn a card run into emit-only
+    self.mock = str(getenv("A_MOCK", 0)).lower() not in ("0", "false", "")
     self.launches:list[tuple[str, int, int]] = []  # (kernel, blocks, elf bytes), only filled in mock
     self.warned:set[str] = set()                   # one-shot diagnostics, so a hot loop does not spam
     self.binaries:dict[str, int] = {}
