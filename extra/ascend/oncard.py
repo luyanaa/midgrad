@@ -846,6 +846,20 @@ CUBE_K32B = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32b(__gm__ 
   DataCopy(gc, l0c, CO12DstBlk());
 }
 '''
+# Does cmatrixInitVal=false accumulate? The same operands go through Mmad twice into one L0C: true then false.
+# Two answers, both unmistakable: 2*(A@B) means it adds, A@B means the second call overwrote the first. This
+# asks nothing about tiling, so a clean answer here is what the K loop was missing.
+CUBE_MM_TWICE = _mm("cube_mm_twice", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()").replace(
+  """  MmadParams mp(16, 16, 16, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+""",
+  """  MmadParams mp(16, 16, 16, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  // the same operands again, this time without initialising C: 2*A@B if it accumulates, A@B if it overwrites
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  MmadParams mp2(16, 16, 16, 0, false, false);
+  Mmad(l0c, l0a, l0b, mp2);
+""")
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -878,6 +892,8 @@ CUBE_RUNGS = {
   "mm_bt_race": (CUBE_MM_BT_RACE, dict(mat="rand", race=True)),
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
   # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
+  # accumulation on its own: the same tile twice, so 2*A@B means it adds and A@B means it overwrote
+  "twice":     (CUBE_MM_TWICE,  dict(mat="rand", times=2)),
   "k32":       (CUBE_K32,       dict(mat="k32")),
   "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # the same maths with the k slices laid out by the host
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
@@ -993,6 +1009,7 @@ def cube_rung(name:str) -> int:
     else:
       expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout) if dout.kind == "f" \
                else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
+    if (times := spec.get("times")) is not None: expect = expect * times
     a, b = a.astype(din), b.astype(din)
   else:
     a = np.ones((16, 16), din); b = np.ones((16, 16), din)
@@ -1060,7 +1077,13 @@ def cube_rung(name:str) -> int:
             f"without flag pairs that is a coin toss, not a result")
       return 0
     fit = ""
-    if not ok and (m := spec.get("mat")) is not None:
+    if not ok and (times := spec.get("times")) is not None:
+      # how many accumulations the hardware actually did: 2 is what was asked for, 1 means it overwrote
+      base = (expect / times).astype(np.float32).reshape(-1)
+      seen = out.astype(np.float32).reshape(-1)
+      sel = np.abs(base) > 0.5
+      fit = f"; accumulations seen: {float(np.median(seen[sel] / base[sel])):.2f} per element (asked {times})"
+    elif not ok and (m := spec.get("mat")) is not None:
       fit = f"; k fit: {_k_fit(a, b, out)}" if m.startswith("k32") else f"; layout fit: {_layout_fit(a, b, out)}"
     if ok:
       print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written, dtype {din}->{dout}{fit}")
