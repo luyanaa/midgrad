@@ -864,8 +864,10 @@ def _layout_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
   transposed, score all eight combinations against the observed output: the one that fits names the bug.
   """
   import numpy as np
-  views = {"nd": lambda x: x, "nz": lambda x: x.T}
   A, B, O = a.astype(np.float32), b.astype(np.float32), out.astype(np.float32).reshape(16, 16)
+  if A.shape != B.shape or A.shape[0] != A.shape[1]:    # the transpose views only make sense for one tile
+    return "not a square tile, so no nd/nz fit applies"
+  views = {"nd": lambda x: x, "nz": lambda x: x.T}
   hits = [f"A:{an} B:{bn} out:{on}" for an, fa in views.items() for bn, fb in views.items()
           for on, fo in views.items() if np.allclose(fo(fa(A) @ fb(B)), O, atol=1e-2)]
   return ", ".join(hits) if hits else "no nd/nz reading of A, B and out fits"
@@ -891,6 +893,23 @@ def _tensor_rung() -> int:
   ok = mx <= 1e-2
   print(f"CUBE tensor|{'OK' if ok else 'WRONG'}|max_abs_err={mx:g}, through two Tensors, fp16 in fp32 out")
   return 0 if ok else 1
+
+def _k_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
+  """Which way a K-tiled matmul went wrong, as candidates rather than a difference.
+
+  K=32 is two accumulating fractals, so a wrong answer is one of a few very specific things: only the first
+  slice landed, only the second did, the second overwrote instead of accumulating, or the slices were fetched
+  from the wrong stride. Naming the one that matches is worth more than the number that does not.
+  """
+  import numpy as np
+  A, B, O = a.astype(np.float32), b.astype(np.float32), out.astype(np.float32).reshape(16, 16)
+  k = A.shape[1] // 2
+  # "second slice only" covers both a missed first Mmad and a second one that overwrote instead of adding
+  cands = {"both slices, accumulated": A @ B, "first slice only": A[:, :k] @ B[:k],
+           "second slice only": A[:, k:] @ B[k:], "only the k even halves": A[:, 0::2] @ B[0::2],
+           "only the k odd halves": A[:, 1::2] @ B[1::2]}
+  return ", ".join(n for n, c in cands.items() if np.allclose(c, O, atol=1e-2)) or \
+         "none of the obvious k-tiling mistakes fits"
 
 def cube_rung(name:str) -> int:
   """One rung, in its own process. Prints a single CUBE line the parent parses."""
@@ -997,7 +1016,9 @@ def cube_rung(name:str) -> int:
       print(f"CUBE {name}|RACE|{'pass' if ok else 'fail'} this run, max_abs_err={mx:g}; "
             f"without flag pairs that is a coin toss, not a result")
       return 0
-    fit = "" if ok or spec.get("mat") is None else f"; layout fit: {_layout_fit(a, b, out)}"
+    fit = ""
+    if not ok and (m := spec.get("mat")) is not None:
+      fit = f"; k fit: {_k_fit(a, b, out)}" if m == "k32" else f"; layout fit: {_layout_fit(a, b, out)}"
     if ok:
       print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written, dtype {din}->{dout}{fit}")
     else:
