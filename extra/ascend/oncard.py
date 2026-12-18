@@ -805,6 +805,8 @@ CUBE_RUNGS = {
   "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),   # the same with ifTranspose on the L0B load
   "mm_bt_race": (CUBE_MM_BT_RACE, dict(mat="rand", race=True)),
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0)),
+  # not a literal: the generator that will feed the renderer, so the shippable code is what gets measured
+  "emit":      (None,           dict(mat="rand")),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 
@@ -833,6 +835,9 @@ def cube_rung(name:str) -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
+  if src is None:
+    from tinygrad.renderer.cce_cube import cube_mm_src
+    src = cube_mm_src("cube_emit")
   dev = Device["ASCEND"]
   if getattr(dev, "mock", False):
     CCECompiler(dev.arch, ascendc=True).compile(src)
