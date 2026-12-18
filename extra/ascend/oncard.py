@@ -206,6 +206,28 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
             "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
           "one vector op (Duplicate over 128 floats) -- the body of tinygrad's fill kernel", None),
+  "micro_scope4": (BARE_MICRO.format(fn="bare_micro_scope4", body="\n  ".join([
+            "__ubuf__ float* src = (__ubuf__ float*)0;",
+            "__ubuf__ float* dst = (__ubuf__ float*)512;",
+            "copy_gm_to_ubuf(src, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "{ __VEC_SCOPE__ { vector_f32 v0, v1; vector_bool p; p = movp_b32();",
+            "  vsldb(v0, src, 1u << 16, p); vmuls(v1, v0, (float)3.0, p, MODE_ZEROING);",
+            "  vsstb(v1, dst, 1u << 16, p); } }",
+            "{ __VEC_SCOPE__ { vector_f32 v0, v1; vector_bool p; p = movp_b32();",
+            "  vsldb(v0, src, 1u << 16, p); vmuls(v1, v0, (float)9.0, p, MODE_ZEROING);",
+            "  vsstb(v1, dst + 32, 1u << 16, p); } }",
+            "{ __VEC_SCOPE__ { vector_f32 v0, v1; vector_bool p; p = movp_b32();",
+            "  vsldb(v0, src, 1u << 16, p); vmuls(v1, v0, (float)27.0, p, MODE_ZEROING);",
+            "  vsstb(v1, dst + 64, 1u << 16, p); } }",
+            "{ __VEC_SCOPE__ { vector_f32 v0, v1; vector_bool p; p = movp_b32();",
+            "  vsldb(v0, src, 1u << 16, p); vmuls(v1, v0, (float)81.0, p, MODE_ZEROING);",
+            "  vsstb(v1, dst + 96, 1u << 16, p); } }",
+            "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
+          "four separate __VEC_SCOPE__ blocks, one store each: is it the loop or the second store", 1),
   "impl_mul": (BARE_MICRO.format(fn="bare_impl_mul", body="\n  ".join([
             "using namespace AscendC;",
             "__ubuf__ float* src = (__ubuf__ float*)0;",
@@ -214,8 +236,9 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
             "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
-            "UnaryRepeatParams rp;",
-            "MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)2, rp);",
+            "UnaryRepeatParams rp;   // one repeat covers 32 fp32 (128B): 4 blocks of 32B",
+            "rp.srcRepStride = 4; rp.dstRepStride = 4;",
+            "MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)4, rp);",
             "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
             "copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, dst, 0, 1, 4, 0, 0);"])), 2,
@@ -243,8 +266,10 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
           "the raw micro ISA (__VEC_SCOPE__, vsldb/vmuls/vsstb) with no TPipe and no LocalTensor", 1),
 }
 
-# cases whose output can be checked here: the kernel reads p0 and writes p1
-BARE_CHECK:dict[str, float] = {"micro_mul": 3.0, "impl_mul": 3.0}
+# cases whose output can be checked here: the kernel reads p0 and writes p1. The factors are per
+# 32-element chunk, which is what one vector operation covers on this die -- so a missing chunk shows up
+# as zeros in exactly that chunk instead of a single average error.
+BARE_CHECK:dict[str, list[float]] = {"micro_mul": [3.0]*4, "impl_mul": [3.0]*4, "micro_scope4": [3.0, 9.0, 27.0, 81.0]}
 
 def bare(only:list[str]|None=None) -> int:
   """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
@@ -285,7 +310,7 @@ def bare(only:list[str]|None=None) -> int:
       if x is not None:  # read it back and compare: "did not crash" is not the same as "is right"
         out = np.empty(128, np.float32)
         dev.allocator._copyout(memoryview(out), int(stores[1].buf))
-        want = x * np.float32(BARE_CHECK[name])
+        want = np.concatenate([x[i*32:(i+1)*32] * np.float32(f) for i, f in enumerate(BARE_CHECK[name])])
         err = float(np.max(np.abs(out - want)))
         if not np.allclose(out, want, rtol=1e-3, atol=1e-3):
           b = np.flatnonzero(~np.isclose(out, want, rtol=1e-3, atol=1e-3))
