@@ -136,6 +136,38 @@ BARE_MICRO = ('#include "kernel_operator.h"\n\n'
               'extern "C" __global__ [aicore] void {fn}(__gm__ float* p0, __gm__ float* p1) {{\n  {body}\n}}\n')
 BARE_AS = ('#include "kernel_operator.h"\nusing namespace AscendC;\n\n'
            'extern "C" __global__ [aicore] void {fn}(GM_ADDR p0, GM_ADDR p1) {{\n{body}\n}}\n')
+def bare_slices(guard:bool) -> str:
+  """Two tinygrad blocks per block, straight-line: the emitter's multi-slice body, hand-written.
+
+  Same declarations as the exact `unroll_mul_sync`, plus the per-block addresses the emitter computes.
+  `guard=True` wraps the second slice in the runtime `if` the emitter used to emit, which on this grid is
+  always taken -- so if the two cases disagree, the branch is the whole difference.
+  """
+  out = ["using namespace AscendC;",
+         "__ubuf__ float* src = (__ubuf__ float*)0;",
+         "__ubuf__ float* dst = (__ubuf__ float*)512;",
+         "uint64_t mask[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};",
+         "UnaryRepeatParams rp; rp.srcRepStride = 4; rp.dstRepStride = 4;",
+         "int blk = (int)get_block_idx()*256;",         # one get_block_idx(): the guard is the only variable
+         "set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+         "set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);"]
+  for j in (0, 1):
+    lines = ["wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+             f"copy_gm_to_ubuf(src, p0 + blk + {j * 128}, 0, 1, 16, 0, 0);",
+             "set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);",
+             "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);",
+             "wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);",
+             "MulsImpl<float>(dst, src, (float)3.0, mask, (uint8_t)4, rp);",
+             "set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+             "set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);",
+             "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);",
+             f"copy_ubuf_to_gm(p1 + blk + {j * 128}, dst, 0, 1, 16, 0, 0);",
+             "set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);"]
+    out += [f"if (blk + 128 < 1024) {{", *("  " + x for x in lines), "}"] if (guard and j == 1) else lines
+  return "\n  ".join([*out,
+                      "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);",
+                      "wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);"])
+
 BARE:dict[str, tuple[str, int, str, int|None]] = {
   # name: (source, params, what it proves when it passes, blockDim or None for A_BLOCKS)
   "nop": (BARE_GM.format(fn="bare_nop", body="  (void)p0; (void)p1;"), 2,
@@ -418,6 +450,13 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
             "  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);",
             "}"])), 2,
           "the same, with the four flag pairs the emitter writes", 1),
+  # the emitted two-slice body, hand-written. `unroll_mul_blocks` and `unroll_mul_guard` differ by exactly
+  # one thing -- the `if` the emitter used to wrap the tail slice -- so one run reads as a single bit: is
+  # it the second slice per block that breaks, or the scalar branch around it?
+  "unroll_mul_blocks": (BARE_MICRO.format(fn="bare_unroll_mul_blocks", body=bare_slices(guard=False)), 2,
+          "two slices per block, straight-line, per-block addresses, all four flag pairs -- the emitted shape", 4),
+  "unroll_mul_guard": (BARE_MICRO.format(fn="bare_unroll_mul_guard", body=bare_slices(guard=True)), 2,
+          "the same body with the runtime guard the emitter wrapped the tail slice in: the only difference", 4),
   "micro_mul": (BARE_MICRO.format(fn="bare_micro_mul", body="\n  ".join([
             "__ubuf__ float* src = (__ubuf__ float*)0;",
             "__ubuf__ float* dst = (__ubuf__ float*)512;",
@@ -446,10 +485,12 @@ BARE:dict[str, tuple[str, int, str, int|None]] = {
 # as zeros in exactly that chunk instead of a single average error.
 BARE_CHECK:dict[str, list[float]] = {"dma": [1.0]*4, "micro_mul": [3.0]*4, "impl_mul": [3.0]*4,
                                      "grid_mul": [3.0]*4, "grid_mul_sync": [3.0]*4, "loop_addr": [3.0]*4,
-                                     "unroll_mul": [3.0]*4, "unroll_mul_sync": [3.0]*4, }
+                                     "unroll_mul": [3.0]*4, "unroll_mul_sync": [3.0]*4,
+                                     "unroll_mul_blocks": [3.0]*4, "unroll_mul_guard": [3.0]*4}
 # elements a case touches (the harness sizes the buffers and the comparison): one tinygrad block is 128
 BARE_N:dict[str, int] = {"sysvars": 8, "grid_mul": 1024, "grid_mul_sync": 1024, "loop_addr": 1024,
-                         "unroll_mul": 1024, "unroll_mul_sync": 1024}
+                         "unroll_mul": 1024, "unroll_mul_sync": 1024, "unroll_mul_blocks": 1024,
+                         "unroll_mul_guard": 1024}
 BARE_PRINT = {"sysvars"}          # no expected values: the numbers themselves are the answer
 
 def emitted_sources() -> list[tuple[str, str]]:
@@ -605,9 +646,9 @@ def sweep() -> int:
     from tinygrad.runtime.support import cce_arch
     cores = dev.arch_info.max_blocks or 1
     print(f"{dev.arch_info.name}: {cores} vector core(s), UB {dev.arch_info.ub_size}B, {dev.arch_info.coupling}")
-    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
-    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'':>9} {'':>8}  tb = tinygrad's grid (one block per 128 elements),")
-    print(f"{'':>10} {'':>6} {'':>7} {'':>9} {'':>8}  blocks = what one launch carries (<= {cores} cores). A_GRID=0 for the old grid.")
+    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'host':>9} {'dev':>9} {'copy':>9} {'GB/s':>8} {'us/lch':>7}  (x*3.0, fp32)")
+    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'ms':>9} {'ms':>9} {'':>8} {'':>7}  tb = tinygrad's grid (one block per 128 elements),")
+    print(f"{'':>10} {'':>6} {'':>7} {'queue':>9} {'drain':>9} {'D2H':>9} {'dev':>8} {'':>7}  blocks = what one launch carries. A_GRID=0 for the old grid.")
     # one child per size: a wrong pipe sync hangs the core, and a hang must cost one line, not the table
     for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
       try:
@@ -624,7 +665,14 @@ def sweep() -> int:
   return 0
 
 def sweep1(n:int) -> int:
-  """One size, in its own process, one line out: `SWEEP <n> <tb> <blocks> <ms> <GB/s>`."""
+  """One size, in its own process, one line out: `SWEEP n tb blocks host dev copy GB/s us/lch`.
+
+  The three times are the point. `(x*3.0).numpy()` mixes tinygrad's own dispatch, the launches and the
+  device-to-host copy into one number, and the copy grows with N -- so a bigger kernel could not be told
+  apart from a bigger copy, and the 4M row looked the same before and after coalescing for that reason.
+  Queueing without waiting splits them: `host` is the time to hand ten calls to the stream, `dev` is the
+  time for that queue to drain, `copy` is one result coming back.
+  """
   import numpy as np
   from tinygrad import Tensor, Device
   from tinygrad.helpers import Context
@@ -632,15 +680,18 @@ def sweep1(n:int) -> int:
     dev = Device["ASCEND"]
     if getattr(dev, "mock", False): print("sweep needs a card: A_MOCK is set"); return 1
     x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
-    (x * 3.0).numpy(); dev.synchronize()                 # warm
+    out = (x * 3.0).realize(); dev.synchronize()          # warm; keep one realized output to copy back
     dev.launches.clear()
     t0 = time.perf_counter()
-    for _ in range(10): (x * 3.0).numpy()
-    dev.synchronize()
-    ms = (time.perf_counter() - t0) / 10 * 1e3
+    for _ in range(10): out = (x * 3.0).realize()          # queue only: nothing here waits for the card
+    host = (time.perf_counter() - t0) / 10 * 1e3
+    t0 = time.perf_counter(); dev.synchronize()            # then wait for all ten to actually run
+    dev_ms = (time.perf_counter() - t0) / 10 * 1e3
     blocks = dev.launches[-1][1] if dev.launches else 0
-  gbs = (n * 4 * 2) / (ms * 1e6) if ms else 0.0          # one read + one write per element
-  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {ms:>9.3f} {gbs:>8.1f}")
+    t0 = time.perf_counter(); out.numpy(); copy = (time.perf_counter() - t0) * 1e3
+  gbs = (n * 4 * 2) / (dev_ms * 1e6) if dev_ms else 0.0    # one read + one write per element
+  per = dev_ms * 1e3 / max(blocks, 1)                       # what one launch costs, device side
+  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {dev_ms:>9.3f} {copy:>9.3f} {gbs:>8.2f} {per:>7.2f}")
   return 0
 
 def whoami() -> int:

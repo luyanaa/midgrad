@@ -178,20 +178,21 @@ class CCERenderer(CStyleLanguage):
     does not drive it. What *does* work is the same eight slices written out with the four flag pairs --
     `max_abs_err=0` on a 310B1.
 
-    So the emitter unrolls by a constant instead: `k` doubles until the launch fits the vector cores,
-    up to `max_slices`. `1` means "do not unroll" and keeps the previous kernel byte for byte.
+    So the emitter unrolls by a constant instead, and the slices are *straight-line*: the slice count is
+    a divisor of the grid, so no slice is a partial one and nothing needs a runtime guard. That guard is
+    now known not to be the bug -- `llvm-objdump -d --section=.text` shows ccec folds it away, and the
+    emitted two-slice body is instruction-for-instruction the hand-written `unroll_mul_blocks` (see
+    ARCHS.md), which is why those two bare cases exist: same machine code, one blockDim apart.
+
+    `1` means "do not unroll" and keeps the previous kernel byte for byte. `A_UNROLL=1` is the default
+    cap, `A_UNROLL=n>1` pins the slice count (and is refused unless it divides the grid).
     """
-    # Off by default: on a 310B1 the emitted multi-slice body is wrong (`bare emitted` and its pinned
-    # twin are both wrong, while the hand-written `unroll_mul_sync` with the same shape is exact), and
-    # `A_UNROLL=2` gets only the first block's range right. So this stays an experiment --
-    # A_UNROLL=1 means "the default cap", A_UNROLL=n>1 pins the slice count.
+    # Off by default: coalescing covers the same launch-count win with one DMA and one vector call and
+    # no second slice at all, and that shape is measured exact on a 310B1 (`oncard.py` green).
     knob = getenv("A_UNROLL", 0)
     if nblk is None or nblk <= 1 or knob == 0: return 1
-    max_slices = max_slices if knob == 1 else knob
-    cores = max(1, self.arch_info.max_blocks or 1)
-    k = 1
-    while k < max_slices and -(-nblk // k) > cores: k *= 2
-    return min(k, nblk)
+    if knob > 1: return knob if nblk % knob == 0 else 1
+    return max([d for d in range(1, min(max_slices, nblk) + 1) if nblk % d == 0] or [1])
 
   def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str) -> tuple[list[str], list[str]]:
     """(guard, body) for the per-lane path, plus the serialization it needs.
@@ -376,29 +377,28 @@ class CCERenderer(CStyleLanguage):
       seed = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});", f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] \
              if sync and loops else []
       if unroll > 1:
-        # `unroll` slices per block, each bracketed by all four pairs (ub-in and ub-out are reused), and
-        # the tail slices guarded: a skipped slice only ever sits at the end, so every wait still has its
-        # set. The two releases left over at the very end are drained, or the core carries them onward.
+        # `unroll` slices per block, each bracketed by all four pairs (ub-in and ub-out are reused). Every
+        # slice runs on every block: `unroll` divides the grid (see _unroll), so there is no tail to guard
+        # and no scalar branch around a body that lowers to a separate `.vector.thread`. The two releases
+        # left over at the very end are drained, or the core carries them onward.
         span = unroll * plan.per_block
         def slice_ptr(i:int, off:int) -> str:
           return f"(g{i}+(int)get_block_idx()*{span}" + (f"+{off}" if off else "") + ")"
         def one(j:int) -> list[str]:
           off = j * plan.per_block
-          lines = [*free_in,
-                   *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), slice_ptr(i, off), nb, blk) for i,u in ins),
-                   *load_sync, *free_out, "",
-                   *(vec_body_micro(plan, {k2: v[0] for k2, v in ubslot.items()}, chunk, decls=False) if micro
-                     else vec_body_raw(self, plan, ubslot, chunk)), "",
-                   *release_in, *store_sync,
-                   *("  " + dma_copy("ubuf_to_gm", slice_ptr(i, off), ubptr(u.arg.slot, ""), nb, blk) for i,u in outs),
-                   *release_out]
-          if j == 0: return lines
-          return [f"  if ((int)get_block_idx()*{unroll} + {j} < {nblk}) {{", *("  " + x for x in lines), "  }"]
+          return [*free_in,
+                  *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), slice_ptr(i, off), nb, blk) for i,u in ins),
+                  *load_sync, *free_out, "",
+                  *(vec_body_micro(plan, {k2: v[0] for k2, v in ubslot.items()}, chunk, decls=False) if micro
+                    else vec_body_raw(self, plan, ubslot, chunk)), "",
+                  *release_in, *store_sync,
+                  *("  " + dma_copy("ubuf_to_gm", slice_ptr(i, off), ubptr(u.arg.slot, ""), nb, blk) for i,u in outs),
+                  *release_out]
         drain = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});",
                  f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
         params_once = micro_decls(plan) if micro else []   # once, above every slice: see micro_decls
         body = [*seed, *params_once, *[ln for j in range(unroll) for ln in one(j)], *drain]
-        blocks = -(-nblk // unroll)
+        blocks = nblk // unroll
         head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}__b{blocks}({', '.join(params)}) {{"]
         return "\n".join((prefix or []) + [*head, *body, "}"])
       body = [*seed, f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]

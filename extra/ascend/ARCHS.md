@@ -292,3 +292,21 @@ permute max_abs_err=0 6.6 ms     int32 max_abs_err=0 6.2 ms
 
 毫秒级不是算力问题，是 P11 里那个 grid：每 block 只有 128 元素，8 波 512B 的启动/搬运开销。
 性能工作（grid-stride / persistent block、dual-buffer）排在数值正确之后。
+
+### 多切片体：先证伪"守卫"假设（离线，看的是 `.text` 而不是源码）
+
+`A_UNROLL` 的发射体在卡上错（`got[i] = 9·x[8+32i]`：乘了两次、按 32 元素 = 128B = 一个 repeat 的步长错位），
+而手写的同形状 8 片精确。源码层面发射体只比手写版多三处：`#define` 指针、内联的 `get_block_idx()`、
+和包住尾部切片的 `if`。**用 `llvm-objdump -d --section=.text` 把这三处的假设逐个钉死：**
+
+| 比较 | 结果 |
+|---|---|
+| `bare unroll_mul_blocks`（无守卫）vs `unroll_mul_guard`（加那个 `if`） | `.text` 都是 `0x224`、135 条指令，**反汇编逐条相同**（只有符号名不同）→ ccec 直接把守卫消掉，守卫不是 bug |
+| 发射器的 2 片体（`A_UNROLL=2 A_COALESCE=0`）vs 手写 `unroll_mul_blocks` | 同样 `0x224` / 135 条，**逐条相同**（只差一个 `<not available>` 对齐偏移）→ 2 片体编译出来的机器码与手写版是同一份 |
+
+结论：**"分支/重复声明"两个假设都死了**。指令相同而卡上结果不同，差异只能在运行期
+（blockDim、参数、或这颗核对"一个 block 跑多片"这件事本身）。所以那两个 bare case 保留下来当**对照组**：
+它们和发射体是同一份机器码，卡上若 `unroll_mul_blocks` 精确而 `emitted` 不精确，问题就不在内核里。
+
+方法上值得记一笔：`unroll_mul_blocks` 与 `unroll_mul_guard` 的 ELF 长度都是 35464 字节但 sha 不同 ——
+长度相同并不等于代码相同，要看 `.text` 反汇编；而 sha 不同也不等于代码不同（`.symtab`/`.comment` 也在内）。

@@ -257,3 +257,38 @@ K 取 `nblk` 的**约数**（除不尽就会需要运行期 DMA 长度，或者�
    三级重叠。
 4. **Cube**：先在 `probe_archs.py` 里把 `copy_gm_to_cbuf/load_cbuf_to_ca/load_cbuf_to_cb/mad/copy_matrix_cc_to_ubuf`
    与 `__cbuf__/__ca__/__cb__/__cc__` 的可用性钉住，再谈 `Ops.WMMA`。
+
+## 上卡复核：coalescing 精确，但 sweep 的 `ms` 口径不对
+
+`e9e13224a`（一个 launch 里一次 DMA + 一条向量调用覆盖 K 个 block）在 310B1 上的复核：
+
+```
+python extra/ascend/oncard.py --arch dav-m300      → 10 ok / 3 skip / 0 failed，全部 max_abs_err=0
+```
+
+即**默认路径现在也是精确的**，且 1024 元素从 8 个 launch 变成 1 个（4KB DMA、`repeats=32`），
+8192 元素从 64 个变成 2 个（每个 16KB、`repeats=128`）。这是第一次在硅上量到 coalescing 生效。
+
+但 `sweep` 的数字**不能**用来说明收益：
+
+| N | tb | blocks | 旧 `ms` |
+|---|---|---|---|
+| 1024 | 8 | 1 | 4.136 |
+| 65536 | 512 | 16 | 4.511 |
+| 1048576 | 8192 | 256 | 7.420 |
+| 4194304 | 32768 | 1024 | 14.791 |
+
+launch 数掉了 32 倍，4M 那一行却几乎没动（15.076 → 14.791 ms）。原因是 `sweep1` 计时的是
+`(x*3.0).numpy()`：tinygrad 的 Python 调度、launch、以及一次 D2H 拷贝全混在同一个数里，而 D2H 随 N 线性增长。
+1024 元素那一行也要 4.1 ms，说明有量级相当的固定成本；把"每多一个 launch 10.4µs"读出来是错的。
+
+所以 `sweep` 拆成三段（`host` 排队 / `dev` 排空 / `copy` D2H）并加一列 `us/lch`：
+
+```
+         N     tb  blocks      host       dev      copy     GB/s  us/lch
+      1024      8       1     ...        ...       ...      ...    ...
+   4194304  32768    1024     ...        ...       ...      ...    ...
+```
+
+下一步的排优先级要等这三列数据：如果 `dev` 基本不变而 `host`/`copy` 占大头，那瓶颈在 host 侧和 D2H，
+再压 launch 数没有意义；如果 `dev` 随 blocks 线性涨且 `us/lch` 在 10µs 量级，那按下面第 1 条做（每个 launch 装更多活）。
