@@ -849,7 +849,7 @@ CUBE_K32B = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32b(__gm__ 
 # Does cmatrixInitVal=false accumulate? The same operands go through Mmad twice into one L0C: true then false.
 # Two answers, both unmistakable: 2*(A@B) means it adds, A@B means the second call overwrote the first. This
 # asks nothing about tiling, so a clean answer here is what the K loop was missing.
-CUBE_MM_TWICE = _mm("cube_mm_twice", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()").replace(
+CUBE_MM_TWICE = _mm("cube_mm_twice", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ).replace(
   """  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
 """,
@@ -866,16 +866,11 @@ CUBE_MM_TWICE = _mm("cube_mm_twice", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 #
 # The way out is to clear it with a multiply that cannot contribute: a Mmad with k=0 computes C = 0 + 0*0 = 0
 # whatever C held. These two rungs test the clear on its own, then use it for the K loop.
-CUBE_CLEAR_ONE = _mm("cube_clear_one", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()").replace(
-  """  MmadParams mp(16, 16, 16, 0, false, true);
-  Mmad(l0c, l0a, l0b, mp);
-""",
-  """  MmadParams clear(16, 16, 0, 0, false, true);   // k=0: C = 0 + 0*0, so C ends up zero
-  Mmad(l0c, l0a, l0b, clear);
-  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
-  MmadParams mp(16, 16, 16, 0, false, false);    // one real product added to the zeroed C
-  Mmad(l0c, l0a, l0b, mp);
-""")
+# The k=0 clear was tried and is invalid: k=0 is not "no k", it multiplies an uninitialised L0A/L0B and leaves
+# arbitrary values behind (784 and 885 where 91 and 204 belong). A zeroed operand cannot clear C either, because
+# a mad with zero operands adds zero and leaves C as it was. Clearing C needs the init path to work, and whether
+# it does is exactly what `twice` asks -- once `twice` is asked correctly. It was not: it used the k-major B
+# load, so the 2.95 accumulations it reported were the already-known layout bug, not an accumulation count.
 CUBE_K32C = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_k32c(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
@@ -943,9 +938,6 @@ CUBE_RUNGS = {
   # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
   # accumulation on its own: the same tile twice, so 2*A@B means it adds and A@B means it overwrote
   "twice":     (CUBE_MM_TWICE,  dict(mat="rand", times=2)),
-  # the clear on its own, then the same K=32 with an explicitly zeroed C and no initVal at all
-  "tw0":       (CUBE_CLEAR_ONE, dict(mat="rand")),
-  "k32c":      (CUBE_K32C,      dict(mat="k32b")),
   "k32":       (CUBE_K32,       dict(mat="k32")),
   "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # the same maths with the k slices laid out by the host
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
