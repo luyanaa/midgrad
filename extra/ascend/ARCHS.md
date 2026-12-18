@@ -436,3 +436,31 @@ cube 体换进去，其余情况一律走原有向量路径。条件是 fp16 入
 下一步是 int8 自己的阶梯——把 A/B 各自按 16×32 打包（K 方向补零到 32），再用 `Mmad` 的 `k=16` 与
 `k=32` 各试一次，看哪一个与 numpy 的 int32 结果逐位相同。在那之前生成器对 int8 直接
 `NotImplementedError`，探针表里显示 `SKIP` 并带上这句理由。
+
+### 一个 fp16 matmul 到渲染器手里长什么样（实测，离线）
+
+16×16 @ 16×16 → 16×16，fp16：内核 `r_2_8_16_16`，**217 个 uop**，3 个 256 元素的 f16 buffer：
+
+```
+CAST 47, ADD 47, INDEX 33, LOAD 32, CONST 31, MUL 16, PARAM 3, STORE 1
+body: int gidx0 = get_block_idx(); int lidx0 = lid;  /* 2 blocks x 128 lanes */
+      half val0 = *(data1_256+(alu1+1)); half val1 = *(data1_256+(alu1+10)); ...
+```
+
+两个结论：
+
+1. **没有 `REDUCE`**。K 方向的归约在到达渲染器之前已经被完全展开：一个 lane 算一个输出元素，
+   K=16 展成 16 个 `MUL` + 15 个 `ADD`，`LOAD` 一共 32 个（A 16 个 + B 16 个）。所以"在
+   `render_kernel` 里认出 `sum_k a[i,k]*b[k,j]`"这个计划**做不到**——到那一层模式已经被打散了，
+   硬匹配这串 16 乘 15 加的展开形态既脆又难。
+2. 现在的 matmul 是**标量点积**：256 个 lane 各做一次深度 16 的点积。这也解释了 model 的
+   `cold 1056ms` 和 warm 34ms/step 里 matmul 那部分为什么这么慢。
+
+于是接 Cube 的位置要往前挪，候选两个：
+
+| 位置 | 形态 | 代价 |
+|---|---|---|
+| `codegen` 里加一条 rewrite，在 linearize **之前**匹配 `REDUCE(ADD, k)` 且两个操作数分别只依赖 `(i,k)` 和 `(k,j)` | REDUCE 还在，索引可判定 | 要处理 broadcast/expand 的索引分析，得保证不误伤别的归约 |
+| 张量层给 `Tensor.dot` 一个专用路径 | 最干净 | 要离开现有 kernel 生成流程，等于自建一条 matmul 通道 |
+
+倾向第一个：它留在现有流程内，fp32 的路径完全不受影响（只在 fp16 且 16³ 时命中）。
