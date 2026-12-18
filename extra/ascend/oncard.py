@@ -336,18 +336,39 @@ def sweep() -> int:
     print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
     print(f"{'':>10} {'tb':>6} {'blocks':>7} {'':>9} {'':>8}  tb = tinygrad's grid (one block per 128 elements),")
     print(f"{'':>10} {'':>6} {'':>7} {'':>9} {'':>8}  blocks = what one launch carries (<= {cores} cores). A_GRID=0 for the old grid.")
+    # one child per size: a wrong pipe sync hangs the core, and a hang must cost one line, not the table
     for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
-      x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
-      y = x * 3.0
-      y.numpy(); dev.synchronize()                       # warm
-      dev.launches.clear()
-      t0 = time.perf_counter()
-      for _ in range(10): (x * 3.0).numpy()
-      dev.synchronize()
-      ms = (time.perf_counter() - t0) / 10 * 1e3
-      blocks = dev.launches[-1][1] if dev.launches else 0
-      gbs = (n * 4 * 2) / (ms * 1e6) if ms else 0.0     # one read + one write per element
-      print(f"{n:>10} {-(-n // 128):>6} {blocks:>7} {ms:>9.3f} {gbs:>8.1f}")
+      try:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), "sweep1", str(n)], env=os.environ,
+                           capture_output=True, text=True, timeout=int(os.environ.get("A_TIMEOUT", 90)))
+        line = next((l[6:] for l in r.stdout.splitlines() if l.startswith("SWEEP ")), None)
+        if line is None:
+          tail = (r.stderr or r.stdout).strip().splitlines()
+          line = f"{n:>10} FAIL {tail[-1][:110] if tail else '<no output>'}"
+      except subprocess.TimeoutExpired:
+        line = f"{n:>10} HUNG  no result in {os.environ.get('A_TIMEOUT', '90')}s: the core is stuck in a wait_flag"
+        print(line); print("  (stopping here: the next size would hang the same way)"); return 1
+      print(line)
+  return 0
+
+def sweep1(n:int) -> int:
+  """One size, in its own process, one line out: `SWEEP <n> <tb> <blocks> <ms> <GB/s>`."""
+  import numpy as np
+  from tinygrad import Tensor, Device
+  from tinygrad.helpers import Context
+  with Context(DEV="ASCEND"):
+    dev = Device["ASCEND"]
+    if getattr(dev, "mock", False): print("sweep needs a card: A_MOCK is set"); return 1
+    x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
+    (x * 3.0).numpy(); dev.synchronize()                 # warm
+    dev.launches.clear()
+    t0 = time.perf_counter()
+    for _ in range(10): (x * 3.0).numpy()
+    dev.synchronize()
+    ms = (time.perf_counter() - t0) / 10 * 1e3
+    blocks = dev.launches[-1][1] if dev.launches else 0
+  gbs = (n * 4 * 2) / (ms * 1e6) if ms else 0.0          # one read + one write per element
+  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {ms:>9.3f} {gbs:>8.1f}")
   return 0
 
 def whoami() -> int:
@@ -418,7 +439,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -444,6 +465,7 @@ def main() -> int:
 
   cmd, rest = subcommand(argv)
   if cmd == "case": return child(rest[0])
+  if cmd == "sweep1": return sweep1(int(rest[0]))
   if cmd == "sweep": return sweep()
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
@@ -457,7 +479,7 @@ def main() -> int:
     e = dict(env, **ENV_PER_CASE.get(n, {}))
     try:
       r = subprocess.run([sys.executable, os.path.abspath(__file__), "case", n], env=e, capture_output=True,
-                         text=True, timeout=int(os.environ.get("A_TIMEOUT", 180)))
+                         text=True, timeout=int(os.environ.get("A_TIMEOUT", 90)))
       line = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("CASE ")), None)
       # the table gets one line per case, but a failure needs the whole traceback: keep it on disk
       log = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ascend_{n}.log")

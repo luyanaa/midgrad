@@ -540,13 +540,26 @@ def probe_p10() -> None:
   print("\nP10 -- double buffering (MTE2 runs ahead of V, two UB banks)")
   # 768B of UB with two 128B chunks worth of data per bank: the split lands on 32 elements per chunk,
   # so 4 chunks, which is an even number -- the unrolled pair loop needs that.
-  src = p7_source("dav-m100", "mul", A_UB_SIZE="768")
+  src = p7_source("dav-m200-vec", "mul", A_UB_SIZE="512")
   k = [x for x in p9_kernels(src) if "vmuls" in x]
   k = k[0] if k else ""
   pair = re.search(r"for \(int c = 0; c < (\d+); c \+= 2\)", k)
   banks = re.findall(r"#define ub\d+ \(\(__ubuf__ float\*\)(\d+)\)", k)
   record("two banks are laid out in UB", banks == ["0", "256"] and pair is not None,
          f"slots={banks} pair loop={pair.group(0) if pair else '-'}")
+  # every pair needs its own event id: the pool is keyed by id, not by (src, dst), so two live pairs that
+  # share one hang the core (measured on a 310B1: the sweep never returned a single number)
+  ids = re.findall(r"(?:set|wait)_flag\((PIPE_\w+), (PIPE_\w+), EVENT_ID(\d)\)", k)
+  pairs = {(a, b): set() for a, b, _ in ids}
+  for a, b, i in ids: pairs[(a, b)].add(i)
+  record("each pipe pair owns its event ids",
+         set(map(frozenset, pairs)) == {frozenset({"PIPE_V", "PIPE_MTE2"}), frozenset({"PIPE_V", "PIPE_MTE3"}),
+                                        frozenset({"PIPE_MTE3", "PIPE_V"}), frozenset({"PIPE_MTE2", "PIPE_V"})}
+         and not (pairs[("PIPE_V", "PIPE_MTE2")] & pairs[("PIPE_MTE3", "PIPE_V")])
+         and not (pairs[("PIPE_V", "PIPE_MTE2")] & pairs[("PIPE_MTE2", "PIPE_V")]),
+         f"MTE2->V {sorted(pairs[('PIPE_MTE2','PIPE_V')])} V->MTE2 {sorted(pairs[('PIPE_V','PIPE_MTE2')])} "
+         f"V->MTE3 {sorted(pairs[('PIPE_V','PIPE_MTE3')])} MTE3->V {sorted(pairs[('PIPE_MTE3','PIPE_V')])}")
+
   # the whole point: the prefetch of the next chunk is issued before this chunk is computed
   pre = (m0 := re.search(r"(?:get_block_idx\(\)|vb)\*128\+\(c\+1\)\*32", k)) and m0.start() or -1
   cmp = k.find("vmuls(")
@@ -555,21 +568,21 @@ def probe_p10() -> None:
   record("the two banks use their own event ids",
          "EVENT_ID1);" in body and body.count("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID") == 2
          and "if (c + 2 < 4) {" in k, "EV0/EV1 alternate, tail guard present")
-  built, err = p9_compile(k, "dav-m100")
+  built, err = p9_compile(k, "dav-m200-vec")
   record("the ping-pong kernel builds", built, "" if built else err)
 
   # the same shape in AscendC: HardEvent pairs, two banks per TBuf
-  k2 = [x for x in p9_kernels(p7_source("dav-c100", "mul", A_UB_SIZE="768", A_ASCENDC="1")) if "Muls" in x]
+  k2 = [x for x in p9_kernels(p7_source("dav-c220-vec", "mul", A_UB_SIZE="768", A_ASCENDC="1")) if "Muls" in x]
   k2 = k2[0] if k2 else ""
   record("AscendC ping-pong uses the four HardEvent pairs",
          all(f"HardEvent::{e}" in k2 for e in ("MTE2_V", "V_MTE2", "V_MTE3", "MTE3_V")) and "d0[32]" in k2)
-  built2, err2 = p9_compile(k2, "dav-c100")
+  built2, err2 = p9_compile(k2, "dav-c220-vec")
   record("the AscendC ping-pong kernel builds", built2, "" if built2 else err2)
 
   # it is a knob, and a fill has nothing to prefetch so it never double buffers
-  off = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="768", A_PINGPONG="0")) if "vmuls" in x]
+  off = [x for x in p9_kernels(p7_source("dav-m200-vec", "mul", A_UB_SIZE="512", A_PINGPONG="0")) if "vmuls" in x]
   record("A_PINGPONG=0 keeps one bank", bool(off) and "c += 2" not in off[0] and "for (int c = 0; c < 2; ++c)" in off[0])
-  fill = [x for x in p9_kernels(p7_source("dav-m100", "fill", A_UB_SIZE="300")) if "unsigned int" in x]
+  fill = [x for x in p9_kernels(p7_source("dav-m200-vec", "fill", A_UB_SIZE="300")) if "unsigned int" in x]
   record("a fill never double buffers", bool(fill) and "c += 2" not in fill[0])
 
   # One bank reuses the same UB every pass, so the loop has to order the loads and the stores against the
@@ -579,16 +592,17 @@ def probe_p10() -> None:
   single = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_PINGPONG="0")) if "MulsImpl" in x]
   single = single[0] if single else ""
   body = single.split("for (int c")[-1]
-  record("a one-bank loop orders the load against the compute",
-         "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" in body and "set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" in body,
+  def pair(src:str, a:str, b:str) -> bool:
+    return re.search(rf"wait_flag\({a}, {b}, EVENT_ID\d\);", src) is not None and \
+           re.search(rf"set_flag\({a}, {b}, EVENT_ID\d\);", src) is not None
+  record("a one-bank loop orders the load against the compute", pair(body, "PIPE_V", "PIPE_MTE2"),
          "V -> MTE2 around ub-in")
-  record("a one-bank loop orders the store against the compute",
-         "wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);" in body and "set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);" in body,
+  record("a one-bank loop orders the store against the compute", pair(body, "PIPE_MTE3", "PIPE_V"),
          "MTE3 -> V around ub-out")
   head = single.split("for (int c")[0]
-  record("and seeds both before the first pass",
-         "set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" in head and "set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);" in head,
-         "no wait without a matching set")
+  seeded = re.findall(r"set_flag\((PIPE_\w+), (PIPE_\w+), EVENT_ID(\d)\);", head)
+  record("and seeds both before the first pass", {"PIPE_MTE2", "PIPE_V"} <= {b for _, b, _ in seeded},
+         f"seeds {[(a, b, i) for a, b, i in seeded]}")
 
 def probe_p11() -> None:
   print("\nP11 -- the grid is tinygrad's decision (and where it comes from)")
@@ -601,6 +615,21 @@ def probe_p11() -> None:
          "codegen/opt/heuristic.py, the local-group block")
 
   from tinygrad.runtime.support import cce_arch
+  # the id budget: EVENT_ID4..7 exist only for a v200-class core, and ccec says so at compile time
+  ev_src = ('extern "C" __global__ [aicore] void ev(__gm__ float* p0) {\n'
+            '  __ubuf__ float* u = (__ubuf__ float*)0;\n'
+            '  copy_gm_to_ubuf(u, p0, 0, 1, 8, 0, 0);\n'
+            '  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);\n'
+            '  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);\n'
+            '  copy_ubuf_to_gm(p0, u, 0, 1, 8, 0, 0);\n}\n')
+  def ids_of(arch: str) -> int:
+    with tempfile.TemporaryDirectory() as d:
+      out = pathlib.Path(d) / "ev.o"
+      r = cce_compile(ev_src, out, f"--cce-aicore-arch={arch}", "--cce-aicore-only")
+    return 8 if r.returncode == 0 else 4
+  for name in ("dav-m100", "dav-c100", "dav-m200-vec", "dav-m300", "dav-c220-vec"):
+    record(f"{name} has {cce_arch.arch(name).event_ids} event ids", ids_of(name) == cce_arch.arch(name).event_ids,
+           "EVENT_ID4 compiles" if ids_of(name) == 8 else "EVENT_ID4 rejected: a 100-class core")
   cap = cce_arch.arch("Ascend910B1").max_blocks
   def blocks_for(n:int, arch:str="dav-c220-vec", **env_extra:str) -> tuple[list[int], str]:
     code = ("from tinygrad import Tensor, Device, dtypes\n"
@@ -681,8 +710,8 @@ def probe_p13() -> None:
   k = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="512")) if "vmuls(" in x]
   k = k[0] if k else ""
   ub_ptrs = sorted(set(re.findall(r"\bub\d+(?:\+[^,)]*)?", k)))
-  record("UB pointers do not carry the chunk offset", bool(ub_ptrs) and not any("c*" in a for a in ub_ptrs)
-         and "(c+1)*32" in k, f"UB addresses: {ub_ptrs}")
+  record("UB pointers do not carry the chunk offset", bool(ub_ptrs) and not any("c*" in a for a in ub_ptrs),
+         f"UB addresses: {ub_ptrs}")
 
   # 2. a temporary is one group of scratch, rewritten by every statement: it must never be indexed
   k = [x for x in p9_kernels(p7_source("dav-m100", "fma", A_UB_SIZE="512")) if "vmuls(" in x]
@@ -701,7 +730,7 @@ def probe_p13() -> None:
 
   # 4. every set_flag the loop leaves behind has to be consumed, or the core carries those events into
   #    whatever runs next
-  pp = [x for x in p9_kernels(p7_source("dav-m100", "mul", A_UB_SIZE="512")) if "c += 2" in x]
+  pp = [x for x in p9_kernels(p7_source("dav-m200-vec", "mul", A_UB_SIZE="512")) if "c += 2" in x]
   pp = pp[0] if pp else ""
   #    the loop body is emitted once and runs nchunks/2 times, so the source never balances by count -- what
   #    has to hold is that the last two releases are waited on before the kernel returns, with nothing but
@@ -710,10 +739,11 @@ def probe_p13() -> None:
     lines = [ln.strip() for ln in src.splitlines() if ln.strip()]
     while lines and lines[-1] == "}": lines.pop()
     return lines[-2:] == [e0, e1]
+  # bank k owns events 4k..4k+3 (a shared id hangs the core), so the V->MTE2 ids are 0 and 4
   record("the ping-pong drains both bank events on the way out",
-         drains(pp, "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);"),
+         drains(pp, "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID4);"),
          f"{pp.count('set_flag(PIPE_V, PIPE_MTE2')} set / {pp.count('wait_flag(PIPE_V, PIPE_MTE2')} wait")
-  asc = [x for x in p9_kernels(p7_source("dav-c100", "mul", A_UB_SIZE="512", A_ASCENDC="1")) if "c += 2" in x]
+  asc = [x for x in p9_kernels(p7_source("dav-c220-vec", "mul", A_UB_SIZE="512", A_ASCENDC="1")) if "c += 2" in x]
   asc = asc[0] if asc else ""
   record("and the AscendC one drains them in its own dialect",
          drains(asc, "WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);", "WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);"),

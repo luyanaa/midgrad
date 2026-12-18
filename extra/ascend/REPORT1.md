@@ -166,6 +166,23 @@ extern "C" __global__ [aicore] void E_8_32_4(__gm__ float* g0, __gm__ float* g1)
 照样过，是因为它没有输入 —— ub-in 被踩也看不出来。tiling 的单 bank 路径本来就有同样的洞（`tile` 在
 micro tier 上是 SKIP，所以从未在硅上跑过）。现在单 bank 循环补齐四对 flag，并在循环前各 seed 一次。
 
+**第六个 bug（event id 是共享池，不是按管道对分配）**：补上四对 flag 之后第一次上卡，内核**直接挂死**
+（`sweep` 一行数字都没打出来）。原因是 `set_flag/wait_flag` 的 id 是一个全局池，按 **id** 索引而不是按
+`(src, dst)` 管道对索引：`EVENT_ID0` 同时被 `V→MTE2` 和 `V→MTE3` 两对用，于是 MTE2 的 wait 吃掉了
+MTE3 的 set，另一边的 wait 等一个永远不会来的 flag。现在四对各自独占一个 id：
+
+| 管道对 | id |
+|---|---|
+| `V → MTE2`（ub-in 空闲） | `EVENT_ID0` |
+| `MTE2 → V`（数据到位） | `EVENT_ID1` |
+| `V → MTE3`（可以写回） | `EVENT_ID2` |
+| `MTE3 → V`（ub-out 空闲） | `EVENT_ID3` |
+
+双 bank 每个 bank 需要四对，一共 8 个 id —— 而 **100 类核只有 4 个**（`EVENT_ID4..7` 仅在
+`__CCE_AICORE__ >= 200` 存在，ccec 对 `dav-c100/l100/m100/t100` 直接报错拒绝，实测见 `p11`）。所以
+`arch_info.event_ids`（gen1 = 4，其余 8）现在是一等公民：不到 8 个 id 的核**永远单 bank**，双 bank 只在
+8 个 id 的核上生成。
+
 **没有解决的事**：每个 tinygrad block 仍然是 128 元素 / 512B，stride 循环只是把 8 次 launch 变成 1 次。
 要真的把每核的工作变成几十 KB，得把 DMA 合并成一段连续 span（要按 span 重写索引，或从 scheduler 侧抬
 128 元素这个上限），那是下一步。

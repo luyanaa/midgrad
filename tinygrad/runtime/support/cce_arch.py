@@ -204,6 +204,16 @@ class CCEArch:
   aiv_per_aic: int = 1          # 1 on coupled parts, 2 on Atlas A2
 
   @property
+  def event_ids(self) -> int:
+    """How many event ids the core has for set_flag/wait_flag, from what ccec accepts.
+
+    The ids are one shared pool keyed by id, not by (src, dst) pair, so N pairs alive at once need N ids.
+    EVENT_ID4..7 exist only for `__CCE_AICORE__ >= 200` (v200/v210); ccec rejects them outright for a
+    100-class core. Measured on CANN 8.3: c100/l100/m100/t100 reject, everything else accepts.
+    """
+    return 8 if (self.generation or 1) >= 2 else 4
+
+  @property
   def tier(self) -> str: return classify(self.name)
   @property
   def supports_ascendc(self) -> bool: return self.name in ASCENDC_ARCHS

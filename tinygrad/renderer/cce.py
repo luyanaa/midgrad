@@ -201,7 +201,10 @@ class CCERenderer(CStyleLanguage):
     nothing to prefetch, so it stays single-buffered.
     """
     chunk, nchunks = self._tile_split(plan, nbufs)
-    if chunk >= plan.per_block or plan.fill is not None or not getenv("A_PINGPONG", 1) or not getenv("A_SYNC", 1):
+    # four pipe pairs per bank and the ids are one shared pool, so two banks need eight of them. A
+    # 100-class core has four (see ev()), and a shared id hangs the core rather than just corrupting data.
+    if (self.arch_info.event_ids or 4) < 8 or chunk >= plan.per_block or plan.fill is not None \
+       or not getenv("A_PINGPONG", 1) or not getenv("A_SYNC", 1):
       return chunk, nchunks, 1
     c2, n2 = self._tile_split(plan, nbufs, banks=2)
     return (c2, n2, 2) if c2 <plan.per_block and n2 % 2 == 0 and n2 >= 2 else (chunk, nchunks, 1)
@@ -289,24 +292,30 @@ class CCERenderer(CStyleLanguage):
       #   MTE3 -> V : the next compute must not overwrite ub-out while MTE3 still reads it
       # Measured on a 310B1: `mul` came back 3x too large and drifting, `add`/`fma` likewise, while
       # `fill` still passed -- a fill loads nothing, so a clobbered ub-in is invisible there.
-      free_in = ["  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);"] if sync else []     # ub-in is free
-      release_in = ["  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);"] if sync else []  # ... and free again
-      free_out = ["  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);"] if sync else []
-      release_out = ["  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);"] if sync else []
+      # four pairs, four ids: one pool slot each, or the waits would eat each other's flags
+      free_in = [f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync else []     # ub-in is free
+      release_in = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});"] if sync else []  # ... and free again
+      free_out = [f"  wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
+      release_out = [f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] if sync else []
+      load_sync = [f"  set_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V)});",
+                   f"  wait_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V)});"] if sync else []
+      store_sync = [f"  set_flag(PIPE_V, PIPE_MTE3, {ev(EV_V_MTE3)});",
+                    f"  wait_flag(PIPE_V, PIPE_MTE3, {ev(EV_V_MTE3)});"] if sync else []
       inner = [*free_in,
                *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, hd), nb, blk)
                  for i,u in ins),
-               *("  " + x for x in sync_in),
+               *load_sync,
                *free_out, "",
                *(vec_body_micro(plan, {k: v[0] for k, v in ubslot.items()}, chunk) if micro
                  else vec_body_raw(self, plan, ubslot, chunk)), "",
                *release_in,
-               *("  " + x for x in sync_out),
+               *store_sync,
                *("  " + dma_copy("ubuf_to_gm", gmptr(i, hd), ubptr(u.arg.slot, ""), nb, blk)
                  for i,u in outs),
                *release_out]
       pre = ['#include "kernel_operator.h"', "using namespace AscendC;", ""] if micro else []
-      seed = ["  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);"] if sync else []
+      seed = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2)});", f"  set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V)});"] \
+             if sync else []
       body = [*seed, f"  for (int c = 0; c < {nchunks}; ++c) {{", *("  " + x for x in inner), "  }"]
       head = [*pre, *defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
       return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
@@ -316,31 +325,35 @@ class CCERenderer(CStyleLanguage):
     # bank, wait for this bank, compute it, store it, then release it. Bank 1 starts out free, so the
     # prologue seeds that one event -- a wait_flag with no matching set_flag would block for ever.
     def prefetch(bank:int, off:str, guard:str|None) -> list[str]:
-      body = [f"    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID{bank});",
+      body = [f"    wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, bank)});",
               *[f"    {dma_copy('gm_to_ubuf', ubptr(u.arg.slot, f'+{bank * chunk}' if bank else ''), gmptr(i, off), nb, blk)}"
                 for i,u in ins],
-              f"    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID{bank});"]
+              f"    set_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V, bank)});"]
       if guard is None: return body
       return [f"    if ({guard}) {{", *("  " + x for x in body), "    }"]
     def consume(bank:int, store_off:str) -> list[str]:
       off = f"{bank * chunk}+" if bank else ""
       uoff = f"+{bank * chunk}" if bank else ""
-      return [f"    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID{bank});",
+      return [f"    wait_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V, bank)});",
               *("  " + x for x in vec_body_raw(self, plan, ubslot, chunk, bank_off=off)), "",
-              *("    " + x for x in sync_out),
+              f"    set_flag(PIPE_V, PIPE_MTE3, {ev(EV_V_MTE3, bank)});",
+              f"    wait_flag(PIPE_V, PIPE_MTE3, {ev(EV_V_MTE3, bank)});",
               *[f"    {dma_copy('ubuf_to_gm', gmptr(i, store_off), ubptr(u.arg.slot, uoff), nb, blk)}" for i,u in outs],
-              "    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);", "    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);",
-              f"    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID{bank});"]
-    body = ["  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);",
+              f"    set_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V, bank)});",
+              f"    wait_flag(PIPE_MTE3, PIPE_V, {ev(EV_MTE3_V, bank)});",
+              f"    set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, bank)});"]
+    body = [f"  set_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, 1)});",
             *("  " + dma_copy("gm_to_ubuf", ubptr(u.arg.slot, ""), gmptr(i, ""), nb, blk) for i,u in ins),
-            "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            f"  set_flag(PIPE_MTE2, PIPE_V, {ev(EV_MTE2_V, 0)});",
             f"  for (int c = 0; c < {nchunks}; c += 2) {{",
             *prefetch(1, f"(c+1)*{chunk}", None), *consume(0, f"c*{chunk}"),
             *prefetch(0, f"(c+2)*{chunk}", f"c + 2 < {nchunks}"), *consume(1, f"(c+1)*{chunk}"),
             "  }",
             # the last pair releases both banks but has no next pass to consume them: drain them here, or
-            # the core carries two set events into whatever runs next
-            "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", "  wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);"]
+            # the core carries the sets into whatever runs next
+            # only the V->MTE2 releases are left over: the MTE3->V pair is set *and* waited inside consume
+            f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, 0)});",
+            f"  wait_flag(PIPE_V, PIPE_MTE2, {ev(EV_V_MTE2, 1)});"]
     head = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
     return "\n".join((prefix or []) + wrap_persistent(head, body, nblk))
 
@@ -443,6 +456,13 @@ def ren_dtype(plan:"cce_vec.VecPlan") -> str:
   return f"{'unsigned ' if dt in (dtypes.uint8, dtypes.uint16, dtypes.uint32, dtypes.uint64) else ''}" + \
          {1: "char", 2: "short", 4: "int", 8: "long"}[it]
 
+# The event ids are one shared pool keyed by id, *not* by (src, dst): two pairs that are alive at the same
+# time must not share one, or a wait consumes the other pair's flag. Measured on a 310B1: sharing
+# EVENT_ID0 between the V->MTE2 and MTE3->V pairs hung the core on the first kernel of the sweep.
+# A 100-class core has four ids (ccec rejects EVENT_ID4 for dav-c100/l100/m100/t100); the rest have eight.
+EV_V_MTE2, EV_MTE2_V, EV_V_MTE3, EV_MTE3_V = 0, 1, 2, 3
+def ev(kind:int, bank:int=0) -> str: return f"EVENT_ID{4 * bank + kind}"
+
 def wrap_persistent(head:list[str], body:list[str], nblk:int|None) -> list[str]:
   """head ends at the function signature; body is the kernel body; the closing brace is added here.
 
@@ -505,7 +525,10 @@ class CCEAscendCRenderer(CCERenderer):
     nothing to prefetch, so it stays single-buffered.
     """
     chunk, nchunks = self._tile_split(plan, nbufs)
-    if chunk >= plan.per_block or plan.fill is not None or not getenv("A_PINGPONG", 1) or not getenv("A_SYNC", 1):
+    # four pipe pairs per bank and the ids are one shared pool, so two banks need eight of them. A
+    # 100-class core has four (see ev()), and a shared id hangs the core rather than just corrupting data.
+    if (self.arch_info.event_ids or 4) < 8 or chunk >= plan.per_block or plan.fill is not None \
+       or not getenv("A_PINGPONG", 1) or not getenv("A_SYNC", 1):
       return chunk, nchunks, 1
     c2, n2 = self._tile_split(plan, nbufs, banks=2)
     return (c2, n2, 2) if c2 <plan.per_block and n2 % 2 == 0 and n2 >= 2 else (chunk, nchunks, 1)
