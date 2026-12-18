@@ -246,9 +246,13 @@ def main() -> int:
       r = subprocess.run([sys.executable, os.path.abspath(__file__), "case", n], env=e, capture_output=True,
                          text=True, timeout=int(os.environ.get("A_TIMEOUT", 180)))
       line = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("CASE ")), None)
+      # the table gets one line per case, but a failure needs the whole traceback: keep it on disk
+      log = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"ascend_{n}.log")
+      with open(log, "w") as f: f.write(r.stdout + r.stderr)
       if line is None:
         tail = (r.stderr or r.stdout).strip().splitlines()
-        line = f"CASE {n} FAIL no output, last line: {tail[-1] if tail else '<empty>'}"
+        line = f"CASE {n} FAIL no output, last line: {tail[-1] if tail else '<empty>'} [{log}]"
+      elif " OK " not in line and " SKIP " not in line: line = f"{line} [{log}]"
       results[n] = line
     except subprocess.TimeoutExpired:
       results[n] = f"CASE {n} FAIL timeout: the launch never returned (a wait_flag with no set_flag does that)"

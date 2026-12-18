@@ -97,10 +97,17 @@ class AscendAllocator(Allocator):
        ctypes.c_uint64(dest.nbytes), ctypes.c_int(RT_MEMCPY_DEVICE_TO_HOST))
 
 def pack_params(args, signature) -> bytes:
+  """The launch arguments as one flat block, one slot per kernel parameter.
+
+  This is the shape the C samples use (`void* args[] = {d_x, d_y, d_z}; rtKernelLaunch(..., args, sizeof(args), ...)`):
+  a buffer parameter is 8 bytes of device address, a scalar parameter is its value. The address comes from
+  BufferStorage.va_addr -- `get_buf()` hands back the storage object, not an int. A scalar is packed by its
+  dtype, not cast to int, so a float parameter keeps its bit pattern.
+  """
   buf = bytearray()
   for (_, addrspace, dt, _), v in zip(signature, args):
-    if addrspace.name == "ALU": buf += int(v).to_bytes(dt.itemsize, "little", signed=dtypes.is_int(dt))
-    else: buf += struct.pack("Q", v)  # a buffer argument is its device address
+    if addrspace.name == "ALU": buf += struct.pack("<" + dt.fmt, v)
+    else: buf += struct.pack("Q", int(v.va_addr) if hasattr(v, "va_addr") else int(v))
   return bytes(buf)
 
 class AscendProgram(Program['AscendDevice']):
@@ -157,7 +164,8 @@ class AscendDevice(Compiled):
     rt("rtSetDevice", ctypes.c_int(int(device.split(":")[1]) if ":" in device else 0))
     stream = ctypes.c_void_p()
     rt("rtStreamCreate", ctypes.byref(stream), ctypes.c_int(0))
-    self.stream = stream
+    # keep the handle itself: c_void_p(c_void_p(...)) is a TypeError ("cannot be converted to pointer")
+    self.stream = stream.value
     super().__init__(device, AscendAllocator(self), AscendProgram, arch=arch)
 
   def register_kernel(self, name:str, lib:bytes) -> int:

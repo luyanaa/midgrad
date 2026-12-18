@@ -657,6 +657,16 @@ def probe_p13() -> None:
   record("A_MAGIC=cube overrides it", binary_magic(m100, RT_DEV_BINARY_MAGIC_ELF) == RT_DEV_BINARY_MAGIC_ELF,
          "the escape hatch for a coupled core, once a card tells us")
 
+  # 6. the launch arguments themselves (these two only bite on a card: the mock path never packs a param)
+  from tinygrad import dtypes
+  from tinygrad.dtype import AddrSpace
+  from tinygrad.runtime.ops_ascend import pack_params
+  class Storage: va_addr = 0x1234      # get_buf() hands back the storage object, not an int
+  sig = [("x", AddrSpace.GLOBAL, dtypes.float32, None), ("s", AddrSpace.ALU, dtypes.float32, None)]
+  got = pack_params([Storage(), 3.0], sig)
+  record("a buffer argument is the storage address", got[:8] == struct.pack("Q", 0x1234), got[:8].hex())
+  record("a float scalar keeps its bit pattern, not int()", got[8:] == struct.pack("<f", 3.0), got[8:].hex())
+
 # ---------------------------------------------------------------- main
 
 PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
