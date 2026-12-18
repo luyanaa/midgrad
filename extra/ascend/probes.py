@@ -171,7 +171,7 @@ def probe_p4() -> None:
   print("\nP4 tinygrad offload (emit + compile, no dispatch)")
   os.environ["A_MOCK"] = "1"
   from tinygrad import Device, Tensor, dtypes
-  from tinygrad.helpers import Context
+  from tinygrad.helpers import Context, getenv
   from tinygrad.renderer.cce import CCECompiler
   sources: list[str] = []
   real_compile = CCECompiler.compile
@@ -222,7 +222,7 @@ def probe_arch_one(name: str) -> None:
   os.environ["A_MOCK"] = "1"
   os.environ["A_ARCH"] = name
   from tinygrad import Device, Tensor, dtypes
-  from tinygrad.helpers import Context
+  from tinygrad.helpers import Context, getenv
   with Context(DEV="ASCEND"):
     try: dev = Device["ASCEND"]
     except Exception as e:
@@ -661,16 +661,109 @@ def probe_p13() -> None:
   from tinygrad import dtypes
   from tinygrad.dtype import AddrSpace
   from tinygrad.runtime.ops_ascend import pack_params
-  class Storage: va_addr = 0x1234      # get_buf() hands back the storage object, not an int
+  # a buffer argument arrives as its address (`Buffer._buf` is `get_storage().buf`), a scalar as a value
   sig = [("x", AddrSpace.GLOBAL, dtypes.float32, None), ("s", AddrSpace.ALU, dtypes.float32, None)]
-  got = pack_params([Storage(), 3.0], sig)
-  record("a buffer argument is the storage address", got[:8] == struct.pack("Q", 0x1234), got[:8].hex())
+  got = pack_params([0x1234, 3.0], sig)
+  record("a buffer argument is its device address", got[:8] == struct.pack("Q", 0x1234), got[:8].hex())
   record("a float scalar keeps its bit pattern, not int()", got[8:] == struct.pack("<f", 3.0), got[8:].hex())
+
+# ---------------------------------------------------------------- the device path
+
+class FakeRuntime:
+  """libruntime.so, with a dict for device memory and a kernel that does nothing.
+
+  This is not a simulator and can not run CCE code. What it holds down is everything between python and
+  the driver -- the ctypes marshalling of each call, the stream handle, the packed launch arguments, the
+  addresses taken out of BufferStorage -- which is the part A_MOCK=1 never touches and a card finds for us.
+  """
+  def __init__(self) -> None:
+    self.calls:list[str] = []
+    self.mem:dict[int, bytearray] = {}
+    self.next_addr, self.next_stream = 0x1000_0000, 0x7000
+    self.launches:list[tuple[int, bytes]] = []
+    self.magic:int|None = None
+
+  def __getattr__(self, name:str):
+    def call(*args):
+      self.calls.append(name)
+      if (fn:=self.__class__.__dict__.get("_" + name)) is not None: fn(self, *args)
+      return 0
+    return call
+
+  @staticmethod
+  def _ptr(arg) -> int: return int(arg.value)
+  @staticmethod
+  def _out(arg, value:int) -> None: ctypes.cast(arg, ctypes.POINTER(ctypes.c_void_p))[0] = value
+
+  def _rtGetDeviceCount(self, n) -> None: ctypes.cast(n, ctypes.POINTER(ctypes.c_uint32))[0] = 1
+  def _rtStreamCreate(self, p, _flags) -> None:
+    self.next_stream += 8; self._out(p, self.next_stream)
+  def _rtMalloc(self, p, size, _type, _module) -> None:
+    self.next_addr += 0x10000; self._out(p, self.next_addr)
+    self.mem[self.next_addr] = bytearray(size.value)
+  def _rtFree(self, p) -> None: self.mem.pop(self._ptr(p), None)
+  def _rtDevBinaryRegister(self, binary, handle) -> None:
+    self.magic = ctypes.cast(binary, ctypes.POINTER(ctypes.c_uint32))[0]
+    self._out(handle, 0xABCD)
+  def _rtMemcpy(self, dst, n, src, _n2, kind) -> None:
+    n = n.value
+    if kind.value == 1: self.mem.setdefault(self._ptr(dst), bytearray())[:n] = ctypes.string_at(self._ptr(src), n)  # H2D
+    else: ctypes.memmove(self._ptr(dst), bytes(self.mem[self._ptr(src)][:n]), n)                                    # D2H
+  def _rtKernelLaunch(self, stub, blocks, args, argsize, _l2, stream) -> None:
+    self.launches.append((blocks.value, ctypes.string_at(args.value, argsize.value)))
+
+def probe_p14() -> None:
+  print("\nP14 -- the device path without a device (a fake libruntime; A_MOCK never runs this)")
+  import numpy as np
+  from tinygrad.helpers import Context, getenv
+  from tinygrad.runtime import ops_ascend
+  fake, real_lib, real_exists = FakeRuntime(), ops_ascend.runtime_lib, os.path.exists
+  ops_ascend.runtime_lib = lambda: fake                     # rt() looks this up per call
+  os.path.exists = lambda p: True if p == "/dev/davinci_manager" else real_exists(p)
+  old_env = {k: os.environ.get(k) for k in ("A_ARCH", "A_MOCK")}
+  os.environ["A_ARCH"], _ = "dav-m100", os.environ.pop("A_MOCK", None)  # unset, not "0" (bool("0") is True)
+  getenv.cache_clear()   # getenv is functools.cache'd, so a value an earlier probe read would stick
+  # an earlier probe in this process may have opened ASCEND as a mock device, and the device cache is
+  # process-wide: drop it so the fake driver gets a real open
+  type(__import__("tinygrad").Device)._Device__get_canonicalized_item.cache_clear()
+  try:
+    from tinygrad import Tensor, Device, dtypes
+    with Context(DEV="ASCEND"):
+      dev = Device["ASCEND"]
+      record("the device opens against a driver", not dev.mock and "rtSetDevice" in fake.calls and "rtStreamCreate" in fake.calls,
+             f"{len(fake.calls)} runtime calls, stream 0x{dev.stream:x}" if isinstance(dev.stream, int) else "no stream")
+      x = np.linspace(-1, 1, 256).astype(np.float32)
+      # a pure copy, no kernel: whatever comes back must be the bytes we sent, through rtMalloc and rtMemcpy
+      record("H2D -> D2H round trip of 1KB", np.array_equal(Tensor(x).to("ASCEND").numpy(), x),
+             f"{len(fake.mem)} HBM allocations so far")
+      (Tensor(x) * 3.0).realize()      # a compute graph: one launch, args = device addresses
+      record("the launch carries the packed arguments", bool(fake.launches) and
+             all(int.from_bytes(fake.launches[0][1][i:i+8], "little") in fake.mem for i in range(0, len(fake.launches[0][1]), 8)),
+             f"{len(fake.launches[0][1])} bytes of args for {fake.launches[0][0]} block(s)" if fake.launches else "no launch")
+      record("registration used AARF", fake.magic == 0x41415246,  # RT_DEV_BINARY_MAGIC_ELF_AIVEC, imported below
+             f"magic 0x{fake.magic:08x}" if fake.magic is not None else "never registered")
+      # a view is an offset into an existing allocation: no rtMalloc, just arithmetic on the address
+      n_alloc = len(fake.mem)
+      base = Tensor(x).to("ASCEND").contiguous()
+      record("a view is an offset, not an allocation",
+             dev.allocator._offset(0x1000, 8, 4) == 0x1004 and base[64:192].numpy().shape == (128,) and len(fake.mem) == n_alloc + 1,
+             f"{n_alloc} -> {len(fake.mem)} allocations (the .contiguous() copy is the one new buffer)")
+      record("the device reports its launches", len(getattr(dev, "launches", [])) >= 1, f"{len(getattr(dev, 'launches', []))} launches")
+    # close it ourselves: the atexit hook would call rtStreamSynchronize on the *real* libruntime, which is
+    # not loadable on a machine with no driver, and the traceback would land in the next probe's output
+    dev.finalize()
+    Device._opened_devices.pop("ASCEND", None)
+  finally:
+    ops_ascend.runtime_lib, os.path.exists = real_lib, real_exists
+    for k, v in old_env.items():
+      if v is None: os.environ.pop(k, None)
+      else: os.environ[k] = v
+    getenv.cache_clear()
 
 # ---------------------------------------------------------------- main
 
 PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
-          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11, "p12": probe_p12, "p13": probe_p13}
+          "p7": probe_p7, "p8": probe_p8, "p9": probe_p9, "p10": probe_p10, "p11": probe_p11, "p12": probe_p12, "p13": probe_p13, "p14": probe_p14}
 
 def main() -> int:
   if len(sys.argv) > 2 and sys.argv[1] == "arch": probe_arch_one(sys.argv[2]); return 0
