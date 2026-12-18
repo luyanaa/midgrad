@@ -10,6 +10,8 @@ numpy reference and times it.
   python extra/ascend/oncard.py --only mul,tile_pp    # a subset
   python extra/ascend/oncard.py --mock                # compile only, no card (checks the harness)
   python extra/ascend/oncard.py case mul              # the child, used by the parent
+  python extra/ascend/oncard.py whoami                # which SoC is here, and which dav arch it maps to
+  python extra/ascend/oncard.py sweep                 # N vs blocks vs ms vs GB/s
 
 Each case runs in its own process with its own timeout: a bad pipe sync hangs the core, and a hang
 must not eat the rest of the run. The parent prints one line per case, so the whole table is pasteable.
@@ -33,7 +35,7 @@ CASES: dict[str, str] = {
   "half":       "fp16 element-wise: a different element width, so a different mask",
   # the parts that are easy to get wrong
   "multi_block": "8192 elements = 64 blocks: each aicore must move only its own slice",
-  "tile":       "A_UB_SIZE=2048 forces chunks inside a block: chunk 0..K-1 must cover it exactly",
+  "tile":       "A_UB_SIZE=512 forces chunks inside a block: chunk 0..K-1 must cover it exactly",
   "tile_pp":    "the same, with the two-bank ping-pong (prefetch + event per bank)",
   "tile_nosync": "the same, with A_SYNC=0: our flags off, the compiler's own sync only",
   "int32":      "int element-wise: on m100 the raw scalar forms are gated, so this is the per-lane body",
@@ -121,7 +123,10 @@ def sweep() -> int:
     if getattr(dev, "mock", False):
       print("sweep needs a card: A_MOCK is set")
       return 1
-    print(f"{'N':>10} {'blocks':>7} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
+    from tinygrad.runtime.support import cce_arch
+    cores = dev.arch_info.max_blocks or 1
+    print(f"{dev.arch_info.name}: {cores} vector core(s), UB {dev.arch_info.ub_size}B, {dev.arch_info.coupling}")
+    print(f"{'N':>10} {'blocks':>7} {'waves':>6} {'ms':>9} {'GB/s':>8}  (x*3.0, fp32)")
     for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
       x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
       y = x * 3.0
@@ -133,13 +138,76 @@ def sweep() -> int:
       ms = (time.perf_counter() - t0) / 10 * 1e3
       blocks = dev.launches[-1][1] if dev.launches else 0
       gbs = (n * 4 * 2) / (ms * 1e6) if ms else 0.0     # one read + one write per element
-      print(f"{n:>10} {blocks:>7} {ms:>9.3f} {gbs:>8.1f}")
+      print(f"{n:>10} {blocks:>7} {-(-blocks // cores):>6} {ms:>9.3f} {gbs:>8.1f}")
   return 0
 
+def whoami() -> int:
+  """Which SoC is actually in this machine, and which dav arch this toolkit maps it to.
+
+  Chip marketing names do not follow the compiler's arch names (310B1 is dav-m300 here, while dav-m200 is
+  the 310P die), so ask the runtime instead of guessing from npu-smi or from a datasheet.
+  """
+  import ctypes, glob
+  from tinygrad.runtime.support import cce_arch
+
+  soc, how = None, ""
+  # 1) the runtime's own answer (needs the driver, so it is the one that matters)
+  for lib, name in (("libascendcl.so", "aclrtGetSocName"), ("libruntime.so", "rtGetSocVersion")):
+    for base in (os.environ.get("ASCEND_HOME_PATH", ""), "/usr/local/Ascend/ascend-toolkit/latest"):
+      hits = glob.glob(f"{base}/**/{lib}", recursive=True) if base else []
+      for hit in hits[:1]:
+        try:
+          lib_h = ctypes.CDLL(hit)
+          if name == "aclrtGetSocName":
+            lib_h.aclrtGetSocName.restype = ctypes.c_char_p
+            got = lib_h.aclrtGetSocName()
+          else:
+            buf = ctypes.create_string_buffer(64)
+            got = buf.value if lib_h.rtGetSocVersion(buf, ctypes.c_uint32(64)) == 0 else None
+          if got:
+            soc, how = (got.decode() if isinstance(got, bytes) else got), f"{lib}:{name}"
+            break
+        except Exception: pass
+      if soc: break
+  if not soc:
+    # 2) npu-smi prints it too, just less precisely
+    try:
+      out = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=20).stdout
+      for tok in out.split():
+        if tok.startswith(("Ascend", "310", "910")): soc, how = tok, "npu-smi"; break
+    except Exception: pass
+  print(f"soc = {soc or 'unknown'}  ({how or 'no driver and no npu-smi: nothing to ask'})")
+  if not soc: return 1
+
+  # the mapping comes from THIS toolkit's platform_config, not from a table I typed
+  cands = [soc] + [s for s in cce_arch.soc_table() if soc.startswith(s) or s.startswith(soc)]
+  for c in dict.fromkeys(cands):
+    try:
+      p = cce_arch.arch(c)
+    except Exception:
+      continue
+    print(f"  {c} -> {p.name}  tier={p.tier}  gen={p.generation}  coupling={p.coupling}")
+    print(f"       cores={p.cores} vector_cores={p.vector_cores} (one block per vector core)  ub={p.ub_size}B  "
+          f"l1={p.l1_size}B  l0c={p.l0c_size}B  scalar_fp={p.scalar_fp}")
+    print(f"       emitter={'AscendC' if p.tier == 'ascendc' else 'raw ccec intrinsics' if p.tier == 'classic' else 'none'}")
+    print(f"       set A_ARCH={c}  (or A_ARCH={p.name})")
+    cur = os.environ.get("A_ARCH")
+    if cur and cur != c and cur != p.name:
+      print(f"  ! A_ARCH is {cur}, which is a different part -- fix it before reading any number")
+    if p.max_blocks == 1:
+      print("  ! single vector core: every launch runs its blocks one after another, so the grid matters "
+            "more than anything else here")
+    return 0
+  print(f"  {soc} is not in this toolkit's platform_config: pass `--arch dav-...` explicitly and check "
+        f"with `python -c \"from tinygrad.runtime.support import cce_arch as A; print(A.summary())\"`")
+  return 1
+
 # what the parent sets per case, on top of the caller's environment
-ENV_PER_CASE = {"tile": {"A_UB_SIZE": "2048", "A_PINGPONG": "0"},
-                "tile_pp": {"A_UB_SIZE": "2048", "A_PINGPONG": "1"},
-                "tile_nosync": {"A_UB_SIZE": "2048", "A_PINGPONG": "0", "A_SYNC": "0"}}
+# 512B of UB: with a 128-element block (512B of fp32 per buffer) that is exactly the point where a chunk
+# stops fitting, so the split is real. A bigger A_UB_SIZE would leave per_block=128 whole and test nothing.
+ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
+                "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
+                "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
 def main() -> int:
   argv = sys.argv[1:]
@@ -147,6 +215,8 @@ def main() -> int:
     return child(argv[1])
   if argv and argv[0] == "sweep":
     return sweep()
+  if argv and argv[0] == "whoami":
+    return whoami()
   arch = next((a.split("=", 1)[1] for a in argv if a.startswith("--arch=")), None)
   only = next((a.split("=", 1)[1].split(",") for a in argv if a.startswith("--only=")), None)
   if "--arch" in argv: arch = argv[argv.index("--arch") + 1]

@@ -22,9 +22,48 @@
 
 ---
 
+## 0. 先把 arch 钉死（310B1 不等于 m200）
+
+芯片的**商品名**和 ccec 的 **arch 名**不是一套：
+
+| 卡上看到的 | 本 toolkit（CANN 8.3.RC1 `platform_config`）里的 arch | 核数 / UB |
+|---|---|---|
+| Ascend 310B1 / B2 / B3 / B4 | **`dav-m300`** | 1 AIC + 1 AIV，1 个向量核，UB 248KB |
+| Ascend 310P1 / P3 / P5 / P7 | `dav-m200-vec` | 8~10 核，UB 256KB（紧耦合，共享） |
+| Ascend 610Lite / BS9SX2AA | `dav-m310` | 3~4 核，UB 248KB |
+| Ascend 910B* | `dav-c220-vec` | 24 AIC + 48 AIV，UB 192KB/AIV |
+
+所以 **310B1 对应 `dav-m300`，不是 `dav-m200`**：`dav-m200` 是 310P 那颗 die。
+不过这张表来自**我这台机器**的 toolkit，你的 CANN 版本可能不同，所以别抄，直接问：
+
+```bash
+python extra/ascend/oncard.py whoami
+# 它按顺序尝试 aclrtGetSocName() -> rtGetSocVersion() -> npu-smi，
+# 然后拿**你本地** platform_config 的 ini 反查 arch，给出 tier / 核数 / UB / 该用哪个 emitter
+```
+
+如果 `whoami` 给出的不是 `dav-m300`，那就按它给的走——架构表是 toolkit 说了算，不是文档。
+`A_ARCH` 也接受 SoC 名（`A_ARCH=Ascend310B1` 会解析到同一条 profile），可以用来交叉验证。
+
+### 310B1（`dav-m300`）上要特别注意的四件事
+
+1. **只有 1 个向量核** → `max_blocks=1`。而 tinygrad 每个 block 固定 128 元素，所以 `N` 个元素的图会有
+   `N/128` 个 block，全部在**同一个核上串行**（8192 元素 = 64 波、每波 512B）。这是这张卡上最主要的性能问题，
+   `oncard.py sweep` 的 `waves` 列会直接显示出来。
+2. **只有 AscendC 一条路**：m300 把裸 intrinsic 全关了，`CCERenderer` 会明确拒绝，后端会自动选
+   `CCEAscendCRenderer`。所以 `A_ASCENDC` 不需要设；如果看到 `emit=raw` 说明 arch 选错了。
+3. **标量浮点是允许的**（`scalar_fp=True`），所以逐 lane body 也能编、也能跑；`int32`/`permute` 这类
+   case 就是走它，不会像 m100 那样被 gate 掉。
+4. **UB 248KB 是已知的**，但 per_block 只有 128 元素（512B），所以**分块在默认配置下永远不会触发**。
+   `tile*` 三个 case 因此用 `A_UB_SIZE=512` 强制它分块（`oncard.py` 里已经绑好），
+   否则你测的只是"不分块"那条路。
+
 ## A. 环境与 arch 确认
 
 ```bash
+# 0) 先确认 arch（商品名 != arch 名）
+python extra/ascend/oncard.py whoami
+
 # 1) driver / 卡
 npu-smi info                     # 有几张卡、芯片型号、固件版本
 ls -l /dev/davinci* /dev/davinci_manager
@@ -41,7 +80,7 @@ $ASCEND_HOME_PATH/aarch64-linux/ccec_compiler/bin/ccec --version
 #    Ascend 910B(1/2/3/4)  -> dav-c220-vec      （A2，解耦，1 AIC : 2 AIV，UB 192KB/AIV）
 #    Ascend 310P           -> dav-m200-vec      （紧耦合，UB 256KB 共享）
 #    Ascend 910A           -> dav-c100
-#    Ascend 310B1/B4       -> dav-m300          （第三代，走 AscendC emitter）
+#    Ascend 310B1/B4       -> dav-m300          （第三代，1 个向量核，走 AscendC emitter；见第 0 节）
 #    其它                  -> python -c "from tinygrad.runtime.support import cce_arch as A; print(A.summary())"
 ```
 

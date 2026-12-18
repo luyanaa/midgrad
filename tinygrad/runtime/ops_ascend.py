@@ -163,6 +163,13 @@ class AscendDevice(Compiled):
     tensor under-fills them, and a huge one runs in many waves of tiny 512B blocks."""
     cap = self.arch_info.max_blocks
     if cap is None or "grid" in self.warned: return
+    if cap == 1:
+      # a single-core part (310B1/dav-m300 is 1 AIC + 1 AIV): every block runs on the same core, one after
+      # another, and tinygrad hands out one block per 128 elements -- so this is the whole perf story there.
+      self.warned.add("grid")
+      print(f"ASCEND: {self.arch_info.name} has a single vector core, so a {blocks}-block launch runs in "
+            f"{blocks} waves of 512B each. Per-block work is tinygrad's 128 elements (see ARCHS.md)")
+      return
     if blocks <= cap // 4:
       self.warned.add("grid")
       print(f"ASCEND: {blocks} blocks on {self.arch_info.name}, which has {cap} vector cores -- "
