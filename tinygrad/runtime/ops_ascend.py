@@ -90,6 +90,15 @@ def rt(call:str, *args) -> int:
     raise RuntimeError(f"ASCEND: {call} returned {rc}" + (f" ({RT_ERRORS[rc]})" if rc in RT_ERRORS else ""))
   return rc
 
+def flag(name:str) -> bool:
+  """Read a boolean A_* switch straight from the environment.
+
+  `getenv` is functools.cache'd (a value read once sticks for the process) and parses its default, so an
+  empty A_MOCK would raise instead of meaning "off". `bool("0")` is True, which would quietly turn a card
+  run into emit-only, hence the explicit list.
+  """
+  return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no")
+
 def device_count() -> int:
   n = ctypes.c_uint32(0)
   return 0 if rt("rtGetDeviceCount", ctypes.byref(n)) else n.value
@@ -167,8 +176,7 @@ class AscendDevice(Compiled):
 
   def __init__(self, device:str=""):
     # emit-only unless explicitly asked for, so a machine without a driver never silently picks this device
-    # A_MOCK=0 has to mean off: bool("0") is True, which would quietly turn a card run into emit-only
-    self.mock = str(getenv("A_MOCK", 0)).lower() not in ("0", "false", "")
+    self.mock = flag("A_MOCK")
     self.launches:list[tuple[str, int, int]] = []  # (kernel, blocks, elf bytes), only filled in mock
     self.warned:set[str] = set()                   # one-shot diagnostics, so a hot loop does not spam
     self.binaries:dict[str, int] = {}

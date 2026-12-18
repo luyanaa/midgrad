@@ -119,6 +119,84 @@ def run_case(name: str, np, Tensor, dtypes):
     return Tensor(base).transpose().contiguous(), np.ascontiguousarray(base.T)
   raise SystemExit(f"unknown case {name}")
 
+# ---------------------------------------------------------------- bare kernels
+#
+# When a kernel that tinygrad generated faults the core, the question is which layer is at fault: the
+# launch, the DMA, the AscendC wrapper, or the vector instruction. These are hand-written, one idea each,
+# and they go through the same register/launch path as everything else -- so the first one that fails is
+# the floor. `bare` needs no tinygrad codegen: only ccec and the card.
+
+BARE_GM = 'extern "C" __global__ [aicore] void {fn}(__gm__ float* p0, __gm__ float* p1) {{\n{body}\n}}\n'
+BARE_AS = ('#include "kernel_operator.h"\nusing namespace AscendC;\n\n'
+           'extern "C" __global__ [aicore] void {fn}(GM_ADDR p0, GM_ADDR p1) {{\n{body}\n}}\n')
+BARE:dict[str, tuple[str, int, str]] = {
+  # name: (source, params, what it proves when it passes)
+  "nop": (BARE_GM.format(fn="bare_nop", body="  (void)p0; (void)p1;"), 2,
+          "dispatch: register, launch, sync -- no instruction executed"),
+  "dma": (BARE_GM.format(fn="bare_dma", body="\n".join([
+            "  __ubuf__ float* u = (__ubuf__ float*)0;",
+            "  copy_gm_to_ubuf(u, p0 + (int)get_block_idx()*128, 0, 1, 4, 0, 0);",
+            "  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);",
+            "  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);",
+            "  copy_ubuf_to_gm(p1 + (int)get_block_idx()*128, u, 0, 1, 4, 0, 0);"])), 2,
+          "MTE2/MTE3 and UB addressing: 512B in, 512B out, no compute"),
+  "asc_copy": (BARE_AS.format(fn="bare_asc_copy", body="\n".join([
+            "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
+            "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
+            "  GlobalTensor<float> g0, g1;",
+            "  g0.SetGlobalBuffer((__gm__ float*)p0); g1.SetGlobalBuffer((__gm__ float*)p1);",
+            "  DataCopy(u, g0[(int)GetBlockIdx()*128], 128);",
+            "  SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);",
+            "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
+            "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
+          "the AscendC wrapper: TPipe/TBuf/GlobalTensor/DataCopy, still no vector op"),
+  "asc_dup": (BARE_AS.format(fn="bare_asc_dup", body="\n".join([
+            "  TPipe pipe; TBuf<TPosition::VECCALC> b0;",
+            "  pipe.InitBuffer(b0, 512); LocalTensor<float> u = b0.Get<float>();",
+            "  GlobalTensor<float> g1; g1.SetGlobalBuffer((__gm__ float*)p1);",
+            "  Duplicate(u, (float)(1.0), 128);",
+            "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
+            "  DataCopy(g1[(int)GetBlockIdx()*128], u, 128);"])), 2,
+          "one vector op (Duplicate over 128 floats) -- the body of tinygrad's fill kernel"),
+}
+
+def bare(only:list[str]|None=None) -> int:
+  """Hand-written kernels, smallest first, through the same launch path. The first failure is the floor."""
+  import ctypes
+  from tinygrad import Device
+  from tinygrad.device import BufferSpec
+  from tinygrad.renderer.cce import CCECompiler
+  from tinygrad.runtime import ops_ascend as ops
+  dev = Device["ASCEND"]
+  print(f"BARE on {dev.arch} (blockDim=8, 128 floats per block, 512B)")
+  names = [n for n in BARE if only is None or n in only]
+  bad = 0
+  for name in names:
+    src, nparams, why = BARE[name]
+    try: lib = CCECompiler(dev.arch, ascendc="kernel_operator" in src).compile(src)
+    except Exception as e:
+      print(f"  {name:9s} COMPILE-FAIL {type(e).__name__}: {str(e).splitlines()[0][:150]}"); bad += 1; continue
+    stores = [dev.allocator._alloc(512, BufferSpec()) for _ in range(nparams)]
+    try:
+      stub = dev.register_kernel(name, lib)
+      args = b"".join(int(st.buf).to_bytes(8, "little") for st in stores[:nparams])
+      cbuf = ctypes.create_string_buffer(args, len(args))
+      ops.rt("rtKernelLaunch", ctypes.c_void_p(stub), ctypes.c_uint32(8), ctypes.cast(cbuf, ctypes.c_void_p),
+             ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
+      ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
+      print(f"  {name:9s} OK         {why}")
+    except Exception as e:
+      print(f"  {name:9s} FAIL       {why}\n              {e}"); bad += 1
+    finally:
+      for st in stores:
+        try: ops.rt("rtFree", ctypes.c_void_p(st.buf))
+        except Exception: pass
+  print(f"\n{len(names)} bare kernels, {len(names)-bad} ok, {bad} failed"
+        + ("\n(the first failure is the layer to look at; everything above it is known good)" if bad else ""))
+  return 1 if bad else 0
+
 def sweep() -> int:
   """N against wall time: the only way to answer what per-block size a real core wants.
 
@@ -227,6 +305,8 @@ def main() -> int:
     return sweep()
   if argv and argv[0] == "whoami":
     return whoami()
+  if argv and argv[0] == "bare":
+    return bare([a for a in argv[1:] if not a.startswith("-")] or None)
   arch = next((a.split("=", 1)[1] for a in argv if a.startswith("--arch=")), None)
   only = next((a.split("=", 1)[1].split(",") for a in argv if a.startswith("--only=")), None)
   if "--arch" in argv: arch = argv[argv.index("--arch") + 1]

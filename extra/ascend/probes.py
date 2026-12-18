@@ -607,6 +607,12 @@ def probe_p12() -> None:
   needs_env = {"tile": "A_UB_SIZE", "tile_pp": "A_UB_SIZE", "tile_nosync": "A_SYNC"}
   have = src[src.index("ENV_PER_CASE"):src.index("ENV_PER_CASE") + 600] if "ENV_PER_CASE" in src else ""
   record("the tiling cases set their own UB size", all(k in have for k in ("tile", "A_UB_SIZE", "A_PINGPONG")), have.strip().splitlines()[0][:80])
+  # the bare ladder: hand-written kernels, smallest first, so a core fault lands on one layer
+  record("it has a bare-kernel ladder", list(mod.BARE) == ["nop", "dma", "asc_copy", "asc_dup"], ", ".join(mod.BARE))
+  for name in ("dma", "asc_copy"):
+    src_k, nparams, _ = mod.BARE[name]
+    ok, err = p9_compile(src_k, "dav-m300")
+    record(f"the {name} bare kernel compiles for dav-m300", ok and nparams == 2, "" if ok else err[:120])
 
 def probe_p13() -> None:
   print("\nP13 -- the three ways a kernel could be silently wrong (all found by review, not by a card)")
