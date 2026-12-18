@@ -665,21 +665,34 @@ def sweep() -> int:
       print(line)
   return 0
 
-# The cube ladder, smallest question first. Each one is a separate kernel because "it ran and wrote zeros"
-# has three very different causes: the kernel never executed, TPipe::Init() hung or did nothing, or the cube
-# pipeline lost its ordering -- and the L0C->GM copy reading L0C before the Mmad finished looks exactly like
-# "the kernel did not run" from the host side.
-CUBE_STORE = '''#include "kernel_operator.h"
+# The cube ladder, smallest question first. "It ran and wrote zeros" has one symptom on the host side and
+# several very different causes, so each one gets its own kernel:
+#
+#   store      an AIC body that only stores a constant: does the body run, is the arg pack right
+#   tpipe      the same store behind TPipe + InitBuffer: is TPipe::Init() valid on the AIC branch
+#   l0c_store  a scalar store into an L0C tensor, then the L0C->GM copy: is that copy alive on its own
+#   mm         the full matmul, no flags between the pipes
+#   mm_sync    the same with the flag pairs the AscendC TBuf path leaves out
+#
+# Two things from the headers bite here. There is no cross-pipe synchronization in the TBuf (as opposed to
+# TQue) path -- M_FIX appears only in kernel_event.h, nowhere in the dav-m300 impls -- so LoadData can read
+# L1 before the DataCopy lands and the fixpipe can read L0C before Mmad writes it. And the only DataCopy
+# taking a plain count is the *UB*->GM one, so an L0C tensor passed to it is read as a UB address: 256
+# zeros, no error, on any card. The L0C path needs DataCopyCO12DstParams.
+CUBE_HEAD = '''#include "kernel_operator.h"
 using namespace AscendC;
-extern "C" __global__ [aicore] void cube_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+// nSize, mSize, dstStride, srcStride, quant, relu, channelSplit, nz2nd -- 16x16 fp32, rows packed
+__aicore__ inline DataCopyCO12DstParams CO12Dst() {
+  return DataCopyCO12DstParams(16, 16, 16, 0, QuantMode_t::NoQuant, 0, false, true);
+}
+'''
+CUBE_STORE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
   GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
   gc.SetValue(0, (float)123.0);        // no TPipe, no tensor API: does an AIC kernel body run at all?
   (void)a; (void)b;
 }
 '''
-CUBE_TPIPE = '''#include "kernel_operator.h"
-using namespace AscendC;
-extern "C" __global__ [aicore] void cube_tpipe(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+CUBE_TPIPE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_tpipe(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
   GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
@@ -687,10 +700,18 @@ extern "C" __global__ [aicore] void cube_tpipe(__gm__ half* a, __gm__ half* b, _
   (void)a; (void)b; (void)bufA1;
 }
 '''
-CUBE_MM = '''#include "kernel_operator.h"
-using namespace AscendC;
-extern "C" __global__ [aicore] void cube_mm16(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
+CUBE_L0C_STORE = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_l0c_store(__gm__ half* a, __gm__ half* b, __gm__ float* c) {
   TPipe pipe;
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 1024);
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<float> gc; gc.SetGlobalBuffer((__gm__ float*)c);
+  for (int i = 0; i < 256; i++) l0c.SetValue(i, 7.0f);   // L0C by the scalar pipe, no Mmad involved
+  SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+  DataCopy(gc, l0c, CO12Dst());        // the same L0C->GM copy the matmul would end with
+  (void)a; (void)b;
+}
+'''
+CUBE_MM_BODY = '''  TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
   TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
   TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
@@ -703,18 +724,29 @@ extern "C" __global__ [aicore] void cube_mm16(__gm__ half* a, __gm__ half* b, __
   ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
   DataCopy(l1a, ga, 256);
   DataCopy(l1b, gb, 256);
-  LoadData2DParams ld;
+%s  LoadData2DParams ld;
   ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
   LoadData(l0a, l1a, ld);
   LoadData(l0b, l1b, ld);
-  MmadParams mp(16, 16, 16, 0, false, true);
+%s  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
-  DataCopy(gc, l0c, 256);
-}
+%s  DataCopy(gc, l0c, CO12Dst());
 '''
+# the three points where the pipes must meet: L1 filled (MTE2) before L1 is read (MTE1), L0A/L0B filled
+# before the Mmad reads them, L0C written before the fixpipe drains it
+SYNC_L1 = "  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);\n"
+SYNC_L0 = "  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);\n"
+SYNC_C  = "  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);\n"
+
+def _mm(name:str, *flags:str) -> str:
+  head = f'extern "C" __global__ [aicore] void {name}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{\n'
+  return CUBE_HEAD + head + CUBE_MM_BODY % flags + "}\n"
+CUBE_MM = _mm("cube_mm16", "", "", "")
+CUBE_MM_SYNC = _mm("cube_mm16s", SYNC_L1, SYNC_L0, SYNC_C)
 
 def cube() -> int:
-  """The cube ladder: does an AIC body run, does TPipe::Init() survive on AIC, does Mmad compute.
+  """The cube ladder: does an AIC body run, does TPipe survive on AIC, is the L0C->GM copy alive, does Mmad
+  compute -- and does it need the flag pairs the AscendC TBuf path leaves out.
 
   All ones in, 16 out per element: the value only comes out right if Mmad ran, and it does not depend on
   the fractal layout, so a wrong answer here is not a layout error. The magic has to be CUBE -- an AIC
@@ -730,7 +762,8 @@ def cube() -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # for the symbol name out of the source; the module level one is aliased as _re elsewhere
   dev = Device["ASCEND"]
-  cases = [("store", CUBE_STORE, 123.0), ("tpipe", CUBE_TPIPE, 123.0), ("mm", CUBE_MM, 16.0)]
+  cases = [("store", CUBE_STORE, 123.0), ("tpipe", CUBE_TPIPE, 123.0), ("l0c_store", CUBE_L0C_STORE, 7.0),
+           ("mm_sync", CUBE_MM_SYNC, 16.0), ("mm", CUBE_MM, 16.0)]
   if getattr(dev, "mock", False):
     for name, src, _ in cases: CCECompiler(dev.arch, ascendc=True).compile(src)
     print(f"CUBE {dev.arch}: {len(cases)} kernels compiled, nothing executed (A_MOCK)")
@@ -743,7 +776,7 @@ def cube() -> int:
     try:
       lib = CCECompiler(dev.arch, ascendc=True).compile(src)
     except Exception as e:
-      print(f"  {name:6s} COMPILE-FAIL {str(e).splitlines()[0][:130]}"); bad += 1; continue
+      print(f"  {name:9s} COMPILE-FAIL {str(e).splitlines()[0][:130]}"); bad += 1; continue
     try:
       bufs = [dev.allocator._alloc(512, BufferSpec()), dev.allocator._alloc(512, BufferSpec()),
               dev.allocator._alloc(1024, BufferSpec())]
@@ -771,9 +804,9 @@ def cube() -> int:
       ok = abs(float(out[0]) - want) < 1e-3
       bad += 0 if ok else 1
       nz = int(np.count_nonzero(out))
-      print(f"  {name:6s} {'OK   ' if ok else 'WRONG'} got[0]={out[0]:.3f} want {want:.3f}, {nz}/256 non-zero")
+      print(f"  {name:9s} {'OK   ' if ok else 'WRONG'} got[0]={out[0]:.3f} want {want:.3f}, {nz}/256 non-zero")
     except Exception as e:
-      print(f"  {name:6s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:130]}"); bad += 1
+      print(f"  {name:9s} FAIL {type(e).__name__}: {str(e).splitlines()[0][:130]}"); bad += 1
     finally:
       for x in bufs:
         try: ops.rt("rtFree", ctypes.c_void_p(x.buf))
