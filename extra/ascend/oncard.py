@@ -751,33 +751,37 @@ CUBE_MM_BODY = '''  TPipe pipe;
   ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
   DataCopy(l1a, ga, 256);
   DataCopy(l1b, gb, 256);
-%s  LoadData2DParams ld;
+  {flags_l1}  LoadData2DParams ld;
   ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
   LoadData(l0a, l1a, ld);
-%s%s  MmadParams mp(16, 16, 16, 0, false, true);
+  {load_b}  {flags_l0}  MmadParams mp(16, 16, 16, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
-%s  DataCopy(gc, l0c, %s);
+  {flags_c}  DataCopy(gc, l0c, {dst});
 '''
-# the three points where the pipes must meet: L1 filled (MTE2) before L1 is read (MTE1), L0A/L0B filled
-# before the Mmad reads them, L0C written before the fixpipe drains it
+# The three points where the pipes must meet, and they are not optional: M, MTE1 and MTE2 are separate
+# queues, so with no flags their instructions execute in any order. A rung without them either loses the
+# race or happens to win it, and winning once proves nothing -- we have seen both on the same code.
 SYNC_L1 = "  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);\n"
 SYNC_L0 = "  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);\n"
 SYNC_C  = "  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);\n"
 NO_FLAGS = ("", "", "")
-
-# B enters L0B k-major from the flat copy, and the cube wants it n-major: the layout fit on patterned
-# inputs reads "A:nd B:nz out:nd", which is this one flag and nothing else.
-LOAD_B_ND = """  LoadData(l0b, l1b, ld);\n"""
-LOAD_B_NZ = """  ld.ifTranspose = true;
-  LoadData(l0b, l1b, ld);
-"""
+# B is k-major coming out of the flat GM copy and the cube wants it n-major in L0B: the layout fit on
+# patterned inputs reads "A:nd B:nz out:nd", so this one flag is the whole difference.
+LOAD_B_ND = "LoadData(l0b, l1b, ld);\n"
+LOAD_B_NZ = "ld.ifTranspose = true;\n  LoadData(l0b, l1b, ld);\n"
 
 def _mm(sym:str, flags:tuple[str, str, str], dst:str, load_b:str = LOAD_B_ND) -> str:
+  """Fill CUBE_MM_BODY by name. Positional formatting put the L0B load after the Mmad once, and the run
+  looked like a layout bug instead of the race it was."""
   head = f'extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{\n'
-  return CUBE_HEAD + head + CUBE_MM_BODY % (*flags, load_b, dst) + "}\n"
+  body = (CUBE_MM_BODY.replace("{flags_l1}", flags[0]).replace("{load_b}", load_b)
+          .replace("{flags_l0}", flags[1]).replace("{flags_c}", flags[2]).replace("{dst}", dst))
+  return CUBE_HEAD + head + body + "}\n"
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
+CUBE_MM_BT = _mm("cube_mm_bt", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ)
+CUBE_MM_BT_RACE = _mm("cube_mm_bt_race", NO_FLAGS, "CO12DstBlk()", LOAD_B_NZ)
 CUBE_MM_NZ2ND = _mm("cube_mm_nz2nd", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstNz()")
 CUBE_MM_BT = _mm("cube_mm_bt", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()", LOAD_B_NZ)
 CUBE_MM_BT_BLK = _mm("cube_mm_bt_blk", NO_FLAGS, "CO12DstBlk()", LOAD_B_NZ)
@@ -792,14 +796,14 @@ CUBE_RUNGS = {
   # the scalar store into L0C does not land, so this rung can only answer "the fixpipe moves bytes with no
   # Mmad involved": it does, and it copies whatever L0C held
   "l0c_store": (CUBE_L0C_STORE, dict(written=True)),
-  "mm_blk":    (CUBE_MM_BLK,    dict(want=16.0)),
+  "mm_blk":    (CUBE_MM_BLK,    dict(want=16.0, race=True)),
   "mm_ok":     (CUBE_MM_OK,     dict(want=16.0)),
   # A @ I = A cancels any permutation applied to both the load and the store, so it proves the layout is
   # self-consistent, not that it is right. mm_rand needs a B that is not a permutation of the identity.
   "mm_pat":    (CUBE_MM_PAT,    dict(mat="eye")),
   "mm_rand":   (CUBE_MM_OK,     dict(mat="rand")),   # k-major B: the layout fit says B:nz
   "mm_bt":     (CUBE_MM_BT,     dict(mat="rand")),   # the same with ifTranspose on the L0B load
-  "mm_bt_blk": (CUBE_MM_BT_BLK, dict(mat="rand")),   # and with no flag pairs at all
+  "mm_bt_race": (CUBE_MM_BT_RACE, dict(mat="rand", race=True)),
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0)),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
@@ -895,6 +899,11 @@ def cube_rung(name:str) -> int:
     err = np.abs(out.reshape(16, 16) - expect)
     mx, off = float(err.max()), int(np.count_nonzero(err > 1e-2))
     ok = mx <= 1e-2
+    if spec.get("race"):
+      # no flag pairs: the pipes are separate queues, so a pass here only says who won this time
+      print(f"CUBE {name}|RACE|{'pass' if ok else 'fail'} this run, max_abs_err={mx:g}; "
+            f"without flag pairs that is a coin toss, not a result")
+      return 0
     fit = "" if ok or spec.get("mat") is None else f"; layout fit: {_layout_fit(a, b, out)}"
     if ok: print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written{fit}")
     else:
@@ -938,11 +947,11 @@ def cube(names:list[str]|None = None) -> int:
         results[n] = ("FAIL", f"no output, last line: {tail[-1] if tail else '<empty>'} [{log}]")
       else:
         status, detail = line.split("|", 2)[1:]
-        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED") else f"{detail} [{log}]")
+        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED", "RACE") else f"{detail} [{log}]")
     except subprocess.TimeoutExpired:
       results[n] = ("TIMEOUT", f"the launch never returned (a wait_flag with no set_flag does that) "
                                f"[{os.path.join(os.environ.get('TMPDIR', '/tmp'), f'ascend_cube_{n}.log')}]")
-    if results[n][0] not in ("OK", "INFO", "COMPILED"): bad += 1
+    if results[n][0] not in ("OK", "INFO", "COMPILED", "RACE"): bad += 1
   for n in rungs:
     status, detail = results[n]
     print(f"  {n:9s} {status:6s} {detail}")
