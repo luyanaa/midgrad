@@ -72,9 +72,22 @@ def runtime_lib() -> ctypes.CDLL:
   for name, argtypes in sig.items(): getattr(lib, name).argtypes, getattr(lib, name).restype = argtypes, ctypes.c_int
   return lib
 
+# the runtime's own names for the codes we are likely to meet (rt_error_codes.h), so a failure says
+# "the vector core faulted" instead of 507035
+RT_ERRORS = {
+  507015: "aicore exception", 507016: "aicore trap exception", 507017: "aicpu timeout",
+  507018: "aicpu exception", 507024: "kernel unregistering", 507027: "kernel lookup failed",
+  507028: "kernel registered twice", 507033: "device setup error", 507034: "vector core timeout",
+  507035: "vector core exception", 507036: "vector core trap exception", 507042: "aic trap read overflow",
+  507043: "aic trap write overflow", 507044: "aiv trap read overflow", 507045: "aiv trap write overflow",
+  507046: "stream sync timed out", 507047: "event sync timed out", 507052: "copy data failed",
+  507053: "device memory error", 507899: "driver internal error",
+}
+
 def rt(call:str, *args) -> int:
   rc = getattr(runtime_lib(), call)(*args)
-  if rc != 0: raise RuntimeError(f"ASCEND: {call} returned {rc}")
+  if rc != 0:
+    raise RuntimeError(f"ASCEND: {call} returned {rc}" + (f" ({RT_ERRORS[rc]})" if rc in RT_ERRORS else ""))
   return rc
 
 def device_count() -> int:
