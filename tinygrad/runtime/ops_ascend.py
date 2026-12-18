@@ -1,0 +1,165 @@
+from __future__ import annotations
+import ctypes, functools, os, struct
+from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, HostAllocator, Program
+from tinygrad.dtype import dtypes
+from tinygrad.helpers import getenv, prod, mv_address
+from tinygrad.renderer.cce import CCERenderer, CCEAscendCRenderer
+from tinygrad.runtime.support import cce_arch
+
+# Ascend (CANN) backend, phase 1.
+#
+# Kernels are rendered as ccec CCE ([aicore]) source, compiled to a relocatable ELF object by ccec
+# and launched through the CANN runtime (libruntime.so, the rt* API): rtDevBinaryRegister with
+# RT_DEV_BINARY_MAGIC_ELF_AIVEC, one rtFunctionRegister per kernel symbol, then rtKernelLaunch with
+# the packed parameter buffer.
+#
+# A_MOCK=1 allocates host memory and only emits and compiles the kernels: a whole tinygrad graph
+# runs, every kernel becomes a real ELF built by ccec, and nothing is dispatched to a device.
+
+ASCEND_HOMES = ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_AICPU_PATH")
+
+def find_ascend_home():
+  import pathlib
+  for k in ASCEND_HOMES:
+    if (v:=getenv(k, "")) and (pathlib.Path(v)/"lib64").is_dir(): return pathlib.Path(v)
+  for p in (pathlib.Path("/usr/local/Ascend/ascend-toolkit/latest"), *sorted(pathlib.Path("/usr/local/Ascend/ascend-toolkit").glob("*"))):
+    for sub in ("", "aarch64-linux", "x86_64-linux"):
+      if (p/sub/"lib64").is_dir(): return p/sub
+  raise RuntimeError("no CANN toolkit found, set ASCEND_HOME_PATH")
+
+def lib_dir() -> str: return str(find_ascend_home()/"lib64")
+
+RT_MEMORY_HBM = 0x2
+RT_MEMCPY_HOST_TO_DEVICE, RT_MEMCPY_DEVICE_TO_HOST = 1, 2
+RT_DEV_BINARY_MAGIC_ELF_AIVEC = 0x41415246  # "AARF": what the runtime checks to pick the vector core
+RT_DEV_BINARY_MAGIC_ELF = 0x43554245        # "CUBE"
+
+class rtDevBinary_t(ctypes.Structure):
+  _fields_ = [("magic", ctypes.c_uint32), ("version", ctypes.c_uint32), ("data", ctypes.c_void_p), ("length", ctypes.c_uint64)]
+
+@functools.cache
+def runtime_lib() -> ctypes.CDLL:
+  lib = ctypes.CDLL(f"{lib_dir()}/libruntime.so", mode=ctypes.RTLD_GLOBAL)
+  sig:dict[str, list] = {
+    "rtSetDevice": [ctypes.c_int],
+    "rtStreamCreate": [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int],
+    "rtStreamSynchronize": [ctypes.c_void_p],
+    "rtStreamDestroy": [ctypes.c_void_p],
+    "rtMalloc": [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint64, ctypes.c_int, ctypes.c_uint16],
+    "rtFree": [ctypes.c_void_p],
+    "rtMemcpy": [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int],
+    "rtDevBinaryRegister": [ctypes.POINTER(rtDevBinary_t), ctypes.POINTER(ctypes.c_void_p)],
+    "rtDevBinaryUnRegister": [ctypes.c_void_p],
+    "rtFunctionRegister": [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32],
+    "rtKernelLaunch": [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p],
+    "rtGetDeviceCount": [ctypes.POINTER(ctypes.c_uint32)],
+  }
+  for name, argtypes in sig.items(): getattr(lib, name).argtypes, getattr(lib, name).restype = argtypes, ctypes.c_int
+  return lib
+
+def rt(call:str, *args) -> int:
+  rc = getattr(runtime_lib(), call)(*args)
+  if rc != 0: raise RuntimeError(f"ASCEND: {call} returned {rc}")
+  return rc
+
+def device_count() -> int:
+  n = ctypes.c_uint32(0)
+  return 0 if rt("rtGetDeviceCount", ctypes.byref(n)) else n.value
+
+class AscendAllocator(Allocator):
+  """HBM through rtMalloc. Device memory is not host mappable, data moves with rtMemcpy."""
+  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+    ptr = ctypes.c_void_p()
+    rt("rtMalloc", ctypes.byref(ptr), ctypes.c_uint64(max(size, 1)), ctypes.c_int(RT_MEMORY_HBM), ctypes.c_uint16(0))
+    return BufferStorage(ptr.value)
+  def _free(self, storage:BufferStorage, options:BufferSpec): rt("rtFree", ctypes.c_void_p(storage.va_addr))
+  def _as_buffer(self, src:Buffer): raise RuntimeError("ASCEND: device memory is not host mappable, use copyout")
+  def _copyin(self, dest:Buffer, src:memoryview):
+    rt("rtMemcpy", ctypes.c_void_p(dest.va_addr), ctypes.c_uint64(src.nbytes), ctypes.c_void_p(mv_address(src)),
+       ctypes.c_uint64(src.nbytes), ctypes.c_int(RT_MEMCPY_HOST_TO_DEVICE))
+  def _copyout(self, dest:memoryview, src:Buffer):
+    rt("rtMemcpy", ctypes.c_void_p(mv_address(dest)), ctypes.c_uint64(dest.nbytes), ctypes.c_void_p(src.va_addr),
+       ctypes.c_uint64(dest.nbytes), ctypes.c_int(RT_MEMCPY_DEVICE_TO_HOST))
+
+def pack_params(args, signature) -> bytes:
+  buf = bytearray()
+  for (_, addrspace, dt, _), v in zip(signature, args):
+    if addrspace.name == "ALU": buf += int(v).to_bytes(dt.itemsize, "little", signed=dtypes.is_int(dt))
+    else: buf += struct.pack("Q", v)  # a buffer argument is its device address
+  return bytes(buf)
+
+class AscendProgram(Program['AscendDevice']):
+  def __init__(self, dev:'AscendDevice', obj, links=None):
+    self.dev, self.name, self.signature = dev, obj.name, obj.signature
+    self.stub = dev.register_kernel(obj.name, obj.lib)
+
+  def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
+    buf, blocks = pack_params(args, self.signature), int(prod(global_size))
+    if blocks > 65535: raise RuntimeError(f"ASCEND: {blocks} blocks in one launch, tiling is phase 2")
+    self.warn_grid(blocks)
+    cbuf = ctypes.create_string_buffer(buf, len(buf))
+    rt("rtKernelLaunch", ctypes.c_void_p(self.stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(buf)),
+       None, ctypes.c_void_p(self.dev.stream))
+    if wait: rt("rtStreamSynchronize", ctypes.c_void_p(self.dev.stream))
+    return None
+
+  def warn_grid(self, blocks:int) -> None:
+    """A grid cut for AI cores under-fills the vector cores on a decoupled part (910B: 1 AIC : 2 AIV)."""
+    cap = self.dev.arch_info.max_blocks
+    if cap is None or blocks <= cap or "grid" in self.dev.warned: return
+    self.dev.warned.add("grid")
+    print(f"ASCEND: {blocks} blocks for {cap} vector cores on {self.dev.arch_info.name} "
+          f"({self.dev.arch_info.coupling}, {self.dev.arch_info.aiv_per_aic} AIV/AIC) -- the excess runs in "
+          f"waves; a grid sized for AI cores leaves half the vector units idle")
+
+class MockAscendProgram(Program['AscendDevice']):
+  """Emit-only: the kernel was rendered and built into a real ELF before this object exists."""
+  def __init__(self, dev:'AscendDevice', obj, links=None):
+    self.dev, self.name, self.signature, self.nbytes = dev, obj.name, obj.signature, len(obj.lib)
+
+  def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
+    self.dev.launches.append((self.name, int(prod(global_size)), self.nbytes))
+    return None
+
+class AscendDevice(Compiled):
+  # selection is by trial: CCERenderer refuses the ascendc tier, CCEAscendCRenderer refuses everything
+  # else, so the arch decides which emitter runs. A_ASCENDC=1 forces AscendC where both work.
+  renderers = [CCEAscendCRenderer, CCERenderer] if getenv("A_ASCENDC", 0) else [CCERenderer, CCEAscendCRenderer]
+
+  def __init__(self, device:str=""):
+    # emit-only unless explicitly asked for, so a machine without a driver never silently picks this device
+    self.mock = bool(getenv("A_MOCK", 0))
+    self.launches:list[tuple[str, int, int]] = []  # (kernel, blocks, elf bytes), only filled in mock
+    self.warned:set[str] = set()                   # one-shot diagnostics, so a hot loop does not spam
+    self.binaries:dict[str, int] = {}
+    self.stream = None
+    self._keep:list = []
+    # fail at open with one readable reason, instead of a "no renderer available" ExceptionGroup at
+    # the first kernel: for an unsupported core the reason is the only useful part
+    prof = cce_arch.arch(arch := getenv("A_ARCH", "dav-m100"))
+    try: prof.require_vectors()
+    except cce_arch.ArchNotSupported as raw_err:
+      try: prof.require_ascendc()
+      except cce_arch.ArchNotSupported as asm_err: raise RuntimeError(f"ASCEND: {arch} can not be targeted.\n  - {raw_err}\n  - {asm_err}") from None
+    if self.mock: return super().__init__(device, HostAllocator(self), MockAscendProgram, arch=arch)
+    if not os.path.exists("/dev/davinci_manager"): raise RuntimeError("ASCEND: no /dev/davinci_manager, use A_MOCK=1 to compile without a device")
+    rt("rtSetDevice", ctypes.c_int(int(device.split(":")[1]) if ":" in device else 0))
+    stream = ctypes.c_void_p()
+    rt("rtStreamCreate", ctypes.byref(stream), ctypes.c_int(0))
+    self.stream = stream
+    super().__init__(device, AscendAllocator(self), AscendProgram, arch=arch)
+
+  def register_kernel(self, name:str, lib:bytes) -> int:
+    if (stub:=self.binaries.get(name)) is not None: return stub
+    buf = ctypes.create_string_buffer(lib, len(lib))
+    bin = rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF_AIVEC, version=0, data=ctypes.cast(buf, ctypes.c_void_p), length=len(lib))
+    handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)  # a stable unique address per function
+    info = ctypes.create_string_buffer(name.encode(), len(name)+1)       # kernelInfoExt, the runtime keeps the pointer
+    rt("rtDevBinaryRegister", ctypes.byref(bin), ctypes.byref(handle))
+    rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), name.encode(), ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
+    self._keep += [buf, stubbuf, info, handle]
+    self.binaries[name] = stub = ctypes.cast(stubbuf, ctypes.c_void_p).value
+    return stub
+
+  def synchronize(self, timeout:int|None=None):
+    if not self.mock: rt("rtStreamSynchronize", ctypes.c_void_p(self.stream))
