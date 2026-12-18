@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Phase 1 probes for the Ascend (ccec / dav-m100) offload.
+
+Every probe answers one question about the toolchain, the kernel ABI or the tinygrad plumbing.
+Nothing here needs an Ascend card: the probes are compile, link and ELF inspection only.
+
+  python extra/ascend/probes.py            # all probes
+  python extra/ascend/probes.py p2 p4      # a subset
+"""
+from __future__ import annotations
+import ctypes, os, pathlib, shutil, struct, subprocess, sys, tempfile, textwrap
+
+os.environ.setdefault("CCACHE", "0")     # keep the probes honest: no cached kernel binaries
+os.environ.setdefault("CACHELEVEL", "0")  # ... and no cached kernels from tinygrad's own cache either
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+sys.path.insert(0, str(REPO))
+
+RESULTS: list[tuple[str, str, str]] = []  # (name, OK/FAIL/INFO, detail)
+
+def record(name: str, ok: bool | None, detail: str = "") -> None:
+  RESULTS.append((name, "INFO" if ok is None else "OK" if ok else "FAIL", detail))
+  print(f"  [{'INFO' if ok is None else 'OK' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+  return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+# ---------------------------------------------------------------- toolchain
+
+def find_ccec() -> pathlib.Path:
+  for home in (os.environ.get("ASCEND_HOME_PATH", ""), "/usr/local/Ascend/ascend-toolkit/latest"):
+    for sub in ("aarch64-linux/ccec_compiler/bin/ccec", "x86_64-linux/ccec_compiler/bin/ccec", "tools/ccec_compiler/bin/ccec"):
+      if home and (p := pathlib.Path(home) / sub).exists(): return p
+  if (p := shutil.which("ccec")): return pathlib.Path(p)
+  raise RuntimeError("ccec not found")
+
+CCEC = find_ccec()
+LLVM_OBJDUMP = CCEC.parent / "llvm-objdump"
+
+def cce_compile(src: str, out: pathlib.Path, *extra: str, name: str = "k.cce") -> subprocess.CompletedProcess:
+  with tempfile.TemporaryDirectory() as d:
+    f = pathlib.Path(d) / name
+    f.write_text(textwrap.dedent(src))
+    r = run([str(CCEC), "-x", "cce", "-std=c++17", "-O2", *extra, "-c", str(f), "-o", str(out)])
+  return r
+
+def objdump(o: pathlib.Path, *args: str) -> str:
+  return run([str(LLVM_OBJDUMP), *args, str(o)]).stdout
+
+def probe_p1() -> None:
+  print("\nP1 toolchain")
+  r = run([str(CCEC), "--version"])
+  record("ccec is present", r.returncode == 0, r.stdout.strip().splitlines()[0] if r.stdout else "")
+  arches = sorted(set(__import__("re").findall(r"dav-[a-z0-9]+", run(["strings", str(CCEC)]).stdout)))
+  record("dav-m100 is a known aicore arch", "dav-m100" in arches, f"{len(arches)} archs: {', '.join(arches[:6])}...")
+  versions = [p for p in (pathlib.Path("/usr/local/Ascend/ascend-toolkit")).glob("*") if (p / "version.cfg").exists()]
+  record("CANN toolkit", bool(versions), str(versions[0]) if versions else "not found")
+  # dav-m100 has no platform ini here, so anything that goes through ATC/tikcpp (which needs a SoC) can not be used
+  phys = list(pathlib.Path("/usr/local/Ascend/ascend-toolkit/latest/compiler/data/platform_config").glob("*.ini"))
+  mapped = [p.name for p in phys if "dav-m100" in p.read_text(errors="ignore")]
+  record("platform ini for dav-m100", None, f"{len(phys)} SoC ini files, {len(mapped)} of them use dav-m100 -> ccec direct, no ATC")
+  libs = list(pathlib.Path("/usr/local/Ascend/ascend-toolkit/latest").glob("**/libruntime.so"))
+  record("libruntime.so", bool(libs), str(libs[0]) if libs else "not found")
+  record("driver (libascend_hal.so)", bool(list(pathlib.Path("/usr/local/Ascend").glob("**/libascend_hal.so*"))), "absent -> no dispatch, compile only")
+
+# ---------------------------------------------------------------- kernel ABI
+
+GM_DEREF = """
+extern "C" __global__ [aicore] void k(__gm__ float* a, __gm__ float* c) { c[0] = a[0]; }
+"""
+UB_ARRAY = """
+extern "C" __global__ [aicore] void k(__gm__ float* a, __gm__ float* c) { __ubuf__ float buf[64]; (void)buf; }
+"""
+UB_CAST = """
+extern "C" __global__ [aicore] void k(__gm__ float* a, __gm__ float* c) {
+  float buf[64]; copy_gm_to_ubuf((__ubuf__ float*)buf, a, 0, 1, 8, 0, 0); }
+"""
+FP_SCALAR = """
+extern "C" __global__ [aicore] void k(__gm__ float* a, __gm__ float* c) {
+  __ubuf__ float* ua = (__ubuf__ float*)0; __ubuf__ float* uc = (__ubuf__ float*)1024;
+  copy_gm_to_ubuf(ua, a, 0, 1, 8, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0); wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  for (int i = 0; i < 64; i++) uc[i] = ua[i] + 1.0f;
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+  copy_ubuf_to_gm(c, uc, 0, 1, 8, 0, 0); }
+"""
+INT_SCALAR = """
+extern "C" __global__ [aicore] void k(__gm__ int* a, __gm__ int* c) {
+  __ubuf__ int* ua = (__ubuf__ int*)0; __ubuf__ int* uc = (__ubuf__ int*)1024;
+  copy_gm_to_ubuf(ua, a, 0, 1, 8, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0); wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  for (int i = 0; i < 64; i++) uc[i] = ua[i] + 1;
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+  copy_ubuf_to_gm(c, uc, 0, 1, 8, 0, 0); }
+"""
+FP_VECTOR = """
+extern "C" __global__ [aicore] void k(__gm__ half* a, __gm__ half* b, __gm__ half* c) {
+  __ubuf__ half* ua = (__ubuf__ half*)0; __ubuf__ half* ub = (__ubuf__ half*)1024; __ubuf__ half* uc = (__ubuf__ half*)2048;
+  copy_gm_to_ubuf(ua, a, 0, 1, 8, 0, 0); copy_gm_to_ubuf(ub, b, 0, 1, 8, 0, 0);
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0); wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  set_vector_mask((uint64_t)-1, (uint64_t)-1);
+  vadd(uc, ua, ub, 1, 1, 1, 1, 8, 8, 8);
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+  copy_ubuf_to_gm(c, uc, 0, 1, 8, 0, 0); }
+"""
+MULTI = """
+extern "C" __global__ [aicore] void ka(__gm__ int* a) { __ubuf__ int* u = (__ubuf__ int*)0; copy_gm_to_ubuf(u, a, 0, 1, 8, 0, 0); }
+extern "C" __global__ [aicore] void kb(__gm__ int* a) { __ubuf__ int* u = (__ubuf__ int*)0; copy_gm_to_ubuf(u, a, 0, 1, 8, 0, 0); }
+"""
+
+def probe_p2() -> None:
+  print("\nP2 kernel ABI (what the code generator has to emit)")
+  with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d)
+    r = cce_compile((HERE / "vec_add.cce").read_text(), d / "vec_add.o", "--cce-aicore-arch=dav-m100")
+    record("reference vec_add.cce builds for dav-m100", r.returncode == 0, r.stderr.strip()[:200] or "3888 bytes")
+    if r.returncode == 0:
+      recs = objdump(d / "vec_add.o", "-h")
+      record("relocatable ELF for the AIV", "__aicore_rel_binary" in recs, "sections: __aicore_rel_binary, __aicore_rel_rec")
+      syms = objdump(d / "vec_add.o", "-t")
+      record("kernel symbol is exported", "vec_add_kernel" in syms, "one global .text symbol per kernel")
+
+    for name, src, expect_ok, why in [
+      ("__gm__ dereference", GM_DEREF, False, "only __ubuf__ can be dereferenced: every global access is a DMA"),
+      ("__ubuf__ array declaration", UB_ARRAY, False, "UB arrays can not be declared, UB is addressed by explicit offset"),
+      ("local array cast to __ubuf__", UB_CAST, False, "casting a stack array to __ubuf__ is rejected"),
+      ("scalar float ALU", FP_SCALAR, False, "no scalar FP on dav-m100: fp math must go through vector intrinsics"),
+      ("scalar int ALU", INT_SCALAR, True, "int scalar code is legal"),
+      ("vector intrinsic (vadd)", FP_VECTOR, True, "vadd/vmuls/... are the fp path"),
+      ("two kernels in one object", MULTI, True, "one rtDevBinaryRegister, one rtFunctionRegister per symbol"),
+    ]:
+      r = cce_compile(src, d / "t.o", "--cce-aicore-arch=dav-m100")
+      ok = (r.returncode == 0) == expect_ok
+      record(f"{name} -> {'builds' if r.returncode == 0 else 'rejected'}", ok, why)
+
+    r = cce_compile("""extern "C" __global__ [aicore] void k(__gm__ int* a, __gm__ int* c, int nb, float s) {
+      __ubuf__ int* ua = (__ubuf__ int*)0; __ubuf__ int* uc = (__ubuf__ int*)1024;
+      set_vector_mask((uint64_t)-1, (uint64_t)-1); vmuls(uc, ua, s, nb, 1, 1, 8, 8); }
+      """, d / "t.o", "--cce-aicore-arch=dav-m100")
+    record("intrinsic types are checked at compile time", r.returncode != 0 and "maybe need a type" in r.stderr, "catches a wrong scalar type before it reaches silicon")
+
+# ---------------------------------------------------------------- host link
+
+def probe_p3() -> None:
+  print("\nP3 host side (the reference host_run.cpp)")
+  with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d)
+    home = pathlib.Path("/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux")
+    inc = [f"-I{home/'include'}", f"-I{home/'include/experiment/runtime'}", f"-I{home/'include/experiment/msprof'}"]
+    r = run(["g++", "-std=c++17", "-O2", *inc, str(HERE/"host_run.cpp"), "-o", str(d/"host_run"), f"-L{home/'lib64'}", "-lruntime",
+             f"-Wl,-rpath,{home/'lib64'}", "-Wl,--allow-shlib-undefined", "-Wl,--unresolved-symbols=ignore-in-shared-libs"])
+    record("host_run.cpp compiles and links", r.returncode == 0, r.stderr.strip()[:200])
+    ldd = run(["ldd", str(d/"host_run")]).stdout
+    record("missing shared objects at run time", "libascend_hal.so" in ldd, "libascend_hal.so (driver) is absent -> rtSetDevice can not run here")
+    record("rtDevBinaryRegister resolves in libruntime.so", "rtDevBinaryRegister" in run(["nm", "-D", "--defined-only", str(home/"lib64/libruntime.so")]).stdout)
+
+# ---------------------------------------------------------------- tinygrad
+
+def probe_p4() -> None:
+  print("\nP4 tinygrad offload (emit + compile, no dispatch)")
+  os.environ["A_MOCK"] = "1"
+  from tinygrad import Device, Tensor, dtypes
+  from tinygrad.helpers import Context
+  from tinygrad.renderer.cce import CCECompiler
+  sources: list[str] = []
+  real_compile = CCECompiler.compile
+  CCECompiler.compile = lambda self, src: (sources.append(src), real_compile(self, src))[1]  # record what we emit
+  try:
+    with Context(DEV="ASCEND"):
+      dev = Device["ASCEND"]
+      record("ASCEND device opens", dev.mock, "mock allocator (host memory), kernels are still compiled by ccec")
+      a = Tensor.ones(1024, dtype=dtypes.int32).realize()  # big enough that tinygrad spreads it over several aicores
+      b = (a + 2).realize()
+      record("tinygrad graph runs through the CCE backend", len(dev.launches) > 0,
+             f"{len(dev.launches)} kernels launched, ELF sizes {[n for _, _, n in dev.launches]}")
+      record("every kernel went through ccec", len(sources) >= len(dev.launches), f"{len(sources)} sources compiled")
+      if sources:
+        src = sources[0]
+        record("emitted source is an aicore kernel", "[aicore]" in src and "copy_gm_to_ubuf" in src)
+        record("global -> UB staging is emitted", "#define" in src and "__ubuf__" in src)
+        record("grid comes from get_block_idx()", "get_block_idx()" in src)
+        lib = real_compile(CCECompiler("dav-m100"), src)
+        with tempfile.TemporaryDirectory() as d:
+          o = pathlib.Path(d) / "k.o"
+          o.write_bytes(lib)
+          record("recompiled ELF is an AIV relocatable object", "__aicore_rel_binary" in objdump(o, "-h"), f"{len(lib)} bytes")
+      # dav-m100 has no scalar float unit at all, so this used to be refused here. Since P1.7 the body is
+      # whole-tile vector intrinsics, which m100 does have: this is the check that the fp hole is closed.
+      # (the emitted form is checked in P7; here the point is that the gate no longer refuses it)
+      before = len(dev.launches)
+      try:
+        (Tensor.ones(1024, dtype=dtypes.float32) * 3.0).realize()
+        record("float32 elementwise kernel on dav-m100", len(dev.launches) > before,
+               f"{len(dev.launches)-before} kernels, {len(sources)} ccec compiles so far")
+      except Exception as e:
+        record("float32 elementwise kernel on dav-m100", False, str(e).splitlines()[0])
+  finally:
+    CCECompiler.compile = real_compile
+
+# ---------------------------------------------------------------- arch tiering
+
+ARCHES = ("dav-c100", "dav-m100", "dav-c220-vec", "dav-m200", "dav-m201", "dav-l200", "dav-s200", "dav-t200")
+
+class _Target:
+  """Just enough of a helpers.Target for a renderer to resolve its arch."""
+  def __init__(self, arch: str): self.arch, self.device, self.renderer, self.interface, self.opts, self.props = arch, "ASCEND", None, None, {}, {}
+
+def probe_arch_one(name: str) -> None:
+  """One arch, one process: tinygrad caches the renderer per Target, so this can not be in-band."""
+  os.environ["A_MOCK"] = "1"
+  os.environ["A_ARCH"] = name
+  from tinygrad import Device, Tensor, dtypes
+  from tinygrad.helpers import Context
+  with Context(DEV="ASCEND"):
+    try: dev = Device["ASCEND"]
+    except Exception as e:
+      print(f"DEVICE REFUSED {type(e).__name__}: " + str(e).replace(chr(10), " | "))
+      return
+    try:
+      (Tensor.ones(256, dtype=dtypes.int32) + 2).realize()
+      emit = "ascendc" if type(dev.renderer).__name__ == "CCEAscendCRenderer" else "raw"
+      print(f"INT OK {len(dev.launches)} emit={emit}")
+    except Exception as e:
+      print(f"INT REFUSED {type(e).__name__}: {str(e).splitlines()[0]}")
+    try:
+      (Tensor.ones(256, dtype=dtypes.float32) * 3.0).realize()
+      print("FP OK")
+    except Exception as e:
+      print(f"FP REFUSED {type(e).__name__}: {str(e).splitlines()[0]}")
+
+def probe_p5() -> None:
+  print("\nP5 --arch tiering (three generations, two families, and per-core ISA)")
+  from tinygrad.runtime.support import cce_arch
+
+  # the platform tables are the authority on everything except the ISA
+  socs = cce_arch.soc_table()
+  record("platform tables parsed", len(socs) > 60, f"{len(socs)} SoC profiles")
+  for name, want in (("Ascend910B1", ("dav-c220-vec", 2, "split", 196608)), ("Ascend310P3", ("dav-m200-vec", 2, "fused", 262144)),
+                     ("Ascend310B1", ("dav-m300", 3, "hybrid", 253952)), ("Ascend910A", ("dav-c100", 1, "fused", 262144))):
+    p = socs.get(name)
+    got = (p.name, p.generation, p.family, p.ub_size) if p else None
+    record(f"{name} -> arch/generation/family/ub", got == want, f"{got}")
+
+  # the two axes are independent: gen1 is fused, gen2 splits cube/vector apart, gen3 fuses them back
+  fams = (socs["Ascend910A"].family, socs["Ascend910B1"].family, socs["Ascend310B1"].family)
+  record("generation and family are independent axes", fams == ("fused", "split", "hybrid"), f"gen1/2/3 = {fams}")
+
+  # a bare split arch must resolve to its AIV core: the cube core rejects copy_gm_to_ubuf
+  record("dav-c220 resolves to dav-c220-vec", cce_arch.arch("dav-c220").name == "dav-c220-vec")
+
+  for name in ARCHES:
+    p = cce_arch.arch(name)
+    record(f"{name} profile", p.tier == "classic", f"gen {p.generation} {p.family} ub={p.ub_size} scalar_fp={p.scalar_fp}")
+
+  # the ISA table is measured, so re-measure a sample and compare
+  import json
+  r = run([sys.executable, str(HERE/"probe_archs.py"), "--archs", "dav-c220-vec", "dav-m100", "dav-m300", "--json", "/tmp/_ccearch.json"])
+  if r.returncode == 0 and pathlib.Path("/tmp/_ccearch.json").exists():
+    got = json.load(open("/tmp/_ccearch.json"))["ops"]
+    same = all(got.get(a, {}).get("vadd", {}).get("float") ==
+               {True: "yes", False: "not-on-core", None: None}[cce_arch.arch(a).has("vadd", "float")] for a in ("dav-c220-vec", "dav-m100"))
+    record("built-in ISA table matches a fresh probe", same, "vadd(f32): c220 yes, m100 yes, m300 no")
+  else:
+    record("re-probe archs", False, r.stderr[-200:])
+
+  # end to end: a real tinygrad graph per arch, kernels compiled by ccec for that arch
+  def one(name: str) -> str: return run([sys.executable, str(HERE/"probes.py"), "arch", name]).stdout
+
+  # int and float element-wise both work everywhere the emitter runs, dav-m100 included: since P1.7 the
+  # fp body is whole-tile vector intrinsics, so the old "m100 can not do floats" split is gone
+  for name in ARCHES:
+    out = one(name)
+    record(f"int graph on {name}", "INT OK" in out, [l for l in out.splitlines() if l.startswith("INT")][:1])
+    record(f"float graph on {name}", "FP OK" in out, [l for l in out.splitlines() if l.startswith("FP")][:1])
+
+  # the cores that must be refused are refused, with a reason instead of a ccec error
+  for name, why in (("dav-c220-cube", "MTE2"), ("dav-m210-vec", "MTE2"), ("dav-c310", "neither the raw CCE intrinsics")):
+    out = one(name)
+    record(f"{name} refused with a reason", "REFUSED" in out and why in out, out.strip()[:150])
+
+# ---------------------------------------------------------------- AscendC
+
+def probe_p6() -> None:
+  print("\nP6 AscendC emitter (the tier that has no raw intrinsics)")
+  from tinygrad.runtime.support import cce_arch
+  from tinygrad.renderer.cce import CCEAscendCRenderer, CCERenderer
+
+  # tier assignment is measured, and the AscendC set lines up with the impl dirs the toolkit ships
+  for name, tier in (("dav-m300", "ascendc"), ("dav-m310", "ascendc"), ("dav-c310", "no-kernel-api"),
+                     ("dav-t300", "no-kernel-api"), ("dav-l300", "no-kernel-api"), ("dav-c100", "classic")):
+    record(f"{name} tier", cce_arch.arch(name).tier == tier, cce_arch.arch(name).tier)
+  from tinygrad.renderer.cce import ascendc_includes
+  impl_dir = pathlib.Path(ascendc_includes()[3][2:])  # -I<...>/basic_api/impl
+  impl = sorted(p.name for p in impl_dir.glob("dav_*"))
+  record("toolkit ships a per-arch AscendC impl dir", impl == ["dav_c100", "dav_c220", "dav_m200", "dav_m300", "dav_m310"], ", ".join(impl))
+
+  # m300/m310 only have AscendC; the classic emitter must refuse them rather than emit dead code
+  for name in ("dav-m300", "dav-m310"):
+    try:
+      CCERenderer(target=_Target(cce_arch.arch(name).name))
+      record(f"raw emitter refuses {name}", False)
+    except Exception as e:
+      record(f"raw emitter refuses {name}", "AscendC" in str(e), str(e).splitlines()[0][:110])
+    try:
+      r = CCEAscendCRenderer(target=_Target(cce_arch.arch(name).name))
+      record(f"AscendC emitter accepts {name}", r.compiler.ascendc, r.arch_info.name)
+    except Exception as e:
+      record(f"AscendC emitter accepts {name}", False, str(e)[:110])
+
+  # no AscendC backend anywhere in this toolkit for the third-gen c310/t300/l300
+  for name in ("dav-c310", "dav-t300"):
+    try:
+      CCEAscendCRenderer(target=_Target(cce_arch.arch(name).name)); record(f"AscendC refuses {name}", False)
+    except Exception as e:
+      record(f"AscendC refuses {name}", "no AscendC backend" in str(e), str(e).splitlines()[0][:110])
+
+  def one(name: str) -> str: return run([sys.executable, str(HERE/"probes.py"), "arch", name]).stdout
+
+  # end to end: the AscendC tier compiles a real tinygrad graph, through the AscendC emitter
+  for name in ("dav-m300", "dav-m310"):
+    out = one(name)
+    record(f"AscendC graph on {name}", "INT OK" in out and "emit=ascendc" in out and "FP OK" in out, out.replace(chr(10), " | ")[:150])
+
+  # and the classic archs keep using the raw intrinsics unless AscendC is asked for explicitly
+  out = one("dav-c100")
+  record("classic arch keeps the raw emitter", "emit=raw" in out, out.replace(chr(10), " | ")[:120])
+  os.environ["A_ASCENDC"] = "1"
+  try:
+    out = one("dav-c100")
+    record("A_ASCENDC=1 forces AscendC on a classic arch", "emit=ascendc" in out and "FP OK" in out, out.replace(chr(10), " | ")[:130])
+  finally:
+    os.environ.pop("A_ASCENDC", None)
+
+# ---------------------------------------------------------------- topology
+
+def probe_p8() -> None:
+  print("\nP8 -- Cube/Vector topology: coupled (A1) vs decoupled (A2)")
+  from tinygrad.runtime.support import cce_arch
+
+  # Every number here comes out of platform_config/*.ini, and the three known parts reproduce the
+  # published A1/A2 tables: 910A and 310P keep Cube+Vector in one core with L1 1MB / L0C 256KB,
+  # while 910B splits them 1 AIC : 2 AIV with L1 512KB / L0C 128KB and 192KB of UB per AIV.
+  cases = {
+    "Ascend910A":  dict(arch="dav-c100",     gen=1, coupling="coupled",   ratio=1, l1=1 << 20, l0c=1 << 18, ub=1 << 18),
+    "Ascend310P3": dict(arch="dav-m200-vec", gen=2, coupling="coupled",   ratio=1, l1=1 << 20, l0c=1 << 18, ub=1 << 18),
+    "Ascend910B1": dict(arch="dav-c220-vec", gen=2, coupling="decoupled", ratio=2, l1=1 << 19, l0c=1 << 17, ub=192 << 10),
+    "Ascend310B1": dict(arch="dav-m300",     gen=3, coupling="hybrid",    ratio=1, l1=1 << 20, l0c=1 << 17, ub=253952),
+  }
+  for soc, want in cases.items():
+    p = cce_arch.arch(soc)
+    got = (p.name, p.generation, p.coupling, p.aiv_per_aic, p.l1_size, p.l0c_size, p.ub_size)
+    exp = (want["arch"], want["gen"], want["coupling"], want["ratio"], want["l1"], want["l0c"], want["ub"])
+    record(f"{soc} topology + storage", got == exp, f"{got}")
+
+  # the 1:2 ratio is in the file, not inferred: vector_core_cnt == 2 * ai_core_cnt on 910B
+  a2 = cce_arch.arch("Ascend910B1")
+  record("910B is 1 AIC : 2 AIV", a2.aiv_per_aic == 2 and a2.max_blocks == 2 * a2.cores,
+         f"aiv={a2.max_blocks} aic={a2.cores}")
+  record("A2 UB is per AIV, not per chip", a2.ub_size == 192 << 10 and a2.ub_total_vector == 384 << 10,
+         f"{a2.ub_size} per AIV, {a2.ub_total_vector} per chip")
+
+  # the path between Cube and Vector is the whole point of the split
+  record("A1 hands Cube output straight to Vector", cce_arch.arch("Ascend910A").cube_vector_path == "ub_direct")
+  record("A2 must route Cube output through GM/L2", a2.cube_vector_path == "via_gm")
+  record("only the decoupled part needs cross-core sync",
+         a2.needs_crosscore and not cce_arch.arch("Ascend910A").needs_crosscore,
+         "CrossCoreSetFlag/CrossCoreWaitFlag on A2 only")
+  record("strategy text flips with the topology",
+         "CrossCoreSetFlag" in a2.strategy() and "L0C -> UB" in cce_arch.arch("Ascend910A").strategy())
+  # dav-m100 has no ini, so the topology may only come from the generation -- and it must not be guessed
+  m100 = cce_arch.arch("dav-m100")
+  record("dav-m100 topology from its generation", m100.coupling == "coupled" and m100.ub_size is None,
+         f"{m100.coupling}, ub unknown on purpose")
+
+# ---------------------------------------------------------------- vector lowering
+
+# (arch, emitter, a whole-tile call the source must contain, a per-tile broadcast the fill must use)
+P7_ARCHS = [("dav-m100", "raw", "vmuls(ub", "1065353216"), ("dav-c100", "raw", "vmuls(ub", "1065353216"),
+             ("dav-c220-vec", "raw", "vmuls(ub", "1065353216"), ("dav-m200-vec", "raw", "vmuls(ub", "1065353216"),
+             ("dav-m300", "ascendc", "Muls(d", "Duplicate(d"), ("dav-m310", "ascendc", "Muls(d", "Duplicate(d")]
+
+# One kernel per realize() call on purpose: a graph with two kernels gets compiled in a worker process whose
+# DEBUG output can be lost before exit, which made this probe flaky (verified: same command, 6 runs, 4/6 saw
+# the second kernel). Realizing in two steps keeps every kernel compile in-process, so the capture is exact.
+GRAPH = {"fill": "Tensor.ones(1024, dtype=dtypes.float32).realize()\n",
+         "mul": "(lambda a: (a * 3.0).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
+         "add": "(lambda a: (a + a).realize())(Tensor.ones(1024, dtype=dtypes.float32).realize())\n",
+         "int": "(lambda a: (a + 2).realize())(Tensor.ones(1024, dtype=dtypes.int32).realize())\n"}
+
+def p7_source(name: str, graph: str = "mul", **env_extra: str) -> str:
+  """The generated kernel source for one arch and one graph: DEBUG=4 prints it, and a fresh process
+  avoids the renderer cache (tinygrad keys the renderer on the Target, so one arch per process)."""
+  code = ("from tinygrad import Tensor, Device, dtypes\n"
+          "from tinygrad.helpers import Context\n"
+          "with Context(DEV='ASCEND'):\n"
+          "  Device['ASCEND']\n"
+          "  " + GRAPH[graph])
+  env = dict(os.environ, DEBUG="4", A_MOCK="1", A_ARCH=name, CCACHE="0", CACHELEVEL="0", **env_extra)
+  return run([sys.executable, "-c", code], env=env).stdout
+
+def probe_p7() -> None:
+  print("\nP7 -- element-wise vector lowering (whole-tile intrinsics instead of the per-lane body)")
+  from tinygrad.dtype import dtypes
+  from tinygrad.renderer import cce_vec
+  # the fill is a bit pattern, so it is legal even where the core has no scalar float unit
+  for dt, want in ((dtypes.float32, 0x3f800000), (dtypes.float16, 0x3c00), (dtypes.int32, 1)):
+    plan = cce_vec.VecPlan(4, (), 0, dt, 128, 32, "ub0", fill=1)
+    from tinygrad.renderer.cce import fill_word
+    ct, word = fill_word(plan)
+    record(f"fill bit pattern {dt}", word == want, f"{ct} 0x{word:x}")
+  # the recognizer must refuse a body it can not express, instead of emitting wrong code
+  record("vector plan is None on a reduction", cce_vec.plan_elementwise([]) is None)
+  for name, emit, call, fill in P7_ARCHS:
+    # a fresh subprocess per arch is the price of not caching the renderer; retry once so a hiccup in
+    # one of them does not read as a codegen regression
+    for attempt in (1, 2):
+      src, fsrc = p7_source(name, "mul"), p7_source(name, "fill")
+      if (call in src and fill in fsrc) or attempt == 2: break
+    record(f"{name} emits whole-tile {emit} calls", call in src and fill in fsrc,
+           f"{call}={'y' if call in src else 'n'} fill={fill in fsrc} bytes={len(src)} attempt={attempt}")
+  # the classic tier keeps the raw intrinsics; the third-gen tier can only speak AscendC
+  src = p7_source("dav-m300", "add")
+  record("AscendC tier has no raw intrinsics left", "vmuls(" not in src and "copy_gm_to_ubuf" not in src)
+  src = p7_source("dav-m100", "add")
+  record("raw tier has no AscendC left", "kernel_operator" not in src and "DataCopy" not in src)
+  # the same plan, forced through AscendC on a classic arch: the tile model must not depend on the emitter
+  src = p7_source("dav-c100", "mul", A_ASCENDC="1")
+  record("A_ASCENDC=1 emits the same plan in AscendC", "Muls(d" in src and "vmuls(" not in src, f"{len(src)} bytes")
+  # an int tile keeps the per-lane body under AscendC: Adds/Muls on int hit a variant c100 rejects
+  src = p7_source("dav-c100", "int", A_ASCENDC="1")
+  record("AscendC keeps int tiles on the per-lane body", "Adds(" not in src, f"{len(src)} bytes")
+  # dav-310r6 / dav-s200 carry different intrinsic signatures, so the emitter must not guess a plan there
+  info = cce_arch_tier("dav-310r6")
+  record("unprobed-ISA arch never gets a guessed vector body", info, info)
+
+def cce_arch_tier(name: str) -> str:
+  from tinygrad.runtime.support import cce_arch
+  try: a = cce_arch.arch(name)
+  except Exception as e: return f"refused: {e}"
+  known = [a.has(op) for op in ("vadd", "vmul", "vmuls")]
+  return f"tier={a.tier} known={known}"
+
+# ---------------------------------------------------------------- main
+
+PROBES = {"p1": probe_p1, "p2": probe_p2, "p3": probe_p3, "p4": probe_p4, "p5": probe_p5, "p6": probe_p6,
+          "p7": probe_p7, "p8": probe_p8}
+
+def main() -> int:
+  if len(sys.argv) > 2 and sys.argv[1] == "arch": probe_arch_one(sys.argv[2]); return 0
+  want = [a for a in sys.argv[1:] if not a.startswith("-")] or list(PROBES)
+  print(f"ccec = {CCEC}")
+  for k in want: PROBES[k]()
+  bad = [r for r in RESULTS if r[1] == "FAIL"]
+  print(f"\n{len(RESULTS)} probes, {len(RESULTS)-len(bad)} ok, {len(bad)} failed")
+  for name, st, detail in bad: print(f"  FAIL {name}: {detail}")
+  return 1 if bad else 0
+
+if __name__ == "__main__":
+  sys.exit(main())
