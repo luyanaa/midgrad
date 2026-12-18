@@ -988,6 +988,18 @@ LD_TWICE = '''  LoadData2DParams ld;
   LoadData(l0b[256], l1b[256], ld);
 '''
 CUBE_K32E = _k32_ld("cube_k32e", LD_STRIDE)
+# how far one mad can go: four fragments of k, everything else identical to the verified k=32
+LD_STRIDE4 = LD_STRIDE.replace("repeatTimes = 2", "repeatTimes = 4")
+def _k64(sym: str) -> str:
+  return (_k32_ld(sym, LD_STRIDE4)
+          .replace("InitBuffer(bufA1, 1024)", "InitBuffer(bufA1, 2048)")
+          .replace("InitBuffer(bufB1, 1024)", "InitBuffer(bufB1, 2048)")
+          .replace("InitBuffer(bufA2, 1024)", "InitBuffer(bufA2, 2048)")
+          .replace("InitBuffer(bufB2, 1024)", "InitBuffer(bufB2, 2048)")
+          .replace("DataCopy(l1a, ga, 512)", "DataCopy(l1a, ga, 1024)")
+          .replace("DataCopy(l1b, gb, 512)", "DataCopy(l1b, gb, 1024)")
+          .replace("mp(16, 16, 32", "mp(16, 16, 64"))
+CUBE_K64 = _k64("cube_k64")
 CUBE_K32F = _k32_ld("cube_k32f", LD_TWICE)
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -1030,10 +1042,13 @@ CUBE_RUNGS = {
   "k32d":      (CUBE_K32D,      dict(mat="k32b")),   # srcStride=0: both repeats read fragment 0, measured 2*A0B0
   "k32e":      (CUBE_K32E,      dict(mat="k32b")),   # srcStride=1: the next 512B as the second fragment
   "k32f":      (CUBE_K32F,      dict(mat="k32b")),   # two explicit LoadData calls, no unit guesswork
+  "k64":       (CUBE_K64,       dict(mat="k64")),    # the same form at four fragments: where does one mad stop
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
   "emit_int8": (None,           dict(mat="rand", gen=dict(dtype_in="int8", dtype_out="int32"), tol=0.0)),
+  # the generator's k=32 form against numpy: k32e/k32f pinned the recipe by hand, this is the same one emitted
+  "emit_k32":  (None,           dict(mat="k32b", gen=dict(k=32))),
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
 }
@@ -1126,21 +1141,23 @@ def cube_rung(name:str) -> int:
     return 0
   expect = None
   if (mode := spec.get("mat")) is not None:
-    # small integers everywhere, so fp16 is exact and a k-accumulation bug cannot hide in rounding
-    if mode in ("k32", "k32b"):
-      i, j = np.indices((16, 32)); kk, ll = np.indices((32, 16))
-      a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7                   # the 16x32 @ 32x16 the maths is about
-      if mode == "k32b":
-        # k32b gets the slices laid out contiguously by the host, so the kernel only does plain copies
-        a, b = np.stack([a[:, :16], a[:, 16:]]), np.stack([b[:16], b[16:]])
+    # small integers everywhere, so fp16 is exact and a tiling mistake cannot hide in rounding
+    if mode in ("k32", "k32b", "k64"):
+      nk = 4 if mode == "k64" else 2
+      i, j = np.indices((16, 16 * nk)); kk, ll = np.indices((16 * nk, 16))
+      A, B = (i * 3 + j) % 5, (kk + ll * 2) % 7        # the 16 x 16*nk @ 16*nk x 16 the maths is about
+      expect = (A.astype(np.float32) @ B.astype(np.float32)).astype(dout)
+      if mode == "k32":   # the kernel fetches the k slices itself, so it gets the wide operand
+        a, b = A, B
+      else:               # stacked k fragments, one contiguous 16x16 tile each
+        a = np.stack([A[:, 16 * t:16 * t + 16] for t in range(nk)])
+        b = np.stack([B[16 * t:16 * t + 16] for t in range(nk)])
     elif mode == "eye":   # A @ I = A: cancels any permutation applied to both the load and the store
       a, b = np.arange(256).reshape(16, 16), np.eye(16)
+      expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout)
     else:
       i, j = np.indices((16, 16))
       a, b = (i * 3 + j) % 5, (i + j * 2) % 7
-    if a.ndim == 3:       # stacked k tiles: the product is the sum over the tiles
-      expect = sum(t.astype(np.float32) @ s_.astype(np.float32) for t, s_ in zip(a, b)).astype(dout)
-    else:
       expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout) if dout.kind == "f" \
                else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
     if (times := spec.get("times")) is not None: expect = expect * times

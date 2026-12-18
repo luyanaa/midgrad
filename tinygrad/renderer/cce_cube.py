@@ -62,9 +62,17 @@ def _require(cond: bool, msg: str) -> None:
 
 
 def _tile(m: int, n: int, k: int) -> None:
-  _require(m == FRACTAL and n == FRACTAL and k == FRACTAL,
-           f"only the measured {FRACTAL}^3 tile is generated, not m={m} n={n} k={k}; K>16 needs a "
-           "repeatTimes/srcStride loop and M/N>16 needs a fractal walk, and neither has a rung yet")
+  """What has a rung behind it: M and N still one fractal, K as many whole fractals as the card confirms.
+
+  K>16 goes into a single mad (k32e/k32f are exact), so it needs no accumulation -- which is just as well,
+  because accumulating into L0C is not reachable through this API at all (see the flag matrix in ARCHS.md:
+  initVal=true clears C, initVal=false reads a C that is not what the previous mad wrote). The operand contract
+  for K>16 is that the caller passes the k slices as k/16 contiguous 16x16 tiles.
+  """
+  _require(m == FRACTAL and n == FRACTAL,
+           f"M and N are still one fractal each, not m={m} n={n}; wider needs a fractal walk and has no rung")
+  _require(k % FRACTAL == 0 and FRACTAL <= k <= 32,
+           f"k must be 16 or 32 for now, not {k}; 32 is measured, larger is being probed and needs its rung")
 
 
 def out_params(n: int, m: int, ctype_out: str) -> str:
@@ -96,14 +104,16 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   ctype_out = OUT_OF[dtype_out]
   _require((acc, ctype_out) in QUANT,
            f"the fixpipe cannot take a {acc} accumulator out as {ctype_out}; see its SupportType table")
-  in_c, in_bytes = ("half" if dtype_in == "float16" else "int8_t"), IN_ITEMSIZE[dtype_in] * FRACTAL * FRACTAL
+  in_c = "half" if dtype_in == "float16" else "int8_t"
+  fragments = k // FRACTAL
+  in_bytes = IN_ITEMSIZE[dtype_in] * FRACTAL * k            # every k slice lives in L1 at once
   tail = (f"  DataCopy(gc, l0c, {out_params_quant(n, m, acc, ctype_out)});\n")
   body = f"""extern "C" __global__ [aicore] void {sym}(__gm__ {in_c}* a, __gm__ {in_c}* b, __gm__ {ctype_out}* c) {{
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {in_bytes});
   TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {in_bytes});
   TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {in_bytes});
-  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {in_bytes});
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {in_bytes});   // one L0 fragment per k slice
   TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {FRACTAL * FRACTAL * acc_size});
   LocalTensor<{in_c}> l1a = bufA1.Get<{in_c}>(), l1b = bufB1.Get<{in_c}>();
   LocalTensor<{in_c}> l0a = bufA2.Get<{in_c}>(), l0b = bufB2.Get<{in_c}>();
@@ -111,19 +121,21 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   GlobalTensor<{in_c}> ga, gb; GlobalTensor<{ctype_out}> gc;
   ga.SetGlobalBuffer((__gm__ {in_c}*)a); gb.SetGlobalBuffer((__gm__ {in_c}*)b);
   gc.SetGlobalBuffer((__gm__ {ctype_out}*)c);
-  DataCopy(l1a, ga, {m * k});
-  DataCopy(l1b, gb, {k * n});
+  DataCopy(l1a, ga, {FRACTAL * k});      // every k fragment for A
+  DataCopy(l1b, gb, {FRACTAL * k});      // and for B
   // L1 is filled by MTE2 and read by MTE1: without this pair the load can run first and read a stale buffer
   SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
   LoadData2DParams ld;
-  ld.startIndex = 0; ld.repeatTimes = 1; ld.srcStride = 0; ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
+  // srcStride counts fragments: 1 is the next 512B, and 0 would read the first one k/16 times (measured)
+  ld.startIndex = 0; ld.repeatTimes = {fragments}; ld.srcStride = {1 if fragments > 1 else 0};
+  ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
   LoadData(l0a, l1a, ld);
   // B is k-major and the cube wants n-major in L0B; the layout fit on patterned inputs leaves A and the
   // output alone, so this one flag is the whole difference
   ld.ifTranspose = true;
   LoadData(l0b, l1b, ld);
   SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
-  MmadParams mp({m}, {n}, {k}, 0, false, true);
+  MmadParams mp({m}, {n}, {k}, 0, false, true);   // one mad over the whole k
   Mmad(l0c, l0a, l0b, mp);
   SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
 {tail}}}
@@ -135,8 +147,7 @@ def cube_mm_bytes(m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL, dtype_in
   """How much of L1 and of L0 this kernel needs, for a renderer that has to fit it into a larger kernel."""
   _tile(m, n, k)
   acc_size = ACC_OF[dtype_in][1]
-  in_bytes = IN_ITEMSIZE[dtype_in] * FRACTAL * FRACTAL
-  return 4 * in_bytes + FRACTAL * FRACTAL * acc_size
+  return 4 * IN_ITEMSIZE[dtype_in] * FRACTAL * k + FRACTAL * FRACTAL * acc_size
 
 
 def dtype_pairs() -> list[tuple[str, str]]:
