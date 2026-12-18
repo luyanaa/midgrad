@@ -16,7 +16,7 @@ same symbol with different code (which is why tinygrad's own kernels are named b
 from __future__ import annotations
 import ctypes
 from typing import cast
-from tinygrad import Tensor, dtypes
+from tinygrad import Device, Tensor, dtypes
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEBUG
 from tinygrad.renderer.cce import CCECompiler
@@ -63,7 +63,7 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   a_buf, b_buf = _buffer(a16), _buffer(b16)
   out = Tensor.empty(FRACTAL, FRACTAL, dtype=dtypes.float32, device=str(a.device))
   c_buf = _buffer(out)
-  dev = a.device
+  dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   sym = f"cce_cube_mm{FRACTAL}"
   _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym))
   args = b"".join(int(x.buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
