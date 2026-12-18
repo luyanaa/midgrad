@@ -159,7 +159,8 @@ class CCERenderer(CStyleLanguage):
     nothing to prefetch, so it stays single-buffered.
     """
     chunk, nchunks = self._tile_split(plan, nbufs)
-    if chunk >= plan.per_block or plan.fill is not None or not getenv("A_PINGPONG", 1): return chunk, nchunks, 1
+    if chunk >= plan.per_block or plan.fill is not None or not getenv("A_PINGPONG", 1) or not getenv("A_SYNC", 1):
+      return chunk, nchunks, 1
     c2, n2 = self._tile_split(plan, nbufs, banks=2)
     return (c2, n2, 2) if c2 <plan.per_block and n2 % 2 == 0 and n2 >= 2 else (chunk, nchunks, 1)
 
@@ -197,8 +198,12 @@ class CCERenderer(CStyleLanguage):
                              f"{' per AIV' if self.arch_info.decoupled else ''}, even at one vector group "
                              f"per chunk. A smaller tile is not possible for this kernel.")
 
-    sync_in = ["set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);", "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);"]
-    sync_out = ["set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);", "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);"]
+    # ccec already inserts pipe sync (--cce-auto-sync is on by default); ours is explicit so the order is
+    # visible and the ping-pong has events to hang the prefetch on. A_SYNC=0 drops only our own flags, which
+    # is the first thing to try if the two ever disagree on a real core (it also forces a single bank).
+    sync = bool(getenv("A_SYNC", 1))
+    sync_in = ["set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);", "wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);"] if sync else []
+    sync_out = ["set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);", "wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);"] if sync else []
     if not tile:  # the per-lane body still moves the whole buffer in one DMA: tiling is the vector path's job
       prologue = [dma_copy("gm_to_ubuf", ubname_i[i], f"g{i}", u.max_numel() * u.dtype.itemsize, blk)
                   for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
@@ -369,7 +374,8 @@ class CCEAscendCRenderer(CCERenderer):
     nothing to prefetch, so it stays single-buffered.
     """
     chunk, nchunks = self._tile_split(plan, nbufs)
-    if chunk >= plan.per_block or plan.fill is not None or not getenv("A_PINGPONG", 1): return chunk, nchunks, 1
+    if chunk >= plan.per_block or plan.fill is not None or not getenv("A_PINGPONG", 1) or not getenv("A_SYNC", 1):
+      return chunk, nchunks, 1
     c2, n2 = self._tile_split(plan, nbufs, banks=2)
     return (c2, n2, 2) if c2 <plan.per_block and n2 % 2 == 0 and n2 >= 2 else (chunk, nchunks, 1)
 
@@ -434,10 +440,11 @@ class CCEAscendCRenderer(CCERenderer):
 
     if banks == 1:
       off = f"c*{chunk}" if nchunks > 1 else ""
+      sync = bool(getenv("A_SYNC", 1))
       inner = [*("  " + x for x in dcin(0, off)),
-               "  SetFlag<HardEvent::MTE2_V>(EVENT_ID0);", "  WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);", "",
+               *(["  SetFlag<HardEvent::MTE2_V>(EVENT_ID0);", "  WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);"] if sync else []), "",
                *ascendc_body(plan, slots, chunk, nchunks), "",
-               "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);", "  WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
+               *(["  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);", "  WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);"] if sync else []),
                *("  " + x for x in dcout(0, off))]
       text = ['#include "kernel_operator.h"', "using namespace AscendC;", "", *defines, "",
               f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{", *pre, "",

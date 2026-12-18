@@ -100,6 +100,9 @@ class AscendProgram(Program['AscendDevice']):
     cbuf = ctypes.create_string_buffer(buf, len(buf))
     rt("rtKernelLaunch", ctypes.c_void_p(self.stub), ctypes.c_uint32(blocks), ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(buf)),
        None, ctypes.c_void_p(self.dev.stream))
+    # same bookkeeping the emit-only path does, so a run on a card can report blocks per launch too
+    self.dev.launches.append((self.name, blocks, len(buf)))
+    del self.dev.launches[:-1024]
     if wait: rt("rtStreamSynchronize", ctypes.c_void_p(self.dev.stream))
     return None
 
