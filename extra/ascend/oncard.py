@@ -844,7 +844,11 @@ def cube_rung(name:str) -> int:
   gen = spec.get("gen") or {}
   if src is None:
     from tinygrad.renderer.cce_cube import cube_mm_src
-    src = cube_mm_src(f"cube_{name.replace('_', '')}", **gen)
+    try: src = cube_mm_src(f"cube_{name.replace('_', '')}", **gen)
+    except NotImplementedError as e:
+      # the generator refuses what has not been measured; keep that visible in the table instead of hiding it
+      print(f"CUBE {name}|SKIP|{e}")
+      return 0
   din = np.dtype(NUMPY_OF[gen.get("dtype_in", "float16")])
   dout = np.dtype(NUMPY_OF[gen.get("dtype_out", "float32")])
   dev = Device["ASCEND"]
@@ -971,11 +975,12 @@ def cube(names:list[str]|None = None) -> int:
         results[n] = ("FAIL", f"no output, last line: {tail[-1] if tail else '<empty>'} [{log}]")
       else:
         status, detail = line.split("|", 2)[1:]
-        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED", "RACE", "XFAIL") else f"{detail} [{log}]")
+        results[n] = (status, detail if status in ("OK", "INFO", "COMPILED", "RACE", "XFAIL", "SKIP")
+                      else f"{detail} [{log}]")
     except subprocess.TimeoutExpired:
       results[n] = ("TIMEOUT", f"the launch never returned (a wait_flag with no set_flag does that) "
                                f"[{os.path.join(os.environ.get('TMPDIR', '/tmp'), f'ascend_cube_{n}.log')}]")
-    if results[n][0] not in ("OK", "INFO", "COMPILED", "RACE", "XFAIL"): bad += 1
+    if results[n][0] not in ("OK", "INFO", "COMPILED", "RACE", "XFAIL", "SKIP"): bad += 1
   for n in rungs:
     status, detail = results[n]
     print(f"  {n:9s} {status:6s} {detail}")

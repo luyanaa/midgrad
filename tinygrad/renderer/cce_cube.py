@@ -39,9 +39,13 @@ HEAD = """#include "kernel_operator.h"
 using namespace AscendC;
 """
 
-# the operand types the cube multiplies, and the accumulator each one forces
-ACC_OF = {"float16": ("float", 4, "float"), "int8": ("int32_t", 4, "int32_t")}
-IN_ITEMSIZE = {"float16": 2, "int8": 1}
+# the operand types the cube multiplies, and the accumulator each forces. int8 is deliberately absent: the
+# card ran it and got 252/256 elements wrong with no nd/nz reading fitting, which is what a different fractal
+# shape looks like -- a 32B row is 32 int8 and only 16 fp16. The headers special-case int4b_t in LoadData and
+# nothing else, so the int8 fragment has to be measured before it can be generated (see ARCHS.md).
+ACC_OF = {"float16": ("float", 4, "float")}
+IN_ITEMSIZE = {"float16": 2}
+INT8_REASON = "int8 is unmapped: a 32B fractal row holds 32 int8, not 16, and the card measured 252/256 wrong"
 # the fixpipe's own conversion table: (accumulator, output) -> QuantMode_t. Everything not in here would be a
 # silent no-op or a compile error, so it is a table and not a judgement call.
 # Only the pairs whose quantiser needs no scale tensor. int32->half and fp32->int8 exist in the header but want
@@ -86,7 +90,7 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   three pointers of the matching widths. Nothing is tiled: one launch is one fractal.
   """
   _tile(m, n, k)
-  _require(dtype_in in ACC_OF, f"the cube multiplies fp16 or int8, not {dtype_in}")
+  _require(dtype_in in ACC_OF, INT8_REASON if dtype_in == "int8" else f"the cube multiplies fp16, not {dtype_in}")
   _require(dtype_out in OUT_OF, f"unknown output dtype {dtype_out}")
   acc, acc_size, acc_c = ACC_OF[dtype_in]
   ctype_out = OUT_OF[dtype_out]

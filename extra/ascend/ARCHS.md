@@ -414,3 +414,25 @@ fragment 排布，用于 warp 内每线程持有一小片。Cube 不是 SIMT—�
 `render_kernel` 里识别"整个内核就是 `sum_k a[i,k]*b[k,j]`"这种形态，直接把 `cce_cube` 生成的
 cube 体换进去，其余情况一律走原有向量路径。条件是 fp16 入、fp32 累加、tile 恰好 16³——也就是卡上
 验过的包线。
+
+### 变精度：三处独立，两处已实测
+
+| 位置 | 取值 | 状态 |
+|---|---|---|
+| `dtype_in`（L0A/L0B） | fp16 | 实测精确；int8 **未打通**，见下 |
+| `dtype_acc`（L0C） | fp32（int8 时是 int32） | fp32 实测精确 |
+| `dtype_out`（GM） | `NoQuant` fp32 / `F322F16` fp16 / `F322BF16` | fp32、fp16 实测精确（`emit`、`emit_f16` 均 `max_abs_err=0`）；bf16 已生成未实测 |
+
+`F322F16` 是**纯转换**，与 numpy 的 `round_fp16` 逐位一致（容差 0 通过）。
+
+### int8 为什么没打通（下一项任务）
+
+`emit_int8`（int8 入 → int32 累加 → int32 出）在卡上 252/256 错，且 8 种 nd/nz 组合**没有一种能解释**
+实测输出——这不是"参数不对"，而是片段的形状不同：一个 fractal 行是 32B，fp16 是 16 个元素，**int8 是
+32 个**。把 16×16 的 int8 平搬进 L1 再 `LoadData(repeatTimes=1)`，硬件按 16×32 去取，取到的不是我们
+以为的那半块。
+
+头文件里 `LoadData` 只对 `int4b_t` 做了专门分支，int8 没有任何特殊处理，所以这个形状只能实测：
+下一步是 int8 自己的阶梯——把 A/B 各自按 16×32 打包（K 方向补零到 32），再用 `Mmad` 的 `k=16` 与
+`k=32` 各试一次，看哪一个与 numpy 的 int32 结果逐位相同。在那之前生成器对 int8 直接
+`NotImplementedError`，探针表里显示 `SKIP` 并带上这句理由。
