@@ -10,7 +10,7 @@
 |---|---|
 | `tinygrad/renderer/cce.py` | `CCERenderer`（CCE `[aicore]` 代码生成，含 UB 布局）+ `CCECompiler`（调 ccec） |
 | `tinygrad/runtime/ops_ascend.py` | `AscendDevice/AscendAllocator/AscendProgram`，ctypes 绑 `libruntime.so` 的 `rt*` |
-| `extra/ascend/probes.py` | 106 个 probe（P1 28 条 + P1.5–P1.8 新增），全绿才算过 |
+| `extra/ascend/probes.py` | 112 个 probe（P1 28 条 + P1.5–P2 新增），全绿才算过 |
 | `extra/ascend/vec_add.cce`、`host_run.cpp` | 你的参考实现，改成可编译形态（`[aicore]`、`rtMalloc` 4 参、AIV magic） |
 | `extra/ascend/DESIGN.md` | 方案（架构、概念映射、分期、风险） |
 
@@ -159,3 +159,34 @@ kernel，还是拆成两次 launch 加跨核同步，所以必须先进架构表
 
 顺带修掉一个 probe 可靠性问题：`DEBUG=4` 抓 kernel 源码时，两 kernel 的图会走 worker 进程，输出可能丢
 （实测同一命令 6 次有 2 次丢源）。改成"一次 realize 一个 kernel"后 6/6 稳定，P7 不再 flaky。
+
+## P2 补记：UB 分块
+
+分块前每个 kernel 都得把**整个 block 的 slice** 塞进 UB，放不下就 assert（"tiling is next"）。现在放不下时
+kernel 里多一层 chunk 循环，两个 emitter 同一套计划：
+
+```c
+for (int c = 0; c < 2; ++c) {
+  copy_gm_to_ubuf(ub0, (g0+(int)get_block_idx()*128+c*64), 0, 1, 8, 0, 0);   // 8 burst x 32B = 256B
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0); wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  vmuls(ub0+c*64+lid*4, ub1+c*64+lid*4, (float)(3.0), 1, 1, 1, 8, 8);      // 16 组 x 4 lane = 64
+  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+  copy_ubuf_to_gm((g0+(int)get_block_idx()*128+c*64), ub0, 0, 1, 8, 0, 0);
+}
+```
+
+三个关键约束：
+
+1. chunk 必须是 **32B 的整数倍**（DMA 以 block 为单位）且是 **lane 组的整数倍**（向量指令按组走）。
+2. chunk **必须整除 per_block**，否则最后一轮会写越界。不能整除就从 cap 往下减一个 lane 组，直到能整除；
+   减到小于一组就退回"不分块 + assert"（部分尾块需要 mask + 短 DMA，那是另一个 kernel）。
+3. 临时变量（`t0..`）**不随 chunk 缩小**：它是向量寄存器那么大的 scratch，每条指令都会覆盖，所以
+   `room = ub_size - ntemps*32B` 之后剩下的才是给 buffer 的。
+
+`A_UB_SIZE=<bytes>` 现在覆盖任何 arch（原来只作用于没有 ini 的 m100），这是无卡验证分块的手段：
+`A_ARCH=dav-c100 A_ASCENDC=1 A_UB_SIZE=768` 就能让 AscendC 路径也走进 chunk 循环。
+
+验收：`probes.py p9` 6 条——raw（m100）与 AscendC（c100）在 768B UB 下都分成 `2 x 64`，并且抓到的源码
+**再次送进 ccec 编译通过**；UB 充裕或 UB 未知（m100 不给 `A_UB_SIZE`）时不产生分块。
+
+剩下：双缓冲（两块 UB 交替，让 MTE2 与 V 重叠）、`vcmp*/vsel/vcvt`。

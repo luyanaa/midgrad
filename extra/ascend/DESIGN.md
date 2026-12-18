@@ -126,13 +126,19 @@ Muls(d0[lid*4], d1[lid*4], (float)(3.0), 4);   /* LocalTensor 没有指针运算
 - 验收：`probes.py p7` 全绿；m100/c100/c220-vec/m200-vec（raw）与 m300/m310（AscendC）六个 arch
   上 fill/add/mul/fma/双 op 五类图的 kernel 全部经 ccec 编成 ELF
 
-### P2 分块 + 多核（真正的性能期）
-- elementwise 的向量化已在 P1.7 落地（见上），P2 补 `vcmp*/vsel/vcvt` 与 `vexp/vln`（fp16-only）
-- **分块参数按拓扑分档**（见 ARCHS.md「拓扑」）：A1 紧耦合、一个 block 可用满 UB（910A 256KB、m100 未知）；
-  A2 解耦、UB 是 **per AIV 192KB**、`blockDim` 应是向量核数（910B = 48，不是 24）
-- UB 分块循环（tile loop）+ 双缓冲（MTE2/V/MTE3 三条 pipe 重叠），突破 UB 容量
-- 多核切分：`local_max` 拉大 / 一次 launch 撑满所有 AI core
-- 验收：`vec_add` 上卡数值对齐；带宽接近对标值
+### P2 分块 + 多核（已落地分块，双缓冲未完）
+- **UB 分块循环（本次交付）**：一个 block 的 slice 放不进 UB 时，kernel 里多一层 `for (int c = 0; c < K; ++c)`，
+  每轮只搬一个 chunk（`copy_*` 的 GM 地址加 `c*CH`，UB 槽复用），V/MTE2/MTE3 的 flag 每轮各一次
+  - chunk 的算法：`room = ub_size - ntemps*32B`，`chunk = room/每个 buffer/元素宽度` 向下取到 32B 与 lane 的整数倍，
+    并且**必须整除 per_block**（否则最后一轮会越界；不能整除就逐步减一个 lane 组，直到能整除）
+  - 两个 emitter 同一套计划：raw 用 `+c*CH`，AscendC 用 `d[c*CH]` + `DataCopy(g[c*CH], …)`
+  - `A_UB_SIZE=<bytes>` 可覆盖任何 arch 的 UB 大小（不只是没 ini 的 m100），这是无卡环境验证分块的手段
+  - 验收：`probes.py p9`（6 条）——两个 emitter 在 768B UB 下都分成 2×64，且**真的经 ccec 编过**
+- **多核**：grid 的 g/l 切分是 tinygrad optimizer 的事（它按形状选），本后端负责的是
+  "一个 block = 一个向量核"这条口径；块数超过核数只是多跑几波，`AscendProgram.warn_grid()` 提示一次。
+  A2 的 1 AIC : 2 AIV 意味着上界是**向量核数**（910B = 48），不是 AI 核数
+- 还没做：**双缓冲**（两块 UB 交替，让 MTE2 与 V 重叠；现在每轮是 in→sync→calc→sync→out 的串行）
+- 还没做：`vcmp*/vsel/vcvt` 与 `vexp/vln`（fp16-only），CAST/WHERE/归约仍走逐 lane body
 
 ### P3 reduce / 归约 / 其余 dtype
 - `vcmax/vcadd/vcgmax` 做 UB 内归约 + `atomic` GM 归约
