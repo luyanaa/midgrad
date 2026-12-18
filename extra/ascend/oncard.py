@@ -275,7 +275,11 @@ def bare(only:list[str]|None=None) -> int:
         want = x * np.float32(BARE_CHECK[name])
         err = float(np.max(np.abs(out - want)))
         if not np.allclose(out, want, rtol=1e-3, atol=1e-3):
-          print(f"  {name:9s} WRONG      max_abs_err={err:.3g} got={out[:4].tolist()} want={want[:4].tolist()}")
+          b = np.flatnonzero(~np.isclose(out, want, rtol=1e-3, atol=1e-3))
+          print(f"  {name:9s} WRONG      max_abs_err={err:.3g}, {b.size}/{out.size} elements off, "
+                f"first {b[:6].tolist()} last {b[-3:].tolist()}")
+          print(f"              got  {out[b[:6]].tolist()}")
+          print(f"              want {want[b[:6]].tolist()}")
           bad += 1; continue
         note = f", max_abs_err={err:.3g}"
       print(f"  {name:9s} OK         {why}{note}")
