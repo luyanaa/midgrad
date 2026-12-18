@@ -137,6 +137,38 @@ class CCERenderer(CStyleLanguage):
   def _lane_count(self, uops:list[UOp]) -> int:
     return prod([int(u.src[0].vmax) for u in uops if u.op is Ops.SPECIAL and u.arg[0] == "l"]) or 1
 
+  def _grid_count(self, uops:list[UOp]) -> int | None:
+    """How many blocks the launch has, or None when the extent is not a constant."""
+    n = 1
+    for u in uops:
+      if u.op is Ops.SPECIAL and u.arg[0] == "g":
+        if (vmax:=u.src[0].vmax) is None: return None
+        try: n *= int(vmax)
+        except (TypeError, ValueError): return None
+    return n
+
+  def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str) -> tuple[list[str], list[str]]:
+    """(guard, body) for the per-lane path, plus the serialization it needs.
+
+    This path DMA's the *whole* buffer into UB and writes the *whole* buffer back (see the note where
+    the prologue is built). That is only sound on one core: with two blocks both write the same GM
+    range and the loser's untouched half ends up in the output. Measured on a 310B1: a 2-block copy
+    kernel came back all zeros even after the pipe was fixed, and the renderer only computed one
+    block's slice into UB.
+
+    So for a multi-block launch one core runs everything and the others exit before the first DMA.
+    Serial, and only used where the vector path can't express the index map -- but correct. The guard
+    has to sit above the prologue, hence the split return.
+    """
+    lanes = self._lane_count(uops)
+    if (nblk:=self._grid_count(uops)) in (None, 1):
+      return [], ["  " + x if x else x for x in [f"for (int lid = 0; lid < {lanes}; ++lid) {{", *kernel, "}"]]
+    inner = [x.replace(blkidx, "gb") for x in kernel]
+    return [f"  if ({blkidx} != 0) return;  // one DMA covers the whole buffer: a 2nd block would race"], \
+           [f"  for (int gb = 0; gb < {nblk}; ++gb) {{",
+            f"    for (int lid = 0; lid < {lanes}; ++lid) {{",
+            *("      " + x for x in inner), "    }", "  }"]
+
   def _tile_split(self, plan:"cce_vec.VecPlan", nbufs:int, banks:int=1) -> tuple[int, int]:
     """(elements per chunk, chunk count) for one block, so the working set fits UB.
 
@@ -225,9 +257,9 @@ class CCERenderer(CStyleLanguage):
                   for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
       epilogue = [dma_copy("ubuf_to_gm", f"g{i}", ubname_i[i], u.max_numel() * u.dtype.itemsize, blk)
                   for i,(_,(u,m)) in enumerate(bufs) if m and u.addrspace != AddrSpace.ALU]
-      body = [f"  for (int lid = 0; lid < {self._lane_count(uops)}; ++lid) {{", *("  " + x for x in kernel), "  }"]
+      guard, body = self._per_lane_body(kernel, uops, "(int)get_block_idx()")
       text = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
-              *("  " + x for x in prologue), *("  " + x for x in sync_in), "", *body, "",
+              *guard, *("  " + x for x in prologue), *("  " + x for x in sync_in), "", *body, "",
               *("  " + x for x in sync_out), *("  " + x for x in epilogue), "}"]
       return "\n".join((prefix or []) + text)
 
@@ -489,9 +521,9 @@ class CCEAscendCRenderer(CCERenderer):
 
     pre = ["  TPipe pipe;", *tbuls, *decls]
     if not tile:
-      body = [f"  for (int lid = 0; lid < {self._lane_count(uops)}; ++lid) {{", *("  " + x for x in kernel), "  }"]
+      guard, body = self._per_lane_body(kernel, uops, "(int)GetBlockIdx()")
       text = ['#include "kernel_operator.h"', "using namespace AscendC;", "", *defines, "",
-              f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{", *pre, "",
+              f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{", *guard, *pre, "",
               *copies_in, "  SetFlag<HardEvent::MTE2_V>(EVENT_ID0);", "  WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);", "",
               *body, "", "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);", "  WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
               *copies_out, "}"]

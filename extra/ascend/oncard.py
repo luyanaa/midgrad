@@ -60,16 +60,16 @@ def child(name: str) -> int:
   dev = None
   with Context(DEV="ASCEND"):
     dev = Device["ASCEND"]
+    if name.startswith("tile") and dev.arch_info.tier == "micro":
+      # the micro tier emits one call per statement over the whole chunk, so there is no chunk loop to
+      # force with A_UB_SIZE -- the knob would only make the UB assert fire. Say so instead of failing.
+      print(f"CASE {name} SKIP the micro tier does not tile yet (one call per statement, no chunk loop)")
+      return 0
     if getattr(dev, "mock", False):
       # --mock still builds and compiles every case: it checks the harness, not the hardware
       try: run_case(name, np, Tensor, dtypes)[0].realize()
       except Exception as e: print(f"CASE {name} FAIL {type(e).__name__}: {str(e).splitlines()[0][:200]}"); return 1
       print(f"CASE {name} SKIP mock: {len(dev.launches)} kernels compiled, nothing executed")
-      return 0
-    if name.startswith("tile") and dev.arch_info.tier == "micro":
-      # the micro tier emits one call per statement over the whole chunk, so there is no chunk loop to
-      # force with A_UB_SIZE -- the knob would only make the UB assert fire. Say so instead of failing.
-      print(f"CASE {name} SKIP the micro tier does not tile yet (one call per statement, no chunk loop)")
       return 0
     try:
       out, want = run_case(name, np, Tensor, dtypes)
