@@ -646,9 +646,9 @@ def sweep() -> int:
     from tinygrad.runtime.support import cce_arch
     cores = dev.arch_info.max_blocks or 1
     print(f"{dev.arch_info.name}: {cores} vector core(s), UB {dev.arch_info.ub_size}B, {dev.arch_info.coupling}")
-    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'host':>9} {'dev':>9} {'copy':>9} {'GB/s':>8} {'us/lch':>7}  (x*3.0, fp32)")
-    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'ms':>9} {'ms':>9} {'':>8} {'':>7}  tb = tinygrad's grid (one block per 128 elements),")
-    print(f"{'':>10} {'':>6} {'':>7} {'queue':>9} {'drain':>9} {'D2H':>9} {'dev':>8} {'':>7}  blocks = what one launch carries. A_GRID=0 for the old grid.")
+    print(f"{'N':>10} {'tb':>6} {'blocks':>7} {'host':>9} {'lch':>9} {'copy':>9} {'GB/s':>8}  (x*3.0, fp32)")
+    print(f"{'':>10} {'tb':>6} {'blocks':>7} {'ms':>9} {'us':>9} {'ms':>9} {'':>8}  tb = tinygrad's grid (one block per 128 elements),")
+    print(f"{'':>10} {'':>6} {'':>7} {'realize':>9} {'launch':>9} {'D2H':>9} {'kernel':>8}  blocks = what one launch carries; lch = us per launch.")
     # one child per size: a wrong pipe sync hangs the core, and a hang must cost one line, not the table
     for n in (256, 1024, 4096, 8192, 65536, 262144, 1 << 20, 1 << 22):
       try:
@@ -664,14 +664,32 @@ def sweep() -> int:
       print(line)
   return 0
 
-def sweep1(n:int) -> int:
-  """One size, in its own process, one line out: `SWEEP n tb blocks host dev copy GB/s us/lch`.
+def record_calls(fn) -> list[tuple]:
+  """The (program, args, grid) calls tinygrad issues for one `fn()`, in order.
 
-  The three times are the point. `(x*3.0).numpy()` mixes tinygrad's own dispatch, the launches and the
-  device-to-host copy into one number, and the copy grows with N -- so a bigger kernel could not be told
-  apart from a bigger copy, and the 4M row looked the same before and after coalescing for that reason.
-  Queueing without waiting splits them: `host` is the time to hand ten calls to the stream, `dev` is the
-  time for that queue to drain, `copy` is one result coming back.
+  Replaying them through `AscendProgram.__call__` keeps `pack_params` and `rtKernelLaunch` in the loop --
+  the host work a launch really needs -- while dropping the scheduler, the allocator and the graph walk.
+  Without that split, tinygrad's dispatch and the launches are the same number, and on an ARM board the
+  dispatch is milliseconds: it hid a 32x drop in launches behind an unchanged wall time.
+  """
+  from tinygrad.runtime import ops_ascend as ops
+  calls:list[tuple] = []
+  orig = ops.AscendProgram.__call__
+  def rec(self, *args, **kw):
+    calls.append((self, args, kw.get("global_size", (1, 1, 1))))
+    return orig(self, *args, **kw)
+  ops.AscendProgram.__call__ = rec  # type: ignore[method-assign]
+  try: fn()
+  finally: ops.AscendProgram.__call__ = orig  # type: ignore[method-assign]
+  return calls
+
+def sweep1(n:int) -> int:
+  """One size, in its own process, one line out: `SWEEP n tb blocks host lch copy GB/s`.
+
+  The three times are the point, and `dev` is gone: tinygrad synchronizes inside `realize()`, so timing
+  the drain afterwards measured nothing (5us at every size). What is measured instead is one realize's
+  own launch list, replayed -- that is the per-launch cost with the scheduler taken out -- plus the
+  device-to-host copy of the result, which is what a `.numpy()` actually costs on this board.
   """
   import numpy as np
   from tinygrad import Tensor, Device
@@ -680,18 +698,28 @@ def sweep1(n:int) -> int:
     dev = Device["ASCEND"]
     if getattr(dev, "mock", False): print("sweep needs a card: A_MOCK is set"); return 1
     x = Tensor((np.linspace(-1, 1, n)).astype(np.float32))
-    out = (x * 3.0).realize(); dev.synchronize()          # warm; keep one realized output to copy back
+    out = (x * 3.0).realize(); dev.synchronize()            # warm; keep one realized output to copy back
+    calls = record_calls(lambda: (x * 3.0).realize())       # what one realize really issues
+    dev.synchronize()
     dev.launches.clear()
     t0 = time.perf_counter()
-    for _ in range(10): out = (x * 3.0).realize()          # queue only: nothing here waits for the card
+    for _ in range(10): out = (x * 3.0).realize()           # a full realize: dispatch + launches
     host = (time.perf_counter() - t0) / 10 * 1e3
-    t0 = time.perf_counter(); dev.synchronize()            # then wait for all ten to actually run
-    dev_ms = (time.perf_counter() - t0) / 10 * 1e3
     blocks = dev.launches[-1][1] if dev.launches else 0
     t0 = time.perf_counter(); out.numpy(); copy = (time.perf_counter() - t0) * 1e3
-  gbs = (n * 4 * 2) / (dev_ms * 1e6) if dev_ms else 0.0    # one read + one write per element
-  per = dev_ms * 1e3 / max(blocks, 1)                       # what one launch costs, device side
-  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {dev_ms:>9.3f} {copy:>9.3f} {gbs:>8.2f} {per:>7.2f}")
+    # the same launches with no tinygrad in front of them. Burst-wise: a stream has a bounded queue depth,
+    # so the pile has to drain, and each burst is synced before the next.
+    keep, bursts = calls[:128], 8
+    lch = 0.0
+    if keep:
+      t0 = time.perf_counter()
+      for _ in range(bursts):
+        for prog, args, gs in keep: prog(*args, global_size=gs)
+        dev.synchronize()
+      lch = (time.perf_counter() - t0) / (bursts * len(keep)) * 1e6
+  dev_ms = lch * len(calls) / 1e3                            # what the launches of one realize cost
+  gbs = (n * 4 * 2) / (dev_ms * 1e6) if dev_ms else 0.0      # one read + one write per element
+  print(f"SWEEP {n:>10} {-(-n // 128):>6} {blocks:>7} {host:>9.3f} {lch:>9.2f} {copy:>9.3f} {gbs:>8.2f}")
   return 0
 
 def whoami() -> int:

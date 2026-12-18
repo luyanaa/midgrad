@@ -643,33 +643,32 @@ def probe_p11() -> None:
     got = [int(x) for x in out.split("BLOCKS")[-1].split()] if "BLOCKS" in out else []
     return got, out
 
-  # tinygrad's own grid: one block per 128 elements. A_UNROLL=0 keeps the launch equal to it; by default
-  # the emitter unrolls, so the launch is smaller by design (checked below)
+  # tinygrad's own grid: one block per 128 elements. These run on a classic (non-micro) arch, where the
+  # launch is the grid; the micro tier coalesces instead, which is checked separately on dav-m300
   for n, want in ((1024, 8), (8192, 64), (1 << 20, 8192)):
-    got, out = blocks_for(n, A_UNROLL="0")
+    got, out = blocks_for(n)
     record(f"N={n} gives {want} blocks", got and set(got) == {want}, f"{got} (one block = 128 elements)")
   # a 48-core part: 8 blocks is 16% occupancy, 8192 blocks is 170 waves of 512B tiles
   record("the grid under-fills a 48-core part on a small tensor", 8 <= cap // 4, f"8 of {cap} cores")
-  _, out = blocks_for(1024, A_UNROLL="0")
+  _, out = blocks_for(1024)
   record("under-fill is reported", "occupancy" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
-  _, out = blocks_for(1 << 20, A_UNROLL="0")
+  _, out = blocks_for(1 << 20)
   record("over-subscription is reported", "in waves" in out, [l for l in out.splitlines() if "ASCEND:" in l][:1])
 
   # the clamp: a launch carries at most one block per vector core, and the kernel walks the rest of the
-  # grid itself. Without that, 8192 blocks is 170 waves of 512B on a 48-core part, and 8 blocks is 8
-  # waves on a single-core part -- the per-launch cost is the whole story there (13ms for 1024 elements).
+  # grid itself. Note the motivation is *not* per-launch cost any more -- `sweep` showed the device side is
+  # 0.2ms for 4M elements while tinygrad's own dispatch is 2.6ms per realize (REPORT1.md, P2 复核).
   got, _ = blocks_for(1 << 20, A_GRID="0")
   record("A_GRID=0 clamps a big grid to the vector cores", got and max(got) <= cap, f"{got} for {cap} cores")
   got, _ = blocks_for(1024, arch="dav-m300", A_GRID="0")
   record("A_GRID=0 on a single-core part is one block", got and set(got) == {1}, f"{got} on dav-m300")
   got, _ = blocks_for(1024, A_GRID="3")
   record("A_GRID=n pins the block count", got and set(got) == {3}, f"{got} with A_GRID=3")
-  got, _ = blocks_for(1 << 20, A_UNROLL="1")
-  record("unrolling divides the launch, not the work", got and max(got) < 8192, f"{got} for 8192 blocks of work")
-  got, _ = blocks_for(1 << 20)
-  record("...and off by default it does not", got and set(got) == {8192}, f"{got} slices")
-  got, _ = blocks_for(1024, A_UNROLL="0")
-  record("A_UNROLL=0 keeps the launch equal to the grid", got and set(got) == {8}, f"{got} slices")
+  got, _ = blocks_for(1 << 20, arch="dav-m300")
+  record("a realize is a launch per coalesced group, not one per block", got and max(got) == 256,
+         f"{got} for 8192 tinygrad blocks (32 per launch, the repeats cap)")
+  got, _ = blocks_for(1024, arch="dav-m300", A_COALESCE="0")
+  record("A_COALESCE=0 on the micro tier is one launch per block", got and set(got) == {8}, f"{got} blocks")
 
   # the other half of the clamp: the kernel has to walk the grid it is given, and a one-block kernel must
   # not grow a loop it does not need
@@ -693,17 +692,17 @@ def probe_p11() -> None:
   one = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_COALESCE="0")) if "MulsImpl" in x]
   record("A_COALESCE=0 goes back to one tinygrad block per launch",
          bool(one) and "__b" not in one[0] and "vmask, 4, urp" in one[0], "128 elements, 4 repeats")
+  # unrolling is gone: three variants of the multi-slice body failed on a 310B1 (two of them with the
+  # *same* machine code and different wrong answers -- `bare unroll_mul_blocks` / `unroll_mul_guard`), while
+  # the coalesced single pass is exact. So A_UNROLL is not a knob any more, and the renderer cannot slice.
   un = [x for x in p9_kernels(p7_source("dav-m300", "mul", A_UNROLL="1", A_COALESCE="0")) if "MulsImpl" in x]
   un = un[0] if un else ""
-  record("A_UNROLL=1 writes the slices out", bool(un) and un.count("MulsImpl") == 8 and "__b1" in un,
-         f"{un.count('MulsImpl')} slices, launch suffix {'__b1' if '__b1' in un else '-'}")
-  record("and every slice carries the four flag pairs",
-         all(f"{a}({b}" in un for a in ("set_flag", "wait_flag") for b in
-             ("PIPE_V, PIPE_MTE2, EVENT_ID0", "PIPE_MTE2, PIPE_V, EVENT_ID1",
-              "PIPE_V, PIPE_MTE3, EVENT_ID2", "PIPE_MTE3, PIPE_V, EVENT_ID3")),
-         "V/MTE2 around ub-in, V/MTE3 around ub-out")
-  record("the emitted body is what the card said is wrong, so it stays off",
-         bool(un) and os.environ.get("A_UNROLL", "0") == "0", "see REPORT1.md: bare emitted / emitted_const")
+  record("A_UNROLL is not a knob any more: one slice per launch", bool(un) and un.count("MulsImpl") == 1
+         and "__b" not in un, f"{un.count('MulsImpl')} slices, suffix {'__b' if '__b' in un else '-'}")
+  record("and the renderer has no slicing left", "_unroll" not in p7_source("dav-m300", "mul", A_UNROLL="1"),
+         "a dead emitter path is worse than none: see ARCHS.md")
+  got, _ = blocks_for(1024, A_UNROLL="8")
+  record("A_UNROLL=8 changes nothing on 1024 elements", got and set(got) <= set(range(1, 9)), f"{got} blocks")
 
 def probe_p12() -> None:
   print("\nP12 -- the on-card harness itself (it must be right before it is trusted)")

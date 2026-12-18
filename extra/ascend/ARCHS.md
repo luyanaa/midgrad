@@ -310,3 +310,24 @@ permute max_abs_err=0 6.6 ms     int32 max_abs_err=0 6.2 ms
 
 方法上值得记一笔：`unroll_mul_blocks` 与 `unroll_mul_guard` 的 ELF 长度都是 35464 字节但 sha 不同 ——
 长度相同并不等于代码相同，要看 `.text` 反汇编；而 sha 不同也不等于代码不同（`.symtab`/`.comment` 也在内）。
+
+### 结论：一个 block 只能跑一片，`unroll` 整条路径删掉
+
+上一节把"守卫"和"重复声明"排除之后，卡上给了最后一组数（`bare unroll_mul_blocks` / `unroll_mul_guard`）：
+
+```
+unroll_mul_blocks WRONG  max_abs_err=0.751, 448/1024 off, first [0,1,2,3,4,5]
+unroll_mul_guard  WRONG  max_abs_err=0.751, 384/1024 off, first [256,257,258,...]
+```
+
+两份**同一份机器码**（`.text` 逐条相同，见上一节），错法却不一样 —— 错的位置集合和个数都不同。
+这不是"发射器写错了"，是**竞态**：一个 block 里让同一条向量流水先后碰同一对 UB，靠 flag 配对
+在这颗核上是不可靠的。再叠加旧事实（标量循环里的 DMA + 向量 intrinsic 不迭代：`loop_addr` / `grid_mul`），
+规则可以写成一句：
+
+> **dav-m300 上一个 launch 的一个 block 只跑一片；片数只能靠 coalescing 变大（一次 DMA + 一条向量调用），
+> 不能靠"多片/循环/ping-pong"。**
+
+于是 `_unroll` 连同 `A_UNROLL` 一起删掉（`unroll_mul_sync` 那个 8 片精确的例子保留为反例：
+它是 blockDim=1 且地址里没有 `get_block_idx()`，说明"多片"不是完全不可能，只是不可靠到不能当基础）。
+`decls=False` 那个只为多片存在的参数也一起去掉。
