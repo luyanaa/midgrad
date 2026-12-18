@@ -1,5 +1,5 @@
 from __future__ import annotations
-import configparser, functools, pathlib
+import configparser, dataclasses, functools, pathlib
 from dataclasses import dataclass
 from tinygrad.helpers import getenv
 
@@ -274,6 +274,10 @@ class CCEArch:
   @property
   def ub_bytes(self) -> int|None: return self.ub_size
 
+def _ub_override(p:CCEArch) -> CCEArch:
+  size = getenv("A_UB_SIZE", 0)
+  return dataclasses.replace(p, ub_size=int(size)) if size else p
+
 def platform_dir() -> pathlib.Path|None:
   from tinygrad.renderer.cce import find_ccec
   d = pathlib.Path(find_ccec()).parents[3] / "compiler/data/platform_config"
@@ -344,18 +348,22 @@ def archs() -> dict[str, CCEArch]:
   return out
 
 def arch(name: str|None = None) -> CCEArch:
-  """Resolve a dav arch, a SoC name, or a bare split arch (which resolves to its AIV core)."""
+  """Resolve a dav arch, a SoC name, or a bare split arch (which resolves to its AIV core).
+
+  A_UB_SIZE overrides the UB size for every arch, which is how the tiling is exercised on a machine
+  whose arch does have a platform ini (a 2KB UB turns any real kernel into several chunks).
+  """
   name = name or DEFAULT_ARCH
-  if (hit := archs().get(name)) is not None: return hit
+  if (hit := archs().get(name)) is not None: return _ub_override(hit)
   if (hit := archs().get(f"{name}-vec")) is not None: return hit
   if name in NO_DMA:  # a cube core we probed: known, but it can not run AIV code (require_vectors says why)
-    return CCEArch(name=name, soc=None, source="builtin", generation=_generation(name),
+    return _ub_override(CCEArch(name=name, soc=None, source="builtin", generation=_generation(name),
                    family="split" if name.endswith(("-vec", "-cube")) else "fused", cube=True, vector=False, ub_size=None,
-                   ub_block=32, ub_burst=32, vec_calc=128, cores=None, vector_cores=None, l1_size=None, l0c_size=None, smask=0)
+                   ub_block=32, ub_burst=32, vec_calc=128, cores=None, vector_cores=None, l1_size=None, l0c_size=None, smask=0))
   if name in ISA:  # known to ccec but not to the platform tables
-    return CCEArch(name=name, soc=None, source="builtin", generation=_generation(name), family="split" if name.endswith("-vec") else "fused",
+    return _ub_override(CCEArch(name=name, soc=None, source="builtin", generation=_generation(name), family="split" if name.endswith("-vec") else "fused",
                    cube=name.endswith("-cube"), vector=not name.endswith("-cube"), ub_size=None, ub_block=32, ub_burst=32,
-                   vec_calc=128, cores=None, vector_cores=None, l1_size=None, l0c_size=None, smask=0)
+                   vec_calc=128, cores=None, vector_cores=None, l1_size=None, l0c_size=None, smask=0))
   raise ArchNotSupported(f"CCE: unknown dav arch {name!r}. Known classic archs: {', '.join(sorted(CLASSIC_ARCHS))}")
 
 def summary() -> str:
