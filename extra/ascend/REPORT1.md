@@ -458,10 +458,23 @@ else: t.grad.assign(t.grad + g.to(t.grad.device))   # 这是内核
 换成它之后 CPU 上 0.7ms/步、五个量全部精确（~1e-9）。这是使用约定，不是这颗卡的毛病 ——
 但它会安静地把梯度乘以步数，所以写在这儿。
 
+### 收尾数字（全绿）
+
+```
+sum_all OK   mean_all OK   matmul OK   bias OK   relu OK   mse OK
+mlp      cold 1061 ms (lowering), warm 34 ms per step
+mlp jit  capture 144 ms, replay 3 ms per step
+  jit loss/w1/b1/w2/b2 全部 OK（~1e-9）
+device   8 kernels replayed: 0.8 ms
+0 wrong
+```
+
+即：**一个能训练的 MLP，每步 3ms，其中卡上 0.8ms**。这就是第一期"能算对 + 能跑"的收尾。
+
 ### 第二期按这个排序
 
 | 顺序 | 做什么 | 依据 |
 |---|---|---|
-| 1 | 稳态用 `TinyJit`（x86 上 20ms → 1ms），并把卡上的 capture/replay 数字量出来 | 34ms 里 33ms 是 host 重新走图；后端自己只占 1ms |
-| 2 | Cube（`mad` / `copy_matrix_cc_to_ubuf`）接 `Ops.WMMA` | 设备侧 0.8ms 里 matmul 走的是标量路径；真要跑大模型，这是唯一的路 |
+| 1 | ~~稳态用 `TinyJit`~~ **已完成**：卡上 34ms → 3ms，数值不变 | 34ms 里 33ms 是 host 重新走图 |
+| 2 | **Cube**（`mad` / `load_cbuf_to_ca|cb` / `copy_matrix_cc_to_ubuf`）接 `Ops.WMMA` | 现在每步 3ms 里 0.8ms 是卡：8 个内核里有 6 个是 `r_*`，单核标量路径，每个约 100µs（已是 launch 地板）。真模型要靠 Cube |
 | 3 | lowering 1040ms 能不能靠缓存摊掉 | 每个新图一次；多内核模型会放大到分钟级 |
