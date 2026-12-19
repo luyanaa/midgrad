@@ -1294,7 +1294,7 @@ def _k_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
   return ", ".join(n for n, c in cands.items() if np.allclose(c, O, atol=1e-2)) or \
          "none of the obvious k-tiling mistakes fits"
 
-def _pack_rung(name: str, m: int = 64, k: int = 64) -> int:
+def _pack_rung(name: str, m: int = 64, k: int = 64, xfail: str | None = None) -> int:
   """Just the rearrangement, no cube: is the fractal packing on the device the same as numpy's?
 
   cube_mm packs A with reshape+permute+contiguous and unpacks the result the same way. If the device copy does
@@ -1310,9 +1310,14 @@ def _pack_rung(name: str, m: int = 64, k: int = 64) -> int:
   got = _pack_a(Tensor(pat, device="ASCEND"), m // 16, k // 16).numpy()
   back = _unpack_c(Tensor(got, device="ASCEND").reshape(m // 16, k // 16, 16, 16), m // 16, k // 16, m, k).numpy()
   pack_ok, back_ok = bool(np.array_equal(got, want)), bool(np.array_equal(back, pat))
-  print(f"CUBE {name}|{'OK' if pack_ok and back_ok else 'WRONG'}|pack {'matches' if pack_ok else 'differs'}, "
-        f"round trip {'matches' if back_ok else 'differs'} ({m}x{k})")
-  return 0 if pack_ok and back_ok else 1
+  ok = pack_ok and back_ok
+  detail = f"pack {'matches' if pack_ok else 'differs'}, round trip {'matches' if back_ok else 'differs'} ({m}x{k})"
+  if xfail is not None:
+    print(f"CUBE {name}|{'XPASS' if ok else 'XFAIL'}|{xfail}; "
+          f"{detail}, {'so this is fixed and the note is stale' if ok else 'still broken, as documented'}")
+    return 0 if not ok else 1
+  print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|{detail}")
+  return 0 if ok else 1
 
 def cube_rung(name:str) -> int:
   """One rung, in its own process. Prints a single CUBE line the parent parses."""
@@ -1325,7 +1330,7 @@ def cube_rung(name:str) -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
-  if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk)
+  if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
     return _tensor_rung(name, *(ten if isinstance(ten, tuple) else ()))
   gen = spec.get("gen") or {}
