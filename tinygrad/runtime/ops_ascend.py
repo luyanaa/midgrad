@@ -160,9 +160,13 @@ class AscendProgram(Program['AscendDevice']):
     # `__s<bytes>` asks the runtime for a scratch pointer of that size, appended after the kernel's own
     # arguments. Same side channel, same reason: the renderer knows how much scratch a kernel needs and
     # tinygrad only packs the buffers it knows about, so the number travels in the symbol.
-    # the symbol itself stays as the ELF spells it (rtFunctionRegister looks it up there); only the size is read
-    hit = re.search(re.escape(obj.name.encode()) + rb"__s(\d+)\x00", obj.lib)
-    self.scratch = int(hit.group(1)) if hit else 0
+    # the symbol itself stays as the ELF spells it (rtFunctionRegister looks it up there); only the size is read.
+    # two spellings, because a kernel that names itself (a hand-written one, extra/ascend/cube_graph.py) puts
+    # the suffix in the name it hands tinygrad, so `name + "__s"` would ask for `...__s1024__s1024`
+    if (m := re.search(r"__s(\d+)$", obj.name)) is not None: self.scratch = int(m.group(1))
+    else:
+      hit = re.search(re.escape(obj.name.encode()) + rb"__s(\d+)\x00", obj.lib)
+      self.scratch = int(hit.group(1)) if hit else 0
     self.stub = dev.register_kernel(self.symbol, obj.lib)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
