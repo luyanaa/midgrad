@@ -1258,11 +1258,10 @@ CUBE_RUNGS = {
   # 64x64 is the size that caught the split-grid bug in the per-lane path: 32x32 is one grid axis, 64x64 is
   # 2x4, and substituting one loop counter for both axes walked only the diagonal
   "pack_64":   (None,           dict(pack=(64, 64))),
-  # the cube kernel for this shape is exact (emit_wide), but packing B (16x48 -> 3x2 fractals) makes the
-  # heuristic split three local axes, and this emitter carries one ("cannot limit dim dims=(8, 3, 4),
-  # max_sizes=(32, 1, 1)"). Recorded, not hidden: it is the rearrangement, not the matmul.
-  "tensor_wd": (None,           dict(tensor=(16, 48, 32),
-                                   xfail="a three-axis local split cannot be rendered; the cube kernel is exact")),
+  # this shape used to need a device permute for its 3x2 fractals, which this emitter cannot render (three local
+  # axes). The kernel packs its own operands now, so the shape works end to end -- the emitter limit is still
+  # there for a standalone permute of this size, it just is not on the matmul's path any more.
+  "tensor_wd": (None,           dict(tensor=(16, 48, 32))),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 NUMPY_OF = {"float16": "float16", "int8": "int8", "float32": "float32", "int32": "int32"}

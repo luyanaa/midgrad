@@ -514,8 +514,8 @@ grid 大于一次 launch 的块数，且形状要能触发 grid 拆轴。
 
 | 限制 | 现象 | 现状 |
 |---|---|---|
-| 逐 lane 路径只认一个 local 轴 | `local_max=(LANES,1,1)`；把三条轴放宽会同时弄坏 32×32 的 pack 和 `permute` 向量例 | 保持 `(LANES,1,1)`，`tensor_wd`（16×48 打包需要 3 轴）标 XFAIL |
-| 三轴 local 的形状无法渲染 | `cannot limit dim dims=(8, 3, 4), max_sizes=(32, 1, 1)` | 同上；**cube 内核本身是精确的**（`emit_wide`） |
+| 逐 lane 路径只认一个 local 轴 | `local_max=(LANES,1,1)`；把三条轴放宽会同时弄坏 32×32 的 pack 和 `permute` 向量例 | 保持 `(LANES,1,1)` |
+| 三轴 local 的形状无法渲染 | `cannot limit dim dims=(8, 3, 4), max_sizes=(32, 1, 1)`，例如 16×48 的 standalone permute | **不再挡 matmul**：内核自己用 2D DMA 打包，`tensor_wd`（16×48×32）现在精确 |
 
 ### 透明化走到哪一步：内核自己打包，输出还是 fractal-major
 
