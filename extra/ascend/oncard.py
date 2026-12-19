@@ -1302,6 +1302,9 @@ def cube_rung(name:str) -> int:
       fit = f"; accumulations seen: {float(np.median(seen[sel] / base[sel])):.2f} per element (asked {times})"
     elif not ok and spec.get("mn") is not None:
       fit = f"; output fit: {_mn_fit(a, b, out, M, N)}"
+      # the guesswork above is cheap, the answer is not: keep both matrices so the mapping can be read off
+      np.save(f"/tmp/ascend_mn_{name}_got.npy", out.astype(np.float32).reshape(M, N))
+      np.save(f"/tmp/ascend_mn_{name}_want.npy", expect.astype(np.float32).reshape(M, N))
     elif not ok and (m := spec.get("mat")) is not None:
       fit = f"; k fit: {_k_fit(a, b, out)}" if m.startswith("k32") else f"; layout fit: {_layout_fit(a, b, out)}"
     if ok:
