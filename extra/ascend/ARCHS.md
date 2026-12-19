@@ -557,9 +557,15 @@ fixpipe:  L0C -> gs[fractal]        每个 16x16 落成一个连续 1KB 块（sc
 m*n 元素的 scratch。`extra/ascend/cube_tensor.cube_mm` 已经切到这个形态：launch 之后**没有任何重排**，
 `tensor`（16³）与 `tensor_64`（64×64×64）仍精确。
 
-**renderer 换核还差的一件事**：tinygrad 按它知道的 buffer 打包 launch 参数，第 4 个 scratch 指针它不会给。
-可行的接法已经有先例——现在就是靠符号名里的 `__b<blocks>` 把"一次 launch 装几个 block"从渲染器传给运行时；
-同样可以在符号名里带 `__s<bytes>`，由 `AscendProgram.__call__` 在参数尾巴上追加设备侧 scratch 地址。
+**scratch 已经通了**：符号名里带 `__s<bytes>`，`AscendProgram` 解析出字节数并在参数尾巴追加一个设备侧
+scratch 地址（`AscendDevice.scratch(size)` 按大小缓存、进程内不释放——因为要 scratch 的内核本身也被缓存了）。
+这正是 `__b<blocks>` 那条边的同一个用法。`cube_mm` 已经改走它，`tensor` / `tensor_wd` / `tensor_64` 全绿，
+所以"内核要 scratch"这件事不再是 renderer 换核的障碍。
+
+**renderer 换核还差的最后一件**：认出"这个 kernel 就是 `c[i,j] = sum_k a[i,k]*b[k,j]`"并拿到 `(m,n,k)`。
+`render_kernel` 手上只有线性化后的 uops 和 buffer 列表，形状信息在 `extra_matcher` 那一层（pre-linearization）
+还在，所以落点应该是 `extra_matcher` 里匹配 `(x*w).sum(-1)` 这个 `dot` 的规范形态（`OpMixin.dot` 就是那么写的），
+再让渲染器吐 cube 体。这一步没做：它是这期唯一剩下的部分，而且做错会静默换掉别的内核，必须一次做对。
 
 ### 透明化的落点：`a @ b` 现在会走到 cube（`A_CUBE_MM=1`）
 
