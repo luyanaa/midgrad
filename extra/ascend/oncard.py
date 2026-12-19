@@ -1360,7 +1360,10 @@ def _hook_rung(name: str) -> int:
     a = ((i * 3 + j) % 5).astype(dt)
     b = ((kk + ll * 2) % 7).astype(dt)
     want = a.astype(np.float32) @ b.astype(np.float32)
-    got = (Tensor(a, device="ASCEND") @ Tensor(b, device="ASCEND")).numpy()
+    from extra.ascend.cube_tensor import _cube_ok
+    ta, tb = Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")
+    print(f"# {m}x{n}x{k} {np.dtype(dt).name}: gate={_cube_ok(ta, tb)} hook={Tensor.matmul.__qualname__}")
+    got = (ta @ tb).numpy()
     mx = float(np.abs(got - want).max())
     ok = mx <= 1e-2
     bad += 0 if ok else 1
