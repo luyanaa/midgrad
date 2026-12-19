@@ -403,6 +403,31 @@ M / MTE1 / MTE2 各自排队，无 flag 时指令**可以任意顺序执行**。
 判据只看一条：`python extra/ascend/oncard.py --arch dav-m300 cube` 里 `mm_bt` 是否
 `max_abs_err=0`。
 
+### 一次 mad 的 K 到 1024（`dav-m300` 实测，生成器直出）
+
+`k32e`/`k32f` 当初只把 K 推到 32，是因为手写的那份就停在那里，不是因为卡到了上限。生成器接手后
+一路走上去，`emit_k32/64/128/256/512/1024` **全部 `max_abs_err=0`**：
+
+| K | `repeatTimes` | `srcStride` | L1 每份 | 结果 |
+|---|---|---|---|---|
+| 16 | 1 | 0 | 512B | OK |
+| 32 | 2 | 1 | 1KB | OK |
+| 64 | 4 | 1 | 2KB | OK |
+| 128 | 8 | 1 | 4KB | OK |
+| 256 | 16 | 1 | 8KB | OK |
+| 512 | 32 | 1 | 16KB | OK |
+| 1024 | 64 | 1 | 32KB | OK |
+
+两件事因此改写：
+
+1. **"累加不可达"不再挡路**。K 到 1024 一次 mad 就能装下（fp16 时 L0A/L0B 各 64KB，K=1024 只吃
+   32KB），所以大 K 的 matmul 不需要 L0C 累加这条路——那条路已经四组 flag 试死（见下）。
+2. **操作数契约要写清**：K>16 时 host 必须把 k 切片排成 `k/16` 个连续的 16×16 tile，因为 nd 排布
+   在这种位置上是交织的，cube 只认 fractal 顺序。`k32`（内核自己按 `srcStride` 取）只在 K=32 验过，
+   更大 K 走的是 `nk=` 堆叠输入。
+
+判据：`python extra/ascend/oncard.py --arch dav-m300 cube emit_k32 emit_k64 emit_k128 emit_k256 emit_k512 emit_k1024`。
+
 ### 为什么不走 `Ops.WMMA`
 
 tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
