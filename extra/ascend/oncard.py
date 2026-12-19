@@ -1041,15 +1041,19 @@ def _mn(sym: str, m: int, n: int, k: int, b_stacked: bool = False, a_stacked: bo
 # was asked for m or n > 16, came back as per-row constants -- not a layout error, the operand never arrived).
 # So M/N tiling is a loop of verified 16x16xK mads inside one kernel, each writing its own L0C fractal, and one
 # fixpipe copy per fractal with dstStride as the GM row pitch in 32B blocks.
-def _tiled(sym: str, mi: int, ni: int, k: int) -> str:
+def _tiled(sym: str, mi: int, ni: int, k: int, frac: bool = False) -> str:
   """mi x ni output fractals of 16x16, k in one mad each; A is mi*16 x k and B k x ni*16, both plain nd."""
   ab, bb = mi * 16 * k * 2, k * ni * 16 * 2
   fa, fb = mi * k // 16, ni * k // 16      # fractals per operand: one per (16 rows x 16 k)
   mads = "".join(f"  MmadParams mp{i}_{j}(16, 16, {k}, 0, false, true);\n"
                  f"  Mmad(l0c[{256 * (i * ni + j)}], l0a[{16 * k * i}], l0b[{16 * k * j}], mp{i}_{j});\n"
                  for i in range(mi) for j in range(ni))
-  outs = "".join(f"  DataCopy(gc[{i * 16 * ni * 16 + j * 16}], l0c[{256 * (i * ni + j)}], CO12Dst(16, {ni * 16}));\n"
-                 for i in range(mi) for j in range(ni))
+  # frac=False drops each fractal at row i*16, column j*16 of a ni*16-wide output (pitch in dstStride);
+  # frac=True just concatenates the fractals, 1KB each -- the layout the fixpipe is proven to write.
+  outs = ("".join(f"  DataCopy(gc[{256 * (i * ni + j)}], l0c[{256 * (i * ni + j)}], CO12DstBlk());\n"
+                  for i in range(mi) for j in range(ni)) if frac else
+          "".join(f"  DataCopy(gc[{i * 16 * ni * 16 + j * 16}], l0c[{256 * (i * ni + j)}], CO12Dst(16, {ni * 16}));\n"
+                  for i in range(mi) for j in range(ni)))
   return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {ab});
@@ -1178,6 +1182,11 @@ CUBE_RUNGS = {
   "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
   "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16), bstack=True)),
   "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16), bstack=True)),
+  # the same tiling with the output left in fractal order: no pitch, one proven 16x16 copy per fractal
+  "tile_n2f":  (_tiled("cube_mm2nf", 1, 2, 16, frac=True), dict(mn=(16, 32, 16), bstack=True, fracout=True)),
+  "tile_2x2f": (_tiled("cube_mm4f", 2, 2, 16, frac=True), dict(mn=(32, 32, 16), bstack=True, fracout=True)),
+  "tile_2x2k32f": (_tiled("cube_mm4kf", 2, 2, 32, frac=True),
+                   dict(mn=(32, 32, 32), bstack=True, fracout=True, kstack=True)),
   # the bisect: subscripts alone, then two mads, then two copies, each one variable away from a pass
   "bis_sub":   (_variant("cube_bis_sub", 1, 1, 16,
                          "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[0], l0a[0], l0b[0], mp);\n",
@@ -1299,8 +1308,19 @@ def cube_rung(name:str) -> int:
     i, j = np.indices((m_, k_)); kk, ll = np.indices((k_, n_))
     a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7
     expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout)
+    if spec.get("fracout"):
+      # fractal-major reference: [m fragment][n fragment][16][16], same values in a different order
+      expect = np.concatenate([expect[16 * i:16 * i + 16, 16 * j:16 * j + 16].reshape(-1)
+                               for i in range(m_ // 16) for j in range(n_ // 16)]).reshape(M, N)
     a, b = a.astype(din), b.astype(din)
-    if spec.get("bstack"):
+    if spec.get("kstack"):
+      # the fragment order LoadData walks with srcStride=1: for A one fragment per (m fragment, k slice),
+      # m slowest; for B one per (n fragment, k slice), n slowest. Same bytes, fractal order.
+      a = np.stack([a[16 * i:16 * i + 16, 16 * t:16 * t + 16] for i in range(m_ // 16)
+                    for t in range(k_ // 16)]).reshape(-1)
+      b = np.stack([b[16 * t:16 * t + 16, 16 * j:16 * j + 16] for j in range(n_ // 16)
+                    for t in range(k_ // 16)]).reshape(-1)
+    elif spec.get("bstack"):
       # a row of B is n halfs wide, so the next n fragment of one k row starts 32B later: not a 512B
       # fragment stride, and LoadData's srcStride only counts those. Hand over n-contiguous tiles instead:
       # same bytes, tile j of k rows first. The reference above already used the matrix form.
