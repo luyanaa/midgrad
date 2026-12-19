@@ -693,6 +693,10 @@ __aicore__ inline DataCopyCO12DstParams CO12DstBlk() {
 __aicore__ inline DataCopyCO12DstParams CO12Dst(int n, int pitch_elems) {
   return DataCopyCO12DstParams(n, 16, pitch_elems * 4 / 32, 0, QuantMode_t::NoQuant, 0, false, false);
 }
+// any dstStride, in 32B blocks: the unit itself is what these rungs are trying to pin down
+__aicore__ inline DataCopyCO12DstParams CO12DstRaw(int stride_blocks) {
+  return DataCopyCO12DstParams(16, 16, stride_blocks, 0, QuantMode_t::NoQuant, 0, false, false);
+}
 __aicore__ inline DataCopyCO12DstParams CO12DstNz() {
   return DataCopyCO12DstParams(16, 16, 16, 0, QuantMode_t::NoQuant, 0, false, true);
 }
@@ -1041,7 +1045,7 @@ def _mn(sym: str, m: int, n: int, k: int, b_stacked: bool = False, a_stacked: bo
 # was asked for m or n > 16, came back as per-row constants -- not a layout error, the operand never arrived).
 # So M/N tiling is a loop of verified 16x16xK mads inside one kernel, each writing its own L0C fractal, and one
 # fixpipe copy per fractal with dstStride as the GM row pitch in 32B blocks.
-def _tiled(sym: str, mi: int, ni: int, k: int, frac: bool = False) -> str:
+def _tiled(sym: str, mi: int, ni: int, k: int, frac: bool = False, pitch: int | None = None) -> str:
   """mi x ni output fractals of 16x16, k in one mad each; A is mi*16 x k and B k x ni*16, both plain nd."""
   ab, bb = mi * 16 * k * 2, k * ni * 16 * 2
   fa, fb = mi * k // 16, ni * k // 16      # fractals per operand: one per (16 rows x 16 k)
@@ -1050,9 +1054,10 @@ def _tiled(sym: str, mi: int, ni: int, k: int, frac: bool = False) -> str:
                  for i in range(mi) for j in range(ni))
   # frac=False drops each fractal at row i*16, column j*16 of a ni*16-wide output (pitch in dstStride);
   # frac=True just concatenates the fractals, 1KB each -- the layout the fixpipe is proven to write.
+  desc = f"CO12DstRaw({pitch})" if pitch is not None else f"CO12Dst(16, {ni * 16})"
   outs = ("".join(f"  DataCopy(gc[{256 * (i * ni + j)}], l0c[{256 * (i * ni + j)}], CO12DstBlk());\n"
                   for i in range(mi) for j in range(ni)) if frac else
-          "".join(f"  DataCopy(gc[{i * 16 * ni * 16 + j * 16}], l0c[{256 * (i * ni + j)}], CO12Dst(16, {ni * 16}));\n"
+          "".join(f"  DataCopy(gc[{i * 16 * ni * 16 + j * 16}], l0c[{256 * (i * ni + j)}], {desc});\n"
                   for i in range(mi) for j in range(ni)))
   return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{
   TPipe pipe;
@@ -1196,6 +1201,12 @@ CUBE_RUNGS = {
   "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
   "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16), bstack=True,
                                                     xfail="dstStride as GM pitch drops bursts; tile_n2f is the way")),
+  # what unit is dstStride in? The verified 16x16 output uses 2, which is 64B = 16 elements = 2 blocks -- all
+  # three readings agree there, and only a wider row tells them apart. Row-major output, one candidate each.
+  "rowst_blk": (_tiled("cube_rs4", 2, 2, 16, pitch=4),  dict(mn=(32, 32, 16), bstack=True)),
+  "rowst_8":   (_tiled("cube_rs8", 2, 2, 16, pitch=8),  dict(mn=(32, 32, 16), bstack=True)),
+  "rowst_elem": (_tiled("cube_rs32", 2, 2, 16, pitch=32), dict(mn=(32, 32, 16), bstack=True)),
+  "rowst_16":  (_tiled("cube_rs16", 2, 2, 16, pitch=16), dict(mn=(32, 32, 16), bstack=True)),
   "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16), bstack=True,
                                                     xfail="dstStride as GM pitch drops bursts; tile_2x2f is the way")),
   # the same tiling with the output left in fractal order: no pitch, one proven 16x16 copy per fractal
