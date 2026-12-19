@@ -4,7 +4,7 @@ import hashlib, functools, os, re, struct
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, HostAllocator, Program
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import getenv, prod, mv_address
-from tinygrad.renderer.cce import CCERenderer, CCEAscendCRenderer
+from tinygrad.renderer.cce import CCERenderer, CCEAscendCRenderer, cube_tile
 from tinygrad.runtime.support import cce_arch
 
 # Ascend (CANN) backend, phase 1.
@@ -265,7 +265,10 @@ class AscendDevice(Compiled):
     key = (name, hashlib.sha256(lib).hexdigest()[:16])
     if (stub:=self.binaries.get(key)) is not None: return stub
     buf = ctypes.create_string_buffer(lib, len(lib))
-    magic = binary_magic(self.arch_info)
+    # a cube matmul is AIC code and has to be registered as such: the default (AARF) sends it to the vector
+    # core, and the card answers with 507035 (vector core exception) and a buffer that was never written.
+    # The name says which it is -- the same name the renderer read the tile off.
+    magic = RT_DEV_BINARY_MAGIC_ELF if cube_tile(name) is not None else binary_magic(self.arch_info)
     if magic != RT_DEV_BINARY_MAGIC_ELF_AIVEC and "magic" not in self.warned:
       self.warned.add("magic")
       print(f"ASCEND: registering {name} with magic 0x{magic:08x} "
