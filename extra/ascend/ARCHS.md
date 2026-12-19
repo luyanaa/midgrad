@@ -529,10 +529,22 @@ grid 大于一次 launch 的块数，且形状要能触发 grid 拆轴。
 `extra/ascend/cube_tensor.cube_mm` 已经不再在 host 侧打包：它把 row-major 张量直接交给内核，只剩
 "fractal-major 结果 → 矩阵"这一处重排（在设备上做，走的就是刚修好的那条拷贝路径）。
 
-**还差最后一步才能做到 renderer 级替换**：出盘必须是 row-major 的行宽（n 元），而 fixpipe 目前只会按
-fractal 落盘；用 `dstStride` 当"目标行 pitch"去摆宽输出会**丢 burst**（`tile_n2`：512 字只写进 272~288）。
-下一步要定的是这个参数的语义（单位是 32B block 还是元素）或者改用 "L0C → 1KB scratch → 2D DMA 出盘" 的
-两段式。在这之前，`Ops.CALL` 这条路只能在 Tensor 层接，不能在 `render_kernel` 里整核替换。
+**还差最后一步才能做到 renderer 级替换**：出盘必须是 row-major 的行宽（n 元）。这个参数已经证伪了：
+
+| `dstStride` | 结果 |
+|---|---|
+| 4（32B block 读法） | 544/1024 字，第一个错元素 [358] |
+| 8 | 与 4 **逐字节相同** |
+| 16 | 同上 |
+| 32（元素读法） | 同上 |
+
+四条结果一模一样，说明 fixpipe **在建这个范围里根本不看 stride**，它把 16×16 fractal 当成一个连续的
+1KB 块写出去。已验证的 16×16 出盘里的那个 `2` 也不是 pitch（64B 行、本来就没得 stride）。
+
+所以宽输出的唯一出路是**两段式**：`L0C → 1KB GM scratch → 2D DMA 到真正的输出`（多一次 GM 往返，全在
+同一个 kernel 内，代价是输出 tile 的 1KB/fractal）。这需要给内核多传一个 scratch 指针——在 renderer 换核
+的方案里就是多一个 allocator 分配。在此之前，`Ops.CALL` 只能在 Tensor 层接（现在的 `cube_mm`），
+不能在 `render_kernel` 里整核替换。
 
 ### 为什么不走 `Ops.WMMA`
 

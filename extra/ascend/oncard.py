@@ -1201,12 +1201,19 @@ CUBE_RUNGS = {
   "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
   "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16), bstack=True,
                                                     xfail="dstStride as GM pitch drops bursts; tile_n2f is the way")),
-  # what unit is dstStride in? The verified 16x16 output uses 2, which is 64B = 16 elements = 2 blocks -- all
-  # three readings agree there, and only a wider row tells them apart. Row-major output, one candidate each.
-  "rowst_blk": (_tiled("cube_rs4", 2, 2, 16, pitch=4),  dict(mn=(32, 32, 16), bstack=True)),
-  "rowst_8":   (_tiled("cube_rs8", 2, 2, 16, pitch=8),  dict(mn=(32, 32, 16), bstack=True)),
-  "rowst_elem": (_tiled("cube_rs32", 2, 2, 16, pitch=32), dict(mn=(32, 32, 16), bstack=True)),
-  "rowst_16":  (_tiled("cube_rs16", 2, 2, 16, pitch=16), dict(mn=(32, 32, 16), bstack=True)),
+  # What unit is dstStride in? Answered: none of them. 4, 8, 16 and 32 blocks all came back byte-identical
+  # (544/1024 written, same first bad element), so the fixpipe ignores the stride over this range and writes a
+  # 16x16 fractal as one contiguous 1KB block. The 2 in the verified 16x16 case is not a pitch either -- it is
+  # consistent with "one block, 64B rows, nothing to stride". A row-major n-wide output therefore needs a second
+  # step (L0C -> 1KB GM scratch -> 2D DMA out), not a parameter.
+  "rowst_blk": (_tiled("cube_rs4", 2, 2, 16, pitch=4),  dict(mn=(32, 32, 16), bstack=True,
+                 xfail="dstStride is not a row pitch: 4/8/16/32 blocks write the same bytes")),
+  "rowst_8":   (_tiled("cube_rs8", 2, 2, 16, pitch=8),  dict(mn=(32, 32, 16), bstack=True,
+                 xfail="dstStride is not a row pitch: 4/8/16/32 blocks write the same bytes")),
+  "rowst_16":  (_tiled("cube_rs16", 2, 2, 16, pitch=16), dict(mn=(32, 32, 16), bstack=True,
+                 xfail="dstStride is not a row pitch: 4/8/16/32 blocks write the same bytes")),
+  "rowst_elem": (_tiled("cube_rs32", 2, 2, 16, pitch=32), dict(mn=(32, 32, 16), bstack=True,
+                 xfail="dstStride is not a row pitch: 4/8/16/32 blocks write the same bytes")),
   "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16), bstack=True,
                                                     xfail="dstStride as GM pitch drops bursts; tile_2x2f is the way")),
   # the same tiling with the output left in fractal order: no pitch, one proven 16x16 copy per fractal
