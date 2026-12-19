@@ -1103,16 +1103,14 @@ def _variant(sym: str, mi: int, ni: int, k: int, mads: str, outs: str) -> str:
 {mads}  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
 {outs}}}
 '''
-def _mn_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray", m: int, n: int) -> str:
+def _mn_fit(want: "np.ndarray", out: "np.ndarray", m: int, n: int) -> str:
   """Which reading of the output buffer, if any, is the product.
 
   M/N > 16 means the answer has more than one output fractal, and the fixpipe's row pitch says how they are
   interleaved. Rather than insist on one order, score the plausible ones and name the one that fits.
   """
   import numpy as np
-  A, B = a.astype(np.float32), b.astype(np.float32)
-  want = A @ B
-  O = out.astype(np.float32)
+  want, O = want.astype(np.float32), out.astype(np.float32)
   cands = {"nd row-major": O.reshape(m, n),
            "fractal [m][n]": O.reshape(m // 16, 16, n // 16, 16).transpose(0, 2, 1, 3).reshape(m, n)}
   hits = [name for name, c in cands.items() if c.shape == want.shape and np.allclose(c, want, atol=1e-2)]
@@ -1301,11 +1299,12 @@ def cube_rung(name:str) -> int:
     i, j = np.indices((m_, k_)); kk, ll = np.indices((k_, n_))
     a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7
     expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout)
+    a, b = a.astype(din), b.astype(din)
     if spec.get("bstack"):
       # a row of B is n halfs wide, so the next n fragment of one k row starts 32B later: not a 512B
-      # fragment stride, and LoadData's srcStride only counts those. Hand over n-contiguous tiles instead.
+      # fragment stride, and LoadData's srcStride only counts those. Hand over n-contiguous tiles instead:
+      # same bytes, tile j of k rows first. The reference above already used the matrix form.
       b = np.concatenate([b[:, 16 * j:16 * j + 16] for j in range(n_ // 16)], axis=0)
-    a, b = a.astype(din), b.astype(din)
   # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from.
   # This has to be `elif`: as a second `if` its `else` overwrote a and b with ones for every `mn` rung, so the
   # kernel was handed a 16x16 buffer of ones and the reference was the product of the real patterns -- which
@@ -1404,7 +1403,7 @@ def cube_rung(name:str) -> int:
       sel = np.abs(base) > 0.5
       fit = f"; accumulations seen: {float(np.median(seen[sel] / base[sel])):.2f} per element (asked {times})"
     elif not ok and spec.get("mn") is not None:
-      fit = f"; output fit: {_mn_fit(a, b, out, M, N)}"
+      fit = f"; output fit: {_mn_fit(expect, out, M, N)}"
       # the guesswork above is cheap, the answer is not: keep both matrices so the mapping can be read off
       np.save(f"/tmp/ascend_mn_{name}_got.npy", out.astype(np.float32).reshape(M, N))
       np.save(f"/tmp/ascend_mn_{name}_want.npy", expect.astype(np.float32).reshape(M, N))
