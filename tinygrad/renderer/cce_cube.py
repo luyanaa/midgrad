@@ -23,10 +23,18 @@ Precision is chosen in three independent places, and this module takes each one 
               fp32, fp16 and int32 outputs have rungs on the card; bf16 is in the table because the fixpipe
               documents it, and numpy has no bfloat16 to compare against, so it is generated but unmeasured.
 
-The envelope is what has been measured: one 16x16x16 tile and a block-stride output. That is deliberately
-narrower than the hardware, which can chain several fractals per launch -- the K>16 loop and the M/N tiling
-need their own rungs before they belong in a generator. Ask for anything outside the envelope and this raises
-instead of guessing.
+The envelope is what has been measured, and it is now a whole matmul rather than one fractal: M and N are any
+multiple of 16 (each output fractal gets its own mad, measured exact in `m32`, `tile_m2`, `tile_2x2f`), K is
+any multiple of 16 up to 1024 (one mad over the whole K, `emit_k32` .. `emit_k1024`). Two things are outside it
+and both are hardware behaviour rather than taste:
+
+  * one mad with n > 16 loses output bursts (`n32`: 288 of 512 words written), so N is always sliced
+  * an output placed by dstStride pitch loses bursts too (`tile_n2`), so the result comes out fractal-major:
+    [m fragment][n fragment][16][16], one block per fractal
+
+The operand contract follows: the host packs A as [m fragment][k slice] and B as [n fragment][k slice] of
+contiguous 16x16 tiles, because LoadData's srcStride counts 512B fragments and a row of a wide K or N is not
+one. Ask for anything outside the envelope and this raises instead of guessing.
 """
 from __future__ import annotations
 
@@ -61,17 +69,22 @@ def _require(cond: bool, msg: str) -> None:
   if not cond: raise NotImplementedError(f"CCE cube: {msg}")
 
 
-def _tile(m: int, n: int, k: int) -> None:
-  """What has a rung behind it: M and N still one fractal, K as many whole fractals as the card confirms.
+def _tile(m: int, n: int, k: int, dtype_in: str = "float16") -> None:
+  """What has a rung behind it: M and N any whole number of fractals, K up to 1024 in one mad.
 
-  K>16 goes into a single mad (k32e/k32f are exact), so it needs no accumulation -- which is just as well,
-  because accumulating into L0C is not reachable through this API at all (see the flag matrix in ARCHS.md:
-  initVal=true clears C, initVal=false reads a C that is not what the previous mad wrote). The operand contract
-  for K>16 is that the caller passes the k slices as k/16 contiguous 16x16 tiles.
+  K>16 into a single mad means no L0C accumulation is needed -- which is just as well, because accumulating is
+  not reachable through this API at all (see the flag matrix in ARCHS.md: initVal=true clears C, initVal=false
+  reads a C that the previous mad did not leave there). The limits below are on-chip space, not taste: L0A and
+  L0B are 64KB each, L0C is 128KB.
   """
-  _require(m == FRACTAL and n == FRACTAL,
-           f"M and N are still one fractal each, not m={m} n={n}; wider needs a fractal walk and has no rung")
+  _require(m % FRACTAL == 0 and m >= FRACTAL and n % FRACTAL == 0 and n >= FRACTAL,
+           f"m and n must be multiples of {FRACTAL}, not m={m} n={n}")
   _require(k % FRACTAL == 0 and FRACTAL <= k <= 1024, f"k must be a multiple of {FRACTAL} up to 1024, not {k}")
+  item = IN_ITEMSIZE.get(dtype_in, 1)
+  _require(m * k * item <= 64 * 1024, f"L0A needs {m * k * item} bytes for m={m} k={k}, over 64KB")
+  _require(k * n * item <= 64 * 1024, f"L0B needs {k * n * item} bytes for k={k} n={n}, over 64KB")
+  _require((m // FRACTAL) * (n // FRACTAL) * FRACTAL * FRACTAL * 4 <= 128 * 1024,
+           f"L0C needs {(m // FRACTAL) * (n // FRACTAL)}KB of fractals for m={m} n={n}, over 128KB")
 
 
 def out_params(n: int, m: int, ctype_out: str) -> str:
@@ -80,6 +93,20 @@ def out_params(n: int, m: int, ctype_out: str) -> str:
   nbytes = n * OUT_ITEMSIZE[ctype_out]
   _require(nbytes % 32 == 0, f"an output row of {n} x {ctype_out} does not fill whole 32B blocks")
   return (f"DataCopyCO12DstParams({n}, {m}, {nbytes // 32}, 0, QuantMode_t::NoQuant, 0, false, false)")
+
+
+def fractal_out_params(acc: str, ctype_out: str) -> str:
+  """The fixpipe descriptor for one 16x16 output fractal.
+
+  A fractal row is 16 elements, so dstStride is 16*itemsize/32 32B blocks (2 for fp32, 1 for fp16) and the next
+  fractal starts exactly 1KB (fp32) or 512B (fp16) later. Placing a fractal into a *wider* row with dstStride as
+  the row pitch loses most of its bursts -- `tile_n2`/`tile_2x2` write 272..288 of 512 words and `tile_n2f`
+  writes all 512 -- so the output contract is fractal-major and there is no pitch parameter here.
+  """
+  quant = QUANT[(acc, ctype_out)]
+  nbytes = FRACTAL * OUT_ITEMSIZE[ctype_out]
+  _require(nbytes % 32 == 0, f"a fractal row of {FRACTAL} x {ctype_out} does not fill whole 32B blocks")
+  return f"DataCopyCO12DstParams({FRACTAL}, {FRACTAL}, {nbytes // 32}, 0, QuantMode_t::{quant}, 0, false, false)"
 
 
 def out_params_quant(n: int, m: int, acc: str, ctype_out: str) -> str:
@@ -104,38 +131,42 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   _require((acc, ctype_out) in QUANT,
            f"the fixpipe cannot take a {acc} accumulator out as {ctype_out}; see its SupportType table")
   in_c = "half" if dtype_in == "float16" else "int8_t"
-  fragments = k // FRACTAL
-  in_bytes = IN_ITEMSIZE[dtype_in] * FRACTAL * k            # every k slice lives in L1 at once
-  tail = (f"  DataCopy(gc, l0c, {out_params_quant(n, m, acc, ctype_out)});\n")
+  mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
+  a_bytes, b_bytes = IN_ITEMSIZE[dtype_in] * m * k, IN_ITEMSIZE[dtype_in] * k * n
+  tail = "".join(f"  DataCopy(gc[{FRACTAL * FRACTAL * (i * ni + j)}], l0c[{FRACTAL * FRACTAL * (i * ni + j)}], "
+                 f"{fractal_out_params(acc, ctype_out)});\n" for i in range(mi) for j in range(ni))
+  mads = "".join(f"  MmadParams m{i}_{j}({FRACTAL}, {FRACTAL}, {k}, 0, false, true);\n"
+                 f"  Mmad(l0c[{FRACTAL * FRACTAL * (i * ni + j)}], l0a[{FRACTAL * k * i}], "
+                 f"l0b[{FRACTAL * k * j}], m{i}_{j});\n" for i in range(mi) for j in range(ni))
   body = f"""extern "C" __global__ [aicore] void {sym}(__gm__ {in_c}* a, __gm__ {in_c}* b, __gm__ {ctype_out}* c) {{
   TPipe pipe;
-  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {in_bytes});
-  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {in_bytes});
-  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {in_bytes});
-  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {in_bytes});   // one L0 fragment per k slice
-  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {FRACTAL * FRACTAL * acc_size});
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {a_bytes});   // [m fragment][k slice]
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {b_bytes});   // [n fragment][k slice]
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {a_bytes});
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {b_bytes});
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {mi * ni * FRACTAL * FRACTAL * acc_size});
   LocalTensor<{in_c}> l1a = bufA1.Get<{in_c}>(), l1b = bufB1.Get<{in_c}>();
   LocalTensor<{in_c}> l0a = bufA2.Get<{in_c}>(), l0b = bufB2.Get<{in_c}>();
   LocalTensor<{acc_c}> l0c = bufC1.Get<{acc_c}>();
   GlobalTensor<{in_c}> ga, gb; GlobalTensor<{ctype_out}> gc;
   ga.SetGlobalBuffer((__gm__ {in_c}*)a); gb.SetGlobalBuffer((__gm__ {in_c}*)b);
   gc.SetGlobalBuffer((__gm__ {ctype_out}*)c);
-  DataCopy(l1a, ga, {FRACTAL * k});      // every k fragment for A
-  DataCopy(l1b, gb, {FRACTAL * k});      // and for B
+  DataCopy(l1a, ga, {m * k});            // every m and k fragment for A
+  DataCopy(l1b, gb, {k * n});            // every n and k fragment for B
   // L1 is filled by MTE2 and read by MTE1: without this pair the load can run first and read a stale buffer
   SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
   LoadData2DParams ld;
   // srcStride counts fragments: 1 is the next 512B, and 0 would read the first one k/16 times (measured)
-  ld.startIndex = 0; ld.repeatTimes = {fragments}; ld.srcStride = {1 if fragments > 1 else 0};
+  ld.startIndex = 0; ld.repeatTimes = {mi * kf}; ld.srcStride = {1 if mi * kf > 1 else 0};
   ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
   LoadData(l0a, l1a, ld);
   // B is k-major and the cube wants n-major in L0B; the layout fit on patterned inputs leaves A and the
   // output alone, so this one flag is the whole difference
+  ld.repeatTimes = {ni * kf}; ld.srcStride = {1 if ni * kf > 1 else 0};
   ld.ifTranspose = true;
   LoadData(l0b, l1b, ld);
   SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
-  MmadParams mp({m}, {n}, {k}, 0, false, true);   // one mad over the whole k
-  Mmad(l0c, l0a, l0b, mp);
+{mads}
   SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
 {tail}}}
 """
@@ -144,9 +175,10 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
 
 def cube_mm_bytes(m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL, dtype_in: str = "float16") -> int:
   """How much of L1 and of L0 this kernel needs, for a renderer that has to fit it into a larger kernel."""
-  _tile(m, n, k)
+  _tile(m, n, k, dtype_in)
   acc_size = ACC_OF[dtype_in][1]
-  return 4 * IN_ITEMSIZE[dtype_in] * FRACTAL * k + FRACTAL * FRACTAL * acc_size
+  item = IN_ITEMSIZE[dtype_in]
+  return 2 * item * (m * k + k * n) + (m // FRACTAL) * (n // FRACTAL) * FRACTAL * FRACTAL * acc_size
 
 
 def dtype_pairs() -> list[tuple[str, str]]:

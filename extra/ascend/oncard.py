@@ -1177,6 +1177,10 @@ CUBE_RUNGS = {
   # kept walking: 256 is exact too, so find where the mad itself stops rather than where we guessed
   "emit_k512": (None,           dict(nk=32,  gen=dict(k=512))),
   "emit_k1024": (None,          dict(nk=64,  gen=dict(k=1024))),
+  # the generator's tiled form: a whole matmul in one launch, input and output in fractal order
+  "emit_tile": (None,          dict(mn=(32, 32, 32),  kstack=True, fracout=True, gen=dict(m=32, n=32, k=32))),
+  "emit_wide": (None,          dict(mn=(16, 48, 64),  kstack=True, fracout=True, gen=dict(m=16, n=48, k=64))),
+  "emit_big":  (None,          dict(mn=(32, 32, 256), kstack=True, fracout=True, gen=dict(m=32, n=32, k=256))),
   # M/N > 16, one axis at a time, k held at 16 where a 16-wide row is exactly a fractal row
   "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
   # one mad with n>16, and the same shape placed by pitch: both lose bursts on the way out, see tile_n2f
