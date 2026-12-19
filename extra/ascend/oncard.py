@@ -1302,8 +1302,11 @@ def cube_rung(name:str) -> int:
     a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7
     expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout)
     a, b = a.astype(din), b.astype(din)
-  # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from
-  if mn is None and ((mode := spec.get("mat")) is not None or spec.get("nk")):
+  # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from.
+  # This has to be `elif`: as a second `if` its `else` overwrote a and b with ones for every `mn` rung, so the
+  # kernel was handed a 16x16 buffer of ones and the reference was the product of the real patterns -- which
+  # read as "every M/N rung fails with 16.0" and cost a whole bisect to see.
+  elif (mode := spec.get("mat")) is not None or spec.get("nk"):
     # small integers everywhere, so fp16 is exact and a tiling mistake cannot hide in rounding
     if (nk := spec.get("nk") or (4 if mode == "k64" else 2 if mode in ("k32", "k32b") else 0)):
       i, j = np.indices((16, 16 * nk)); kk, ll = np.indices((16 * nk, 16))
