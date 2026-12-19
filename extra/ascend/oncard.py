@@ -1001,6 +1001,52 @@ def _k64(sym: str) -> str:
           .replace("mp(16, 16, 32", "mp(16, 16, 64"))
 CUBE_K64 = _k64("cube_k64")
 CUBE_K32F = _k32_ld("cube_k32f", LD_TWICE)
+
+# M/N > 16: every k=16 case here has no interleaving to fight (a 16-wide row IS a fractal row), so the only
+# question is whether the operands and the output keep fractal order, and whether one mad accepts m or n > 16
+# at all. Each rung differs from the verified 16^3 in exactly one axis.
+def _mn(sym: str, m: int, n: int, k: int, b_stacked: bool = False, a_stacked: bool = False) -> str:
+  ab, bb, cb = m * k * 2, k * n * 2, m * n * 4
+  fa, fb = (m // 16) * (k // 16), (n // 16) * (k // 16)
+  ld_a = f"  ld.repeatTimes = {fa}; ld.srcStride = {1 if fa > 1 else 0}; ld.ifTranspose = false;\n  LoadData(l0a, l1a, ld);\n"
+  ld_b = f"  ld.repeatTimes = {fb}; ld.srcStride = {1 if fb > 1 else 0}; ld.ifTranspose = true;\n  LoadData(l0b, l1b, ld);\n"
+  return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {ab});
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {bb});
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {ab});
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {bb});
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {cb});
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  DataCopy(l1a, ga, {m * k});
+  DataCopy(l1b, gb, {k * n});
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+  LoadData2DParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;
+{ld_a}{ld_b}  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+  MmadParams mp({m}, {n}, {k}, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  DataCopy(gc, l0c, DataCopyCO12DstParams({n}, {m}, {n * 4 // 32}, 0, QuantMode_t::NoQuant, 0, false, false));
+}}
+'''
+def _mn_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray", m: int, n: int) -> str:
+  """Which reading of the output buffer, if any, is the product.
+
+  M/N > 16 means the answer has more than one output fractal, and the fixpipe's row pitch says how they are
+  interleaved. Rather than insist on one order, score the plausible ones and name the one that fits.
+  """
+  import numpy as np
+  A, B = a.astype(np.float32), b.astype(np.float32)
+  want = A @ B
+  O = out.astype(np.float32)
+  cands = {"nd row-major": O.reshape(m, n),
+           "fractal [m][n]": O.reshape(m // 16, 16, n // 16, 16).transpose(0, 2, 1, 3).reshape(m, n)}
+  hits = [name for name, c in cands.items() if c.shape == want.shape and np.allclose(c, want, atol=1e-2)]
+  return ", ".join(hits) if hits else "no fractal order of the output fits"
 CUBE_MM_BLK = _mm("cube_mm_blk", NO_FLAGS, "CO12DstBlk()")
 CUBE_MM_OK = _mm("cube_mm_ok", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
 CUBE_MM_PAT = _mm("cube_mm_pat", (SYNC_L1, SYNC_L0, SYNC_C), "CO12DstBlk()")
@@ -1056,6 +1102,10 @@ CUBE_RUNGS = {
   # kept walking: 256 is exact too, so find where the mad itself stops rather than where we guessed
   "emit_k512": (None,           dict(nk=32,  gen=dict(k=512))),
   "emit_k1024": (None,          dict(nk=64,  gen=dict(k=1024))),
+  # M/N > 16, one axis at a time, k held at 16 where a 16-wide row is exactly a fractal row
+  "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
+  "n32":       (_mn("cube_n32", 16, 32, 16), dict(mn=(16, 32, 16))),   # B unpacked: 16 rows of 32 halfs
+  "mn32":      (_mn("cube_mn32", 32, 32, 16), dict(mn=(32, 32, 16))),  # four output fractals
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
 }
@@ -1141,6 +1191,7 @@ def cube_rung(name:str) -> int:
       return 0
   din = np.dtype(NUMPY_OF[gen.get("dtype_in", "float16")])
   dout = np.dtype(NUMPY_OF[gen.get("dtype_out", "float32")])
+  M, N = spec["mn"][:2] if spec.get("mn") else (16, 16)   # a rung that walks M/N says its own shape
   dev = Device["ASCEND"]
   if getattr(dev, "mock", False):
     CCECompiler(dev.arch, ascendc=True).compile(src)
@@ -1148,7 +1199,15 @@ def cube_rung(name:str) -> int:
     return 0
   expect = None
   # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from
-  if (mode := spec.get("mat")) is not None or spec.get("nk"):
+  if (mn := spec.get("mn")) is not None:
+    # one axis past 16 at a time, small integers again, and the same nd row-major packing the k=16 case uses
+    m_, n_, k_ = mn
+    i, j = np.indices((m_, k_)); kk, ll = np.indices((k_, n_))
+    a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7
+    expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout)
+    a, b = a.astype(din), b.astype(din)
+  # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from
+  if mn is None and ((mode := spec.get("mat")) is not None or spec.get("nk")):
     # small integers everywhere, so fp16 is exact and a tiling mistake cannot hide in rounding
     if (nk := spec.get("nk") or (4 if mode == "k64" else 2 if mode in ("k32", "k32b") else 0)):
       i, j = np.indices((16, 16 * nk)); kk, ll = np.indices((16 * nk, 16))
@@ -1180,11 +1239,11 @@ def cube_rung(name:str) -> int:
     return 1
   try:
     bufs = [dev.allocator._alloc(a.nbytes, BufferSpec()), dev.allocator._alloc(b.nbytes, BufferSpec()),
-            dev.allocator._alloc(16 * 16 * dout.itemsize, BufferSpec())]
+            dev.allocator._alloc(M * N * dout.itemsize, BufferSpec())]
     # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
     dev.allocator._copyin(int(bufs[0].buf), memoryview(np.ascontiguousarray(a)))
     dev.allocator._copyin(int(bufs[1].buf), memoryview(np.ascontiguousarray(b)))
-    dev.allocator._copyin(int(bufs[2].buf), memoryview(np.full(256, CUBE_SENTINEL, dout)))
+    dev.allocator._copyin(int(bufs[2].buf), memoryview(np.full(M * N, CUBE_SENTINEL, dout)))
     # hand-rolled registration: these are AIC kernels, so the magic is CUBE, not AARF
     hbuf = ctypes.create_string_buffer(lib, len(lib))
     handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
@@ -1200,7 +1259,7 @@ def cube_rung(name:str) -> int:
     ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
            ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
     ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-    out = np.full(256, CUBE_SENTINEL, dout)
+    out = np.full(M * N, CUBE_SENTINEL, dout)
     dev.allocator._copyout(memoryview(out), int(bufs[2].buf))
     # the count is informational only: an output that happens to equal the sentinel would be miscounted,
     # and the value comparison against `expect` already covers every element
@@ -1213,14 +1272,14 @@ def cube_rung(name:str) -> int:
     if (first := spec.get("first")) is not None:
       ok = touched >= 1 and abs(float(out[0]) - first) < 1e-3
       print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|got[0]={out[0]:g} want {first:g}, "
-            f"{touched}/256 written")
+            f"{touched}/{M * N} written")
       return 0 if ok else 1
     if spec.get("written"):
-      ok = touched == 256
-      print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|{touched}/256 written, first value {out[0]:g}")
+      ok = touched == M * N
+      print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|{touched}/{M * N} written, first value {out[0]:g}")
       return 0 if ok else 1
     tol = spec.get("tol", 1e-2)
-    err = np.abs(out.astype(np.float32).reshape(16, 16) - expect.astype(np.float32))
+    err = np.abs(out.astype(np.float32).reshape(M, N) - expect.astype(np.float32))
     mx, off = float(err.max()), int(np.count_nonzero(err > tol))
     ok = mx <= tol
     if (xf := spec.get("xfail")) is not None:
@@ -1241,14 +1300,16 @@ def cube_rung(name:str) -> int:
       seen = out.astype(np.float32).reshape(-1)
       sel = np.abs(base) > 0.5
       fit = f"; accumulations seen: {float(np.median(seen[sel] / base[sel])):.2f} per element (asked {times})"
+    elif not ok and spec.get("mn") is not None:
+      fit = f"; output fit: {_mn_fit(a, b, out, M, N)}"
     elif not ok and (m := spec.get("mat")) is not None:
       fit = f"; k fit: {_k_fit(a, b, out)}" if m.startswith("k32") else f"; layout fit: {_layout_fit(a, b, out)}"
     if ok:
-      print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/256 written, dtype {din}->{dout}{fit}")
+      print(f"CUBE {name}|OK|max_abs_err={mx:g}, {touched}/{M * N} written, dtype {din}->{dout}{fit}")
     else:
       flat, want_flat = out.reshape(-1), expect.reshape(-1)
       i = int(np.argmax(err.reshape(-1)))
-      print(f"CUBE {name}|WRONG|max_abs_err={mx:g}, {touched}/256 written, {off}/256 off; "
+      print(f"CUBE {name}|WRONG|max_abs_err={mx:g}, {touched}/{M * N} written, {off}/{M * N} off; "
             f"first bad [{i}] got {flat[i]:g} want {want_flat[i]:g}, dtype {din}->{dout}{fit}")
     return 0 if ok else 1
   except Exception as e:
