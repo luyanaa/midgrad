@@ -1174,12 +1174,12 @@ CUBE_RUNGS = {
   "emit_k1024": (None,          dict(nk=64,  gen=dict(k=1024))),
   # M/N > 16, one axis at a time, k held at 16 where a 16-wide row is exactly a fractal row
   "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
-  "n32":       (_mn("cube_n32", 16, 32, 16), dict(mn=(16, 32, 16))),   # B unpacked: 16 rows of 32 halfs
-  "mn32":      (_mn("cube_mn32", 32, 32, 16), dict(mn=(32, 32, 16))),  # four output fractals
+  "n32":       (_mn("cube_n32", 16, 32, 16), dict(mn=(16, 32, 16), bstack=True)),
+  "mn32":      (_mn("cube_mn32", 32, 32, 16), dict(mn=(32, 32, 16), bstack=True)),
   # the same shapes done the way the card agrees with: a loop of 16x16 mads, one L0C fractal each
   "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
-  "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16))),
-  "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16))),
+  "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16), bstack=True)),
+  "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16), bstack=True)),
   # the bisect: subscripts alone, then two mads, then two copies, each one variable away from a pass
   "bis_sub":   (_variant("cube_bis_sub", 1, 1, 16,
                          "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[0], l0a[0], l0b[0], mp);\n",
@@ -1301,6 +1301,10 @@ def cube_rung(name:str) -> int:
     i, j = np.indices((m_, k_)); kk, ll = np.indices((k_, n_))
     a, b = (i * 3 + j) % 5, (kk + ll * 2) % 7
     expect = (a.astype(np.float32) @ b.astype(np.float32)).astype(dout)
+    if spec.get("bstack"):
+      # a row of B is n halfs wide, so the next n fragment of one k row starts 32B later: not a 512B
+      # fragment stride, and LoadData's srcStride only counts those. Hand over n-contiguous tiles instead.
+      b = np.concatenate([b[:, 16 * j:16 * j + 16] for j in range(n_ // 16)], axis=0)
     a, b = a.astype(din), b.astype(din)
   # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from.
   # This has to be `elif`: as a second `if` its `else` overwrote a and b with ones for every `mn` rung, so the
