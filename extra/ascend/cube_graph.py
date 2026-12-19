@@ -47,12 +47,14 @@ def cube_matmul(a: Tensor, b: Tensor) -> Tensor:
   out = Tensor(UOp.alloc((m, n), dtypes.float32, device=str(a.device)))
 
   def fxn(pa: UOp, pb: UOp, pc: UOp) -> UOp:
-    # the loops tinygrad would emit for the dot, so the buffers land in the program's parameter list in the
-    # order (a, b, c). The renderer throws this body away; it is here for the parameters and the dtypes.
-    i, j, t = UOp.range(m, 0, AxisType.WEAK), UOp.range(n, 1, AxisType.WEAK), UOp.range(k, 2, AxisType.WEAK)
-    acc = UOp(Ops.REDUCE, src=(pa.index(i, t).load() * pb.index(t, j).load(), t), arg=(Ops.ADD, 0))
-    # the accumulator is fp32 on the cube; the body has to say so or the store's dtypes do not verify
-    return pc.index(i, j).store(acc.cast(dtypes.float32)).end(i, j, t).sink(arg=KernelInfo(name=_sym(m, n, k)))
+    # This body is never rendered -- `render_kernel` sees the name and emits the cube kernel -- so it is kept
+    # to the least that makes the three buffers the program's parameters, in the order (a, b, c), and that
+    # passes dtype verification. A full dot expression also works, but a reduce makes three loop ranges whose
+    # nesting `add_control_flow` then has to order, and that is a fight with the linearizer over a body
+    # nobody reads: measured, the same graph passed at 16x16x32 and tripped `assert r not in deps[x]` at
+    # 16x16x16.
+    part = (pa.index(0, 0).load() + pb.index(0, 0).load()).cast(dtypes.float32)
+    return pc.index(0, 0).store(part).sink(arg=KernelInfo(name=_sym(m, n, k)))
 
   # custom_kernel hands back every source with the call as a dependency; the output is the one it wrote
   return a.custom_kernel(b, out, fxn=fxn)[2]
