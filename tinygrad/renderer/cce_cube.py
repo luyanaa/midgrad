@@ -117,7 +117,8 @@ def out_params_quant(n: int, m: int, acc: str, ctype_out: str) -> str:
 
 
 def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
-                dtype_in: str = "float16", dtype_out: str = "float32", layout: str = "fractal") -> str:
+                dtype_in: str = "float16", dtype_out: str = "float32", layout: str = "fractal",
+                out_layout: str = "fractal") -> str:
   """A self-contained kernel computing c[m,n] = a[m,k] @ b[k,n] with the precisions asked for.
 
   `layout` says who packed the operands:
@@ -128,13 +129,20 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
                 a fractal is 16 rows of 16 elements with the matrix row pitch in between, which is exactly
                 what DataCopyParams describes. This is the form a drop-in matmul kernel needs.
 
-  Either way the result is fractal-major -- [m fragment][n fragment][16][16], one block per fractal -- because
-  placing a fractal into a wider row with dstStride loses output bursts (see ARCHS.md).
+  `out_layout` says how the result leaves:
+
+    "fractal"    fractal-major, [m fragment][n fragment][16][16], one contiguous block per fractal. No extra
+                 argument.
+    "rowmajor"   plain row-major c[m,n], which the fixpipe cannot write directly: dstStride is not a row pitch
+                 on this part (4, 8, 16 and 32 blocks store identical bytes, see ARCHS.md), so each fractal goes
+                 to a 1KB scratch block in GM first and a 2D DMA picks it up with the destination pitch. That
+                 needs a fourth pointer, `s`, sized m*n elements.
   """
   _tile(m, n, k, dtype_in)
   _require(dtype_in in ACC_OF, INT8_REASON if dtype_in == "int8" else f"the cube multiplies fp16, not {dtype_in}")
   _require(dtype_out in OUT_OF, f"unknown output dtype {dtype_out}")
   _require(layout in ("fractal", "rowmajor"), f"layout is 'fractal' or 'rowmajor', not {layout}")
+  _require(out_layout in ("fractal", "rowmajor"), f"out_layout is 'fractal' or 'rowmajor', not {out_layout}")
   acc, acc_size, acc_c = ACC_OF[dtype_in]
   ctype_out = OUT_OF[dtype_out]
   _require((acc, ctype_out) in QUANT,
@@ -143,8 +151,25 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
   a_bytes, b_bytes = IN_ITEMSIZE[dtype_in] * m * k, IN_ITEMSIZE[dtype_in] * k * n
   cop = fractal_out_params(acc, ctype_out)
-  out_lines = [f"  DataCopy(gc[{FRACTAL * FRACTAL * (i * ni + j)}], l0c[{FRACTAL * FRACTAL * (i * ni + j)}], {cop});"
-               for i in range(mi) for j in range(ni)]
+  row_bytes = FRACTAL * OUT_ITEMSIZE[ctype_out]                    # one fractal row, 32B or 64B
+  _require(row_bytes % 32 == 0, f"a fractal row of {FRACTAL} x {ctype_out} does not fill whole 32B blocks")
+  dst = "gs" if out_layout == "rowmajor" else "gc"                 # where the fixpipe lands
+  out_lines = [f"  DataCopy({dst}[{FRACTAL * FRACTAL * (i * ni + j)}], l0c[{FRACTAL * FRACTAL * (i * ni + j)}], "
+               f"{cop});" for i in range(mi) for j in range(ni)]
+  second = ""
+  if out_layout == "rowmajor":
+    # a 16x16 fractal out of the scratch and into row-major c: 16 bursts of one fractal row, gap = the rest of
+    # the output row. Both hops are the burst form, which is symmetric here.
+    gap = (n * OUT_ITEMSIZE[ctype_out] - row_bytes) // 32
+    second = "\n".join(
+      [f"  SetFlag<HardEvent::FIX_MTE2>(EVENT_ID0); WaitFlag<HardEvent::FIX_MTE2>(EVENT_ID0);"] +
+      [f"  DataCopy(ubc[{frag * FRACTAL * FRACTAL}], gs[{frag * FRACTAL * FRACTAL}], "
+       f"DataCopyParams({FRACTAL}, {row_bytes // 32}, 0, 0));" for frag in range(mi * ni)] +
+      [f"  SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);"] +
+      [f"  DataCopy(gc[{FRACTAL * n * (frag // ni) + FRACTAL * (frag % ni)}], "
+       f"ubc[{frag * FRACTAL * FRACTAL}], DataCopyParams({FRACTAL}, {row_bytes // 32}, 0, {gap}));"
+       for frag in range(mi * ni)] +
+      [f"  SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0); WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);"])
   mad_lines = [f"  MmadParams m{i}_{j}({FRACTAL}, {FRACTAL}, {k}, 0, false, true);\n"
                f"  Mmad(l0c[{FRACTAL * FRACTAL * (i * ni + j)}], l0a[{FRACTAL * k * i}], "
                f"l0b[{FRACTAL * k * j}], m{i}_{j});" for i in range(mi) for j in range(ni)]
@@ -172,19 +197,26 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
     ld += [f"  LoadData(l0b[{FRACTAL * k * j + FRACTAL * FRACTAL * t}], "
            f"l1b[{FRACTAL * FRACTAL * (j * kf + t)}], ld);" for j in range(ni) for t in range(kf)]
 
-  body = f"""extern "C" __global__ [aicore] void {sym}(__gm__ {in_c}* a, __gm__ {in_c}* b, __gm__ {ctype_out}* c) {{
+  extra = f", __gm__ {ctype_out}* s" if out_layout == "rowmajor" else ""
+  ub_out = (f"  TBuf<TPosition::VECCALC> bufU; pipe.InitBuffer(bufU, {mi * ni * FRACTAL * FRACTAL * OUT_ITEMSIZE[ctype_out]});\n"
+            f"  LocalTensor<{ctype_out}> ubc = bufU.Get<{ctype_out}>();\n") if out_layout == "rowmajor" else ""
+  scratch_ptr = (f"  GlobalTensor<{ctype_out}> gs; gs.SetGlobalBuffer((__gm__ {ctype_out}*)s);\n"
+                 if out_layout == "rowmajor" else "")
+  body = f"""extern "C" __global__ [aicore] void {sym}(__gm__ {in_c}* a, __gm__ {in_c}* b, __gm__ {ctype_out}* c{extra}) {{
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {a_bytes});   // [m fragment][k slice]
   TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {b_bytes});   // [n fragment][k slice]
   TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {a_bytes});
   TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {b_bytes});
   TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {mi * ni * FRACTAL * FRACTAL * acc_size});
+{ub_out}
   LocalTensor<{in_c}> l1a = bufA1.Get<{in_c}>(), l1b = bufB1.Get<{in_c}>();
   LocalTensor<{in_c}> l0a = bufA2.Get<{in_c}>(), l0b = bufB2.Get<{in_c}>();
   LocalTensor<{acc_c}> l0c = bufC1.Get<{acc_c}>();
   GlobalTensor<{in_c}> ga, gb; GlobalTensor<{ctype_out}> gc;
   ga.SetGlobalBuffer((__gm__ {in_c}*)a); gb.SetGlobalBuffer((__gm__ {in_c}*)b);
   gc.SetGlobalBuffer((__gm__ {ctype_out}*)c);
+{scratch_ptr}
 {chr(10).join(dma)}
   // L1 is filled by MTE2 and read by MTE1: without this pair the load can run first and read a stale buffer
   SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
@@ -193,7 +225,7 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
 {chr(10).join(mad_lines)}
   SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
 {chr(10).join(out_lines)}
-}}
+{second}}}
 """
   return HEAD + body
 

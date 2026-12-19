@@ -1189,6 +1189,12 @@ CUBE_RUNGS = {
   # row-major operands: the kernel packs them itself with one 2D DMA per fractal, which is the form a
   # drop-in matmul kernel needs (no host rearrangement at all)
   "emit_row":  (None,          dict(mn=(32, 32, 32),  fracout=True, gen=dict(m=32, n=32, k=32, layout="rowmajor"))),
+  # row-major in and row-major out: the drop-in shape, with the fixpipe landing in a 1KB scratch block that a
+  # 2D DMA picks up. Row-major output means the reference is the plain product, no fractal reordering.
+  "emit_rm":   (None,          dict(mn=(32, 32, 32),  scratch=True,
+                                    gen=dict(m=32, n=32, k=32, layout="rowmajor", out_layout="rowmajor"))),
+  "emit_rm64": (None,          dict(mn=(64, 48, 64),  scratch=True,
+                                    gen=dict(m=64, n=48, k=64, layout="rowmajor", out_layout="rowmajor"))),
   "emit_row64": (None,         dict(mn=(64, 48, 64),  fracout=True, gen=dict(m=64, n=48, k=64, layout="rowmajor"))),
   # M/N > 16, one axis at a time, k held at 16 where a 16-wide row is exactly a fractal row
   "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
@@ -1445,6 +1451,7 @@ def cube_rung(name:str) -> int:
   try:
     bufs = [dev.allocator._alloc(a.nbytes, BufferSpec()), dev.allocator._alloc(b.nbytes, BufferSpec()),
             dev.allocator._alloc(M * N * dout.itemsize, BufferSpec())]
+    if spec.get("scratch"): bufs.append(dev.allocator._alloc(M * N * dout.itemsize, BufferSpec()))
     # a writable buffer, not `a.tobytes()`: mv_address() goes through c_char.from_buffer
     dev.allocator._copyin(int(bufs[0].buf), memoryview(np.ascontiguousarray(a)))
     dev.allocator._copyin(int(bufs[1].buf), memoryview(np.ascontiguousarray(b)))
