@@ -97,10 +97,11 @@ def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
 def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   """c[m,n] fp32 = a[m,k] fp16 @ b[k,n] fp16, computed on the cube in one launch.
 
-  m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). `a` and `b` go to the kernel
-  in plain row-major order -- it packs them itself -- so the only rearrangement left on this side is turning the
-  fractal-major result back into a matrix. `a` and `b` are cast and realised here, so this is a synchronous step
-  in the graph rather than a kernel the scheduler can fuse: a deliberate intermediate.
+  m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). Everything stays row-major
+  on this side: the kernel packs its own operands, and with `out_layout="rowmajor"` it also lands the result in
+  place (through a 1KB scratch block per fractal), so nothing is rearranged after the launch. `a` and `b` are
+  cast and realised here, so this is a synchronous step in the graph rather than a kernel the scheduler can
+  fuse: a deliberate intermediate.
   """
   if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
     raise NotImplementedError(f"cube_mm takes a[m,k] and b[k,n], got {a.shape} and {b.shape}")
@@ -127,16 +128,20 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   if len(ring) < _OUT_RING:
     buf = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
     buf.allocate()
-    ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(mi, ni, FRACTAL, FRACTAL))))
-  c_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
+    # the scratch the fixpipe lands in before the 2D DMA moves it: the same size, one scratch per ring slot
+    scratch = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
+    scratch.allocate()
+    ring.append((buf, scratch, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(m, n))))
+  c_buf, s_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
   _OUT_IDX[key] += 1
   t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   sym = f"cce_cube_mm{m}_{n}_{k}"
-  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor"))
+  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor",
+                                                         out_layout="rowmajor"))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
-  args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
+  args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf, s_buf))
   cbuf = ctypes.create_string_buffer(args, len(args))        # a stack copy is fine: rtKernelLaunch copies it
   ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
          ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
@@ -144,4 +149,4 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
   t = _stamp(t, "sync", acc)
   if _TIMING: print("CUBE mm phases (us): " + " ".join(f"{k}={v:.0f}" for k, v in acc.items()))
-  return _unpack_c(out, mi, ni, m, n)
+  return out
