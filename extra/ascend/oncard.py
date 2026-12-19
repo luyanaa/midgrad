@@ -1152,12 +1152,15 @@ CUBE_RUNGS = {
   "mm_nz2nd":  (CUBE_MM_NZ2ND,  dict(want=16.0, xfail="the nz2nd output stride is a silent no-op here")),
   # K=32: two accumulating fractals. Not generated yet -- it has to be right on the card first.
   # accumulation on its own: the same tile twice, so 2*A@B means it adds and A@B means it overwrote
-  "twice":     (CUBE_MM_TWICE,    dict(mat="rand", times=2)),   # source=0 initVal=0
-  "twice_tf":  (CUBE_MM_TWICE_TF, dict(mat="rand", times=2)),   # source=1 initVal=0
-  "twice_tt":  (CUBE_MM_TWICE_TT, dict(mat="rand", times=2)),   # source=1 initVal=1
-  "k32":       (CUBE_K32,       dict(mat="k32")),
-  "k32b":      (CUBE_K32B,      dict(mat="k32b")),   # two accumulating mads: accumulation is unreachable here
-  "k32d":      (CUBE_K32D,      dict(mat="k32b")),   # srcStride=0: both repeats read fragment 0, measured 2*A0B0
+  # L0C accumulation is the one thing that stayed shut: initVal=1 clears C, initVal=0 reads a C that the
+  # previous mad did not write, and the pair does not add up under any of the four flag combinations. K up to
+  # 1024 in one mad is why this no longer blocks anything, so it stays as a documented dead end.
+  "twice":     (CUBE_MM_TWICE,    dict(mat="rand", times=2, xfail="initVal=0 reads a C that is not ours")),
+  "twice_tf":  (CUBE_MM_TWICE_TF, dict(mat="rand", times=2, xfail="source=1 initVal=0 reads -1.36e38")),
+  "twice_tt":  (CUBE_MM_TWICE_TT, dict(mat="rand", times=2, xfail="initVal=1 clears C instead of adding")),
+  "k32":       (CUBE_K32,       dict(mat="k32", xfail="pre-srcStride form, superseded by k32e")),
+  "k32b":      (CUBE_K32B,      dict(mat="k32b", xfail="two accumulating mads, and accumulation is shut")),
+  "k32d":      (CUBE_K32D,      dict(mat="k32b", xfail="srcStride=0 reads fragment 0 twice, measured 2*A0B0")),
   "k32e":      (CUBE_K32E,      dict(mat="k32b")),   # srcStride=1: the next 512B as the second fragment
   "k32f":      (CUBE_K32F,      dict(mat="k32b")),   # two explicit LoadData calls, no unit guesswork
   "k64":       (CUBE_K64,       dict(mat="k64")),    # the same form at four fragments: where does one mad stop
@@ -1176,12 +1179,17 @@ CUBE_RUNGS = {
   "emit_k1024": (None,          dict(nk=64,  gen=dict(k=1024))),
   # M/N > 16, one axis at a time, k held at 16 where a 16-wide row is exactly a fractal row
   "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
-  "n32":       (_mn("cube_n32", 16, 32, 16), dict(mn=(16, 32, 16), bstack=True)),
-  "mn32":      (_mn("cube_mn32", 32, 32, 16), dict(mn=(32, 32, 16), bstack=True)),
+  # one mad with n>16, and the same shape placed by pitch: both lose bursts on the way out, see tile_n2f
+  "n32":       (_mn("cube_n32", 16, 32, 16), dict(mn=(16, 32, 16), bstack=True,
+                                                  xfail="n>16 in one mad: the fixpipe writes 288 of 512 words")),
+  "mn32":      (_mn("cube_mn32", 32, 32, 16), dict(mn=(32, 32, 16), bstack=True,
+                                                   xfail="n>16 in one mad, same burst loss as n32")),
   # the same shapes done the way the card agrees with: a loop of 16x16 mads, one L0C fractal each
   "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
-  "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16), bstack=True)),
-  "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16), bstack=True)),
+  "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16), bstack=True,
+                                                    xfail="dstStride as GM pitch drops bursts; tile_n2f is the way")),
+  "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16), bstack=True,
+                                                    xfail="dstStride as GM pitch drops bursts; tile_2x2f is the way")),
   # the same tiling with the output left in fractal order: no pitch, one proven 16x16 copy per fractal
   "tile_n2f":  (_tiled("cube_mm2nf", 1, 2, 16, frac=True), dict(mn=(16, 32, 16), bstack=True, fracout=True)),
   "tile_2x2f": (_tiled("cube_mm4f", 2, 2, 16, frac=True), dict(mn=(32, 32, 16), bstack=True, fracout=True)),
