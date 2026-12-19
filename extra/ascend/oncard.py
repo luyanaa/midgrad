@@ -1255,6 +1255,10 @@ CUBE_RUNGS = {
   "tensor_64": (None,           dict(tensor=(64, 64, 64))),
   # and the rearrangement on its own, since a wrong pack and a wrong kernel look identical from outside
   "mm_hook":   (None,           dict(hook=True)),     # `a @ b` through the matmul hook, including a refusal
+  # the same matmul, but as a kernel in the graph (UOp.custom_kernel) instead of an eager launch
+  "graph_mm":  (None,           dict(graph=True)),
+  # and what that buys: matmul -> +1 -> relu in *one* realize, which the eager launch cannot do
+  "graph_fuse": (None,          dict(graph="fuse")),
   "pack_32":   (None,           dict(pack=(32, 32))),
   # 64x64 is the size that caught the split-grid bug in the per-lane path: 32x32 is one grid axis, 64x64 is
   # 2x4, and substituting one loop counter for both axes walked only the diagonal
@@ -1376,6 +1380,47 @@ def _hook_rung(name: str) -> int:
   return 0 if not bad else 1
 
 
+def _graph_rung(name: str, fuse: bool = False) -> int:
+  """The cube matmul as a kernel in the graph (`UOp.custom_kernel`), not an eager launch.
+
+  Two questions, and the second is the one that made this worth building: (1) are the numbers the same as the
+  eager path's, at tiles that need tiling; (2) does a matmul followed by arithmetic cost *one* realize with
+  two kernels instead of a sync per step -- the hook used to be a sync point by construction.
+  """
+  import os
+  os.environ["A_CUBE_GRAPH"] = "1"      # read when the hook runs, but set before the device anyway
+  import numpy as np
+  from tinygrad import Device, Tensor, dtypes
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  from extra.ascend.cube_graph import cube_matmul
+  shapes = ((16, 16, 16), (32, 32, 32), (16, 48, 32), (64, 64, 64)) if not fuse else ((32, 32, 32), (64, 64, 64))
+  out, bad = [], 0
+  for (m, n, k) in shapes:
+    i, j = np.indices((m, k)); kk, ll = np.indices((k, n))
+    a = (((i * 3 + j) % 5).astype(np.float16)); b = (((kk + ll * 2) % 7).astype(np.float16))
+    ta, tb = Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")
+    want = a.astype(np.float32) @ b.astype(np.float32)
+    if not fuse:
+      got = cube_matmul(ta, tb).numpy()
+    else:
+      # one realize: the cube kernel stores the tile, then the same realize reads it for +1 and relu
+      t = cube_matmul(ta, tb)
+      before = len(dev.launches)
+      got = (t + 1.0).relu().numpy()
+      nlaunch = len(dev.launches) - before
+      want = np.maximum(want + 1.0, 0.0)
+      out.append(f"{m}x{n}x{k} fused {nlaunch} launches")
+    mx = float(np.abs(got - want).max())
+    ok = mx <= 1e-2
+    bad += 0 if ok else 1
+    out.append(f"{m}x{n}x{k} {'ok' if ok else f'WRONG {mx:g}'}")
+  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out))
+  return 0 if not bad else 1
+
+
 def _pack_rung(name: str, m: int = 64, k: int = 64, xfail: str | None = None) -> int:
   """Just the rearrangement, no cube: is the fractal packing on the device the same as numpy's?
 
@@ -1413,6 +1458,7 @@ def cube_rung(name:str) -> int:
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
   if spec.get("hook"): return _hook_rung(name)
+  if spec.get("graph"): return _graph_rung(name, fuse=spec["graph"] == "fuse")
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
     return _tensor_rung(name, *(ten if isinstance(ten, tuple) else ()), xfail=spec.get("xfail"))

@@ -1,11 +1,12 @@
 from __future__ import annotations
-import os, pathlib, shlex, shutil, subprocess, tempfile
+import os, pathlib, re, shlex, shutil, subprocess, tempfile
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import GroupOp
 from tinygrad.helpers import getenv, prod, round_up, DEBUG, cpu_objdump
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.renderer import cce_vec
+from tinygrad.renderer.cce_cube import cube_mm_src
 from tinygrad.runtime.support import cce_arch
 from tinygrad.uop.ops import Ops, UOp
 
@@ -18,6 +19,18 @@ from tinygrad.uop.ops import Ops, UOp
 # UB layout. Phase 1 does one tile per launch: the whole buffer has to fit in UB.
 
 LANES = getenv("A_LANES", 32)  # elements one aicore handles per launch, the lane loop below runs LANES times
+
+def cube_tile(function_name:str) -> tuple[int,int,int] | None:
+  """(m, n, k) if this kernel is a cube matmul, else None.
+
+  It is read off the kernel's *name*, because that is the one part of a kernel the renderer still receives
+  intact: the body has already been lowered to address arithmetic over flat buffers and every UOp's shape is
+  (), so m/n/k cannot be recovered from it (see extra/ascend/ARCHS.md, two probes). A hand-written kernel
+  (extra/ascend/cube_graph.py) therefore names itself `cce_cube_mm<m>_<n>_<k>__s<bytes>`: the tile in the
+  name, and the `__s` suffix is the scratch pointer the runtime appends (see AscendProgram).
+  """
+  hit = re.match(r"cce_cube_mm(\d+)_(\d+)_(\d+)", function_name)
+  return (int(hit.group(1)), int(hit.group(2)), int(hit.group(3))) if hit is not None else None
 
 def find_ccec() -> str:
   if (p:=getenv("CCEC", "")): return p
@@ -273,6 +286,10 @@ class CCERenderer(CStyleLanguage):
 
   def render_kernel(self, function_name:str, kernel:list[str], bufs:list[tuple[str,tuple[UOp,bool]]], uops:list[UOp],
                     prefix:list[str]|None=None) -> str:
+    # a cube matmul hands its tile over as a marker and gets a whole AIC kernel back; the body it wrote is
+    # only there to make the buffers the program's parameters, and it is not rendered at all
+    if (mm:=cube_tile(function_name)) is not None:
+      return cube_mm_src(function_name, *mm, dtype_in="float16", dtype_out="float32", layout="rowmajor", out_layout="rowmajor")
     plan = self._vec_plan(uops)
     if plan is None and self._uses_scalar_fp(uops):
       self.arch_info.require_scalar_fp("the kernel body computes on floats element by element")

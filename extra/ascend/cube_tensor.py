@@ -202,7 +202,11 @@ def install_matmul_hook() -> None:
 
   def matmul(self, x, reverse=False, dtype=None):
     a, b = (x, self) if reverse else (self, x)
-    if _cube_ok(a, b): return cube_mm(a, b)
+    if _cube_ok(a, b):
+      # A_CUBE_GRAPH picks the scheduler path (one kernel in the graph) over the eager launch; both are
+      # measured on the card, and cube_graph explains why the former is the one that can fuse
+      from extra.ascend.cube_graph import cube_ok as graph_ok, cube_matmul
+      return cube_matmul(a, b) if graph_ok(a, b) else cube_mm(a, b)
     return orig(self, x, reverse=reverse, dtype=dtype)
 
   # patching the mixin is not enough: tinygrad's mixins are assembled into Tensor at class creation, so
