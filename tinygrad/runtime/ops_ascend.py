@@ -211,6 +211,14 @@ class AscendDevice(Compiled):
       try: prof.require_ascendc()
       except cce_arch.ArchNotSupported as asm_err: raise RuntimeError(f"ASCEND: {arch} can not be targeted.\n  - {raw_err}\n  - {asm_err}") from None
     if self.mock: return super().__init__(device, HostAllocator(self), MockAscendProgram, arch=arch)
+    if getenv("A_CUBE_MM", 0):
+      # the cube hook lives in extra/ascend and needs a live device, so it is imported here rather than at
+      # module import: that would be a cycle, and a machine without the extra is still a valid Ascend device
+      try:
+        from extra.ascend.cube_tensor import install_matmul_hook
+        install_matmul_hook()
+      except Exception as e:
+        raise RuntimeError(f"ASCEND: A_CUBE_MM=1 but the cube hook did not install: {e}") from e
     if not os.path.exists("/dev/davinci_manager"): raise RuntimeError("ASCEND: no /dev/davinci_manager, use A_MOCK=1 to compile without a device")
     rt("rtSetDevice", ctypes.c_int(int(device.split(":")[1]) if ":" in device else 0))
     stream = ctypes.c_void_p()

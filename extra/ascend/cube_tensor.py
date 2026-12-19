@@ -27,7 +27,7 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.uop.ops import UOp
 from tinygrad.helpers import DEBUG
 from tinygrad.renderer.cce import CCECompiler
-from tinygrad.renderer.cce_cube import FRACTAL, cube_mm_src
+from tinygrad.renderer.cce_cube import FRACTAL, cube_mm_bytes, cube_mm_src
 from tinygrad.runtime import ops_ascend as ops
 from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
 
@@ -150,3 +150,44 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   t = _stamp(t, "sync", acc)
   if _TIMING: print("CUBE mm phases (us): " + " ".join(f"{k}={v:.0f}" for k, v in acc.items()))
   return out
+
+
+def _cube_ok(a: Tensor, b: Tensor) -> bool:
+  """Is this matmul inside what the cube has been measured to do, on this device, with these dtypes?"""
+  from tinygrad.helpers import getenv
+  if not getenv("A_CUBE_MM", 0): return False
+  try:
+    if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]: return False
+    if a.dtype is not dtypes.float16 or b.dtype is not dtypes.float16: return False
+    if str(a.device) != str(b.device) or not str(a.device).startswith("ASCEND"): return False
+    m, k = a.shape
+    cube_mm_bytes(m, b.shape[1], k)      # raises when the tile does not fit in L0A/L0B/L0C
+    return True
+  except Exception:
+    return False
+
+
+def install_matmul_hook() -> None:
+  """Route `a @ b` to the cube for the shapes it can serve; everything else falls through untouched.
+
+  A renderer-level swap is the cleaner place and it is the goal, but the kernel needs a fourth pointer for the
+  1KB scratch the fixpipe lands in, and tinygrad packs launch arguments from the buffers it knows about. Until
+  the runtime hands out that scratch (the symbol-name side channel `__b<blocks>` shows how), the honest place is
+  one wrapper on the Python side: same rule for every caller, and a shape/dtype/device check that says no
+  instead of guessing.
+
+  Off by default (`A_CUBE_MM=1` turns it on): the results are more accurate than the vector path (fp16 in, fp32
+  accumulate) but they are different code, and nobody should discover that by surprise.
+  """
+  from tinygrad.mixin.op import OpMixin
+  if getattr(OpMixin.matmul, "_cce_cube", False): return
+  orig = OpMixin.matmul
+
+  def matmul(self, x, reverse=False, dtype=None):
+    a, b = (x, self) if reverse else (self, x)
+    if _cube_ok(a, b): return cube_mm(a, b)
+    return orig(self, x, reverse=reverse, dtype=dtype)
+
+  matmul._cce_cube = True       # type: ignore[attr-defined]
+  OpMixin.matmul = matmul       # type: ignore[method-assign]
+  if DEBUG >= 1: print("ASCEND cube: matmul hook installed, fp16 tiles go to the cube")

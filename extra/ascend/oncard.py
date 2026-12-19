@@ -1254,6 +1254,7 @@ CUBE_RUNGS = {
   # the same path at a size where the tiling matters: 4x4 output fractals, one launch
   "tensor_64": (None,           dict(tensor=(64, 64, 64))),
   # and the rearrangement on its own, since a wrong pack and a wrong kernel look identical from outside
+  "mm_hook":   (None,           dict(hook=True)),     # `a @ b` through the matmul hook, including a refusal
   "pack_32":   (None,           dict(pack=(32, 32))),
   # 64x64 is the size that caught the split-grid bug in the per-lane path: 32x32 is one grid axis, 64x64 is
   # 2x4, and substituting one loop counter for both axes walked only the diagonal
@@ -1333,6 +1334,37 @@ def _k_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
   return ", ".join(n for n, c in cands.items() if np.allclose(c, O, atol=1e-2)) or \
          "none of the obvious k-tiling mistakes fits"
 
+def _hook_rung(name: str) -> int:
+  """`a @ b` with the hook on: does a plain matmul reach the cube, and is it right?
+
+  Two shapes the cube takes, plus one it must refuse (24 is not a multiple of 16) so the fallthrough is checked
+  too -- a hook that swallows every matmul would look identical on the sizes that pass.
+  """
+  import os
+  import numpy as np
+  from tinygrad import Device, Tensor, dtypes
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  os.environ["A_CUBE_MM"] = "1"
+  from extra.ascend.cube_tensor import install_matmul_hook
+  install_matmul_hook()
+  out, bad = [], 0
+  for (m, n, k, want_cube) in ((32, 32, 32, True), (64, 64, 64, True), (24, 24, 24, False)):
+    i, j = np.indices((m, k)); kk, ll = np.indices((k, n))
+    a = ((i * 3 + j) % 5).astype(np.float16)
+    b = ((kk + ll * 2) % 7).astype(np.float16)
+    want = a.astype(np.float32) @ b.astype(np.float32)
+    got = (Tensor(a, device="ASCEND") @ Tensor(b, device="ASCEND")).numpy()
+    mx = float(np.abs(got - want).max())
+    ok = mx <= (1e-2 if want_cube else 0.5)      # the fallback path accumulates in fp16, so it rounds
+    bad += 0 if ok else 1
+    out.append(f"{m}x{n}x{k}{'' if want_cube else ' (fallback)'} {'ok' if ok else f'WRONG {mx:g}'}")
+  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out))
+  return 0 if not bad else 1
+
+
 def _pack_rung(name: str, m: int = 64, k: int = 64, xfail: str | None = None) -> int:
   """Just the rearrangement, no cube: is the fractal packing on the device the same as numpy's?
 
@@ -1369,6 +1401,7 @@ def cube_rung(name:str) -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
+  if spec.get("hook"): return _hook_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
     return _tensor_rung(name, *(ten if isinstance(ten, tuple) else ()), xfail=spec.get("xfail"))
