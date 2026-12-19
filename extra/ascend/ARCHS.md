@@ -517,6 +517,23 @@ grid 大于一次 launch 的块数，且形状要能触发 grid 拆轴。
 | 逐 lane 路径只认一个 local 轴 | `local_max=(LANES,1,1)`；把三条轴放宽会同时弄坏 32×32 的 pack 和 `permute` 向量例 | 保持 `(LANES,1,1)`，`tensor_wd`（16×48 打包需要 3 轴）标 XFAIL |
 | 三轴 local 的形状无法渲染 | `cannot limit dim dims=(8, 3, 4), max_sizes=(32, 1, 1)` | 同上；**cube 内核本身是精确的**（`emit_wide`） |
 
+### 透明化走到哪一步：内核自己打包，输出还是 fractal-major
+
+`cube_mm_src(..., layout="rowmajor")` 现在接受**普通 row-major** 的 A[m,k] 和 B[k,n]，打包由内核自己做：
+
+* 一个 fractal 就是 16 行 × 16 个元素，行间距离是矩阵的行 pitch —— 这正是 `DataCopyParams` 描述的东西，
+  所以 `DataCopy(l1a[off], ga[gmoff], DataCopyParams(16, 1, gap, 0))` 一次搬一个 fractal；
+* 之后每个 fractal 一次 `LoadData` 进 L0 的对应位置（`16*k*i + 256*t`），mad 与出盘不变。
+
+卡上判据：`emit_row`（32×32×32）、`emit_row64`（64×48×64）**都是 `max_abs_err=0`**。因此
+`extra/ascend/cube_tensor.cube_mm` 已经不再在 host 侧打包：它把 row-major 张量直接交给内核，只剩
+"fractal-major 结果 → 矩阵"这一处重排（在设备上做，走的就是刚修好的那条拷贝路径）。
+
+**还差最后一步才能做到 renderer 级替换**：出盘必须是 row-major 的行宽（n 元），而 fixpipe 目前只会按
+fractal 落盘；用 `dstStride` 当"目标行 pitch"去摆宽输出会**丢 burst**（`tile_n2`：512 字只写进 272~288）。
+下一步要定的是这个参数的语义（单位是 32B block 还是元素）或者改用 "L0C → 1KB scratch → 2D DMA 出盘" 的
+两段式。在这之前，`Ops.CALL` 这条路只能在 Tensor 层接，不能在 `render_kernel` 里整核替换。
+
 ### 为什么不走 `Ops.WMMA`
 
 tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
