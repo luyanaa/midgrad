@@ -129,19 +129,18 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
     buf = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
     buf.allocate()
     # the scratch the fixpipe lands in before the 2D DMA moves it: the same size, one scratch per ring slot
-    scratch = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
-    scratch.allocate()
-    ring.append((buf, scratch, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(m, n))))
-  c_buf, s_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
+    ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(m, n))))
+  c_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
   _OUT_IDX[key] += 1
   t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
-  sym = f"cce_cube_mm{m}_{n}_{k}"
+  # the `__s<bytes>` suffix is how a kernel asks the runtime for its scratch pointer; see AscendProgram
+  sym = f"cce_cube_mm{m}_{n}_{k}__s{m * n * dtypes.float32.itemsize}"
   _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor",
                                                          out_layout="rowmajor"))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
-  args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf, s_buf))
+  args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
   cbuf = ctypes.create_string_buffer(args, len(args))        # a stack copy is fine: rtKernelLaunch copies it
   ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
          ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))

@@ -157,10 +157,17 @@ class AscendProgram(Program['AscendDevice']):
     # the symbol cannot (rtFunctionRegister looks the kernel up by exactly this string).
     hit = re.search(re.escape(obj.name.encode()) + rb"__b(\d+)\x00", obj.lib)
     self.blocks, self.symbol = (int(hit.group(1)), (hit.group(0)[:-1]).decode()) if hit else (None, obj.name)
+    # `__s<bytes>` asks the runtime for a scratch pointer of that size, appended after the kernel's own
+    # arguments. Same side channel, same reason: the renderer knows how much scratch a kernel needs and
+    # tinygrad only packs the buffers it knows about, so the number travels in the symbol.
+    hit = re.search(re.escape(obj.name.encode()) + rb"__s(\d+)\x00", obj.lib)
+    self.scratch = int(hit.group(1)) if hit else 0
+    if hit: self.symbol = self.symbol.replace(hit.group(0)[:-1].decode()[len(obj.name):], "")
     self.stub = dev.register_kernel(self.symbol, obj.lib)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:
     buf, grid = pack_params(args, self.signature), int(prod(global_size))
+    if self.scratch: buf += struct.pack("Q", self.dev.scratch(self.scratch))
     # `asked` is what tinygrad wanted, `blocks` what this launch carries: an unrolled kernel ships its own
     # count (each block then covers several tinygrad blocks), and A_GRID can clamp it to the cores.
     blocks, asked = (self.blocks or grid), grid
@@ -194,6 +201,7 @@ class AscendDevice(Compiled):
   # selection is by trial: CCERenderer refuses the ascendc tier, CCEAscendCRenderer refuses everything
   # else, so the arch decides which emitter runs. A_ASCENDC=1 forces AscendC where both work.
   renderers = [CCEAscendCRenderer, CCERenderer] if getenv("A_ASCENDC", 0) else [CCERenderer, CCEAscendCRenderer]
+  _scratch: dict[tuple[str, int], int] = {}   # (device name, bytes) -> address, kept for the life of the process
 
   def __init__(self, device:str=""):
     # emit-only unless explicitly asked for, so a machine without a driver never silently picks this device
@@ -226,6 +234,20 @@ class AscendDevice(Compiled):
     # keep the handle itself: c_void_p(c_void_p(...)) is a TypeError ("cannot be converted to pointer")
     self.stream = stream.value
     super().__init__(device, AscendAllocator(self), AscendProgram, arch=arch)
+
+  def scratch(self, size:int) -> int:
+    """A device buffer of `size` bytes for kernels that need somewhere to put a tile mid-kernel.
+
+    Cached by size and never freed: the kernel that asked for it is cached too (tinygrad compiles once per
+    shape), so the second call must get a buffer that is still alive. A bump allocator inside one block would
+    save the small allocation and cost the bookkeeping; the card's allocator is not the bottleneck here.
+    """
+    key = (self.device, size)
+    if (hit := AscendDevice._scratch.get(key)) is None:
+      ptr = ctypes.c_void_p()
+      rt("rtMalloc", ctypes.byref(ptr), ctypes.c_uint64(size), ctypes.c_int(RT_MEMORY_HBM), ctypes.c_uint16(0))
+      AscendDevice._scratch[key] = hit = ptr.value
+    return hit
 
   def register_kernel(self, name:str, lib:bytes) -> int:
     """The stub for one ELF, cached on the *binary*, not on the name.
