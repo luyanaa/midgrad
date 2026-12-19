@@ -700,3 +700,49 @@ vector step      1.75 ms   9.14 ms     ← 同一份代码，差 5 倍
 ② 每一步剩下的 3 ms 花在逐元素链的 realize 上，与 cube 无关。要让它变成有意义的比较，必须先解决
 "cube 不是图里的算子"这件事——即 `Ops.CALL` + `UPat.native("cube_mm")` 执行器那条路，让
 bias/relu/cast 和它一起落进同一次 realize。
+
+## 透明化的落点：渲染器换不了核（离线实测，2026-12）
+
+上一轮把"renderer 换核"写成待办，落点是 `CCERenderer.extra_matcher`：认出"整个 kernel 就是
+`c[i,j]=sum_k a[i,k]*b[k,j]`"，直接吐 `cube_mm_src`。**这条路是死的**，两个探针各自给出了理由。
+
+**探针一：`extra_matcher` 触发的时候，reduce 已经不在了。** 把一个只打印的 `PatternMatcher` 挂到
+`CCERenderer.extra_matcher` 上，跑 16³ 的 `a @ b`（`A_MOCK=1 A_ARCH=dav-m300`，`PARALLEL=0`）：
+
+```
+HIT store srcs=['Ops.INDEX', 'Ops.ADD']     ← 5 个 STORE，值全是 ADD 链
+CNT: [0, 5]                                  ← REDUCE 命中 0 次
+```
+
+即 `pm_final_rewrite` 里 reduce 已经被展开成 k 项的 `ADD` 链，形状（m/n/k）在索引里，识别等于从
+`ADD` 链反推——比在张量图上认要难，也没有"整块"的概念了。
+
+**探针二：`lower_sink`（张量级、未线性化）里 REDUCE 还在，但形状只剩 loop 的大小。**
+
+```
+UOp(Ops.SINK, arg=KernelInfo(name='test', ...), src=(
+  UOp(Ops.END, src=(UOp(Ops.STORE, src=(
+    UOp(Ops.INDEX, src=(UOp(Ops.PARAM, arg=ParamArg(0,...)),          ← c
+                        UOp(Ops.ADD, src=(x6:=UOp(Ops.MUL, src=(x7:=UOp(Ops.RANGE, arg=(AxisType.WEAK, 1), src=(x8:=UOp(Ops.CONST, arg=16),)), x8)),
+                                          x9:=UOp(Ops.RANGE, arg=(AxisType.WEAK, 2), src=(x8,)))))),   ← c[i*16 + j]
+    UOp(Ops.REDUCE, arg=(Ops.ADD, 0), src=(UOp(Ops.MUL, src=(
+      UOp(Ops.INDEX, src=(UOp(Ops.PARAM, arg=ParamArg(1,...)),        ← a
+                          UOp(Ops.ADD, src=(x6, x15:=UOp(Ops.RANGE, arg=(AxisType.WEAK, 0), src=(x8,)))))),  ← a[i*16 + t]
+      UOp(Ops.INDEX, src=(UOp(Ops.PARAM, arg=ParamArg(2,...)),        ← b
+                          UOp(Ops.ADD, src=(UOp(Ops.MUL, src=(x15, x8)), x9))))),                       ← b[t*16 + j]
+      x15)),), x7, x9))))
+```
+
+这里能读出的关键事实，两条都很要命：
+
+1. **每个 UOp 的 `shape` 都是 `()`**。m/n/k 只以 `RANGE` 的 `src`（`CONST 16`）加上索引代数存在，
+   不再有 `(m,k)` 这样的形状。所以要认出 matmul，得反解 `i*k+t / t*n+j / i*n+j` 这套地址式。
+2. **`n == k` 时两个乘积被 CSE 合成同一个节点**（上面 `x6` 同时出现在 `c` 和 `a` 的索引里）。
+   也就是说同一段代码在 16×16×16 与 16×32×32 下长得不一样，识别器必须对"合并过的表达式"也成立。
+
+结论：渲染器这一层拿不到"这是一个 m×n×k 的 matmul"，因为它看到的已经是地址。**透明化真正的落点是
+图（scheduler 之前）**，也就是这份文档末尾提到的那条：`Ops.CALL` + 一个 native 执行器
+（`OPAQUE_CALL_BODIES` 里 `Ops.NATIVE` 是明确允许的 CALL body），或者暂时保留 Python 侧的
+`Tensor.matmul` hook。`lower_sink` 是退一步的选项：REDUCE 还在，可以只认"一个 STORE + REDUCE 在
+单 RANGE 上 + 三段索引是 matmul 地址式"，代价是要像 `stablehlo` 那样**自己造 PROGRAM**
+（`ProgramInfo`、`SOURCE`、`BINARY` 都要自己填）。
