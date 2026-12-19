@@ -89,23 +89,6 @@ def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
   return c.reshape(mi, ni, FRACTAL, FRACTAL).permute(0, 2, 1, 3).contiguous().reshape(m, n)
 
 
-def _pack_host(t: Tensor, mi: int, ni: int, kf: int, kind: str) -> Tensor:
-  """The same packing, done on the host, because the device copy is wrong above one fractal (see below).
-
-  `_pack_a`/`_pack_b` are the versions that should be used: they are ordinary tinygrad ops. They are also the
-  versions that produced a wrong answer at 64x64 while the cube kernel stayed exact, and the `pack_64` rung
-  isolates it to the copy: pack_32 matches numpy, pack_64 does not. A strided copy that silently misplaces
-  elements is worse than a slow one, so until that backend bug is fixed this path pays for a transfer instead
-  of trusting it. Delete this function the moment pack_64 passes.
-  """
-  arr = t.numpy()
-  if kind == "a":
-    packed = arr.reshape(mi, FRACTAL, kf, FRACTAL).transpose(0, 2, 1, 3).reshape(-1)
-  else:
-    packed = arr.reshape(kf, FRACTAL, ni, FRACTAL).transpose(2, 0, 1, 3).reshape(-1)
-  return Tensor(packed.copy(), device=str(t.device))
-
-
 def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   """c[m,n] fp32 = a[m,k] fp16 @ b[k,n] fp16, computed on the cube in one launch.
 
@@ -127,7 +110,7 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   # before doing it: the ops are no-ops in theory, and the timing says whether they are in practice
   a16 = a if a.dtype == dtypes.float16 else a.cast(dtypes.float16)
   b16 = b if b.dtype == dtypes.float16 else b.cast(dtypes.float16)
-  ap, bp = _pack_host(a16, mi, ni, kf, "a"), _pack_host(b16, mi, ni, kf, "b")
+  ap, bp = _pack_a(a16, mi, kf), _pack_b(b16, ni, kf)
   t = _stamp(t, "cast", acc)
   a_buf, b_buf = _buffer(ap), _buffer(bp)
   t = _stamp(t, "realize in", acc)
@@ -156,6 +139,4 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
   t = _stamp(t, "sync", acc)
   if _TIMING: print("CUBE mm phases (us): " + " ".join(f"{k}={v:.0f}" for k, v in acc.items()))
-  # the unpack is the same strided copy, so it goes through the host as well
-  return Tensor(out.numpy().reshape(mi, ni, FRACTAL, FRACTAL).transpose(0, 2, 1, 3).reshape(m, n),
-                device=str(a.device))
+  return _unpack_c(out, mi, ni, m, n)

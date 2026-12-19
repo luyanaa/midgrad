@@ -1227,10 +1227,9 @@ CUBE_RUNGS = {
   "tensor_64": (None,           dict(tensor=(64, 64, 64))),
   # and the rearrangement on its own, since a wrong pack and a wrong kernel look identical from outside
   "pack_32":   (None,           dict(pack=(32, 32))),
-  # 32 packs correctly and 64 does not: that is a strided-copy bug in this tinygrad fork, not the cube (the
-  # kernel is exact at both sizes). Marked so the table stays a gate, but the reason is a bug to fix, not a
-  # limit of the part -- cube_mm pays for a host transfer until this passes.
-  "pack_64":   (None,           dict(pack=(64, 64), xfail="device strided copy differs at 64x64: backend bug")),
+  # 64x64 is the size that caught the split-grid bug in the per-lane path: 32x32 is one grid axis, 64x64 is
+  # 2x4, and substituting one loop counter for both axes walked only the diagonal
+  "pack_64":   (None,           dict(pack=(64, 64))),
   "tensor_wd": (None,           dict(tensor=(16, 48, 32))),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
