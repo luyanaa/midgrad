@@ -180,14 +180,18 @@ def install_matmul_hook() -> None:
   accumulate) but they are different code, and nobody should discover that by surprise.
   """
   from tinygrad.mixin.op import OpMixin
-  if getattr(OpMixin.matmul, "_cce_cube", False): return
-  orig = OpMixin.matmul
+  from tinygrad.tensor import Tensor
+  if getattr(Tensor.matmul, "_cce_cube", False): return
+  orig = Tensor.matmul
 
   def matmul(self, x, reverse=False, dtype=None):
     a, b = (x, self) if reverse else (self, x)
     if _cube_ok(a, b): return cube_mm(a, b)
     return orig(self, x, reverse=reverse, dtype=dtype)
 
+  # patching the mixin is not enough: tinygrad's mixins are assembled into Tensor at class creation, so
+  # Tensor.matmul is its own function object and `a @ b` never looks at OpMixin again
   matmul._cce_cube = True       # type: ignore[attr-defined]
-  OpMixin.matmul = matmul       # type: ignore[method-assign]
+  Tensor.matmul = matmul        # type: ignore[method-assign]
+  if hasattr(OpMixin, "matmul"): OpMixin.matmul = matmul   # type: ignore[method-assign]
   if DEBUG >= 1: print("ASCEND cube: matmul hook installed, fp16 tiles go to the cube")
