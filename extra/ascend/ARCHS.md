@@ -541,10 +541,25 @@ grid 大于一次 launch 的块数，且形状要能触发 grid 拆轴。
 四条结果一模一样，说明 fixpipe **在建这个范围里根本不看 stride**，它把 16×16 fractal 当成一个连续的
 1KB 块写出去。已验证的 16×16 出盘里的那个 `2` 也不是 pitch（64B 行、本来就没得 stride）。
 
-所以宽输出的唯一出路是**两段式**：`L0C → 1KB GM scratch → 2D DMA 到真正的输出`（多一次 GM 往返，全在
-同一个 kernel 内，代价是输出 tile 的 1KB/fractal）。这需要给内核多传一个 scratch 指针——在 renderer 换核
-的方案里就是多一个 allocator 分配。在此之前，`Ops.CALL` 只能在 Tensor 层接（现在的 `cube_mm`），
-不能在 `render_kernel` 里整核替换。
+所以宽输出走**两段式**，已经做出来并在卡上验过：
+
+```
+fixpipe:  L0C -> gs[fractal]        每个 16x16 落成一个连续 1KB 块（scratch 在 GM）
+同步:     SetFlag/WaitFlag<FIX_MTE2>
+搬入 UB:  DataCopy(ubc[..], gs[..],   DataCopyParams(16, 行块数, 0, 0))     // 16 行 burst
+搬出:     DataCopy(gc[行偏移], ubc[..], DataCopyParams(16, 行块数, 0, gap))  // gap = n 行宽 - 64B
+```
+
+判据：`emit_rm`（32×32×32）、`emit_rm64`（64×48×64）**都是 `max_abs_err=0`**，而参考值就是普通 row-major
+的 `A @ B`——没有 fractal 重排。多出来的代价只有一个 1KB/fractal 的 GM 往返。
+
+于是内核签名终于是**一个普通 matmul**：`(a, b, c, s)`，A[m,k]、B[k,n]、C[m,n] 全 row-major，`s` 是
+m*n 元素的 scratch。`extra/ascend/cube_tensor.cube_mm` 已经切到这个形态：launch 之后**没有任何重排**，
+`tensor`（16³）与 `tensor_64`（64×64×64）仍精确。
+
+**renderer 换核还差的一件事**：tinygrad 按它知道的 buffer 打包 launch 参数，第 4 个 scratch 指针它不会给。
+可行的接法已经有先例——现在就是靠符号名里的 `__b<blocks>` 把"一次 launch 装几个 block"从渲染器传给运行时；
+同样可以在符号名里带 `__s<bytes>`，由 `AscendProgram.__call__` 在参数尾巴上追加设备侧 scratch 地址。
 
 ### 为什么不走 `Ops.WMMA`
 
