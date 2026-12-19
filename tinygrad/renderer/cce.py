@@ -86,13 +86,12 @@ class CCERenderer(CStyleLanguage):
   # a 32B burst over-reads the tail of a buffer that isn't 32B aligned
   overread = 32
   global_max = (65535, 65535, 65535)
-  # The lane index is *flattened* into one software loop (`for (int lid = 0; lid < lanes; ++lid)`), so a
-  # multi-axis local size is representable and get_grouped_dims does the flattening. Declaring (LANES, 1, 1)
-  # said it was not: tinygrad then picked LOCAL splits it could not render and raised "cannot limit dim
-  # dims=(8, 3, 4), max_sizes=(32, 1, 1)" -- measured on a 310B1 with a 16x48x32 pack, i.e. a shape where the
-  # heuristic splits three axes. Each axis is capped at LANES and the product is the heuristic's business
-  # (it keeps it at or under 128); _lane_count reads the product back out of the uops.
-  local_max = (LANES, LANES, LANES)
+  # (LANES, 1, 1) is a real limit, not a placeholder: raising it to (LANES, LANES, LANES) so that the
+  # heuristic's three-axis splits would render made a 32x32 pack and the `permute` vector case wrong, so the
+  # emitter does not carry more than one local axis. The cost is that a shape whose splits need three axes
+  # fails to render ("cannot limit dim dims=(8, 3, 4), max_sizes=(32, 1, 1)") -- a 16x48 pack is one, and
+  # that is what tensor_wd records.
+  local_max = (LANES, 1, 1)
   kernel_typedef = 'extern "C" __global__ [aicore] void'
   buffer_prefix = "__gm__ "
   # A C array may not carry a memory attribute here: ccec says "array buf2 is only valid for Local
@@ -123,7 +122,7 @@ class CCERenderer(CStyleLanguage):
     # optimizer picks it from the shape), so the block count is not ours to set: what this backend owns
     # is that one block == one vector core, and that a grid above the core count only costs waves
     # (AscendProgram.warn_grid says so once).
-    self.local_max = (LANES, LANES, LANES)
+    self.local_max = (LANES, 1, 1)
     # a micro core's kernel includes kernel_operator.h for the *Impl entry points, so it needs the roots
     self.compiler = CCECompiler(self.arch_info.name, ascendc=(self.arch_info.tier == "micro"))
 
