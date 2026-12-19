@@ -461,6 +461,33 @@ K 能到 1024 之后，剩下的 tile 轴只有 M/N。卡上的结论不是"能"
 2. **拟合器替我们说假话**：同一个 bug 让 `_mn_fit` 用全 1 参考去比，于是它对一个明显错的输出报
    "nd row-major 拟合"。**拟合器的输出必须能和同一条日志里的 `got/want` 对得上**，对不上就是 harness 有病。
 
+### 生成器现在出的是一整个 matmul（`dav-m300` 实测）
+
+`cce_cube.cube_mm_src(m, n, k)` 覆盖 m/n 为 16 的任意倍数、k 到 1024，一次 launch 就是一个完整 matmul：
+
+| rung | 形状 | 结果 |
+|---|---|---|
+| `emit_tile` | 32×32×32（4 个输出 fractal） | OK |
+| `emit_wide` | 16×48×64（3 个） | OK |
+| `emit_big` | 32×32×256 | OK |
+| `emit` / `emit_f16` | 16×16×16，fp32 / fp16 出 | OK（未变） |
+
+契约（都由 rung 反推，不是猜的）：输入 fractal-major（A `[m][k]`、B `[n][k]`），输出 fractal-major
+（`[m][n]`，每个 1KB）。越界（m/n 非 16 倍数、k>1024、L0A/L0B 超 64KB、L0C 超 128KB）直接 raise。
+
+### 从 Tensor 调：一条真实 matmul 已经走在 cube 上
+
+`extra/ascend/cube_tensor.cube_mm(a, b)` 接受任意合法形状，`tensor`/`tensor_wd`/`tensor_64` 全部
+`max_abs_err=0`——**64×64×64 两次 Tensor 进、一次 launch、16 个输出 fractal**。
+
+但这条路上现在有一个**本仓库的 bug**，不是硬件的：`pack_32` 与 numpy 完全一致，`pack_64` 不一致。
+也就是说 64×64 的 `reshape+permute+contiguous` 在 ASCEND 后端上把元素搬错了位置（`tensor_wd` 更早就
+报过 `cannot limit dim dims=(8,3,4), max_sizes=(32,1,1)`，同一个方向）。所以 `cube_mm` 暂时改走
+host 侧打包 + 传输，并在注释里写明"`pack_64` 一过就删掉 `_pack_host`"。
+
+**这比它听起来重要**：一个静默搬错位置的分块拷贝，会让任何真实模型的重排结果错，而 cube 内核本身是
+精确的——这正是最容易被误判成"硬件不行"的那类失败。
+
 ### 为什么不走 `Ops.WMMA`
 
 tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
