@@ -1341,13 +1341,16 @@ def _hook_rung(name: str) -> int:
   too -- a hook that swallows every matmul would look identical on the sizes that pass.
   """
   import os
+  # before anything imports helpers' env cache: tinygrad's getenv is functools.cache'd, so the first read of a
+  # key wins for the life of the process. Opening the device reads A_CUBE_MM, so setting it after that (which is
+  # what this rung used to do) leaves the gate reading a cached 0 and the hook silently never fires.
+  os.environ["A_CUBE_MM"] = "1"
   import numpy as np
   from tinygrad import Device, Tensor, dtypes
   dev = Device["ASCEND"]
   if getattr(dev, "mock", False):
     print(f"CUBE {name}|COMPILED|mock, nothing executed")
     return 0
-  os.environ["A_CUBE_MM"] = "1"
   from extra.ascend.cube_tensor import install_matmul_hook
   install_matmul_hook()
   # the refusal case is fp32, not a shape: an fp16 matmul that the hook refuses falls through to the vector
