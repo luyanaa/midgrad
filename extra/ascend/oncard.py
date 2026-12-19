@@ -1188,6 +1188,16 @@ CUBE_RUNGS = {
                          "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[0], l0a[0], l0b[0], mp);\n"
                          "  MmadParams mq(16, 16, 16, 0, false, true);\n  Mmad(l0c[256], l0a[0], l0b[0], mq);\n",
                          "  DataCopy(gc[0], l0c[0], CO12Dst(16, 16));\n"), dict(mn=(16, 16, 16))),
+  # bis_sub differs from the verified mm in two places, so try each one alone
+  "bis_nosub": (_variant("cube_bis_nosub", 1, 1, 16,
+                         "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c, l0a, l0b, mp);\n",
+                         "  DataCopy(gc, l0c, CO12Dst(16, 16));\n"), dict(mn=(16, 16, 16))),
+  "bis_submad": (_variant("cube_bis_submad", 1, 1, 16,
+                          "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[0], l0a[0], l0b[0], mp);\n",
+                          "  DataCopy(gc, l0c, CO12DstBlk());\n"), dict(mn=(16, 16, 16))),
+  "bis_subcpy": (_variant("cube_bis_subcpy", 1, 1, 16,
+                          "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c, l0a, l0b, mp);\n",
+                          "  DataCopy(gc[0], l0c[0], CO12DstBlk());\n"), dict(mn=(16, 16, 16))),
   # one mad, but into the *second* L0C fractal and read back from there: is L0C offset 1KB addressable?
   "bis_off":   (_variant("cube_bis_off", 1, 1, 16,
                          "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[256], l0a[0], l0b[0], mp);\n",
