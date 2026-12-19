@@ -428,6 +428,39 @@ M / MTE1 / MTE2 各自排队，无 flag 时指令**可以任意顺序执行**。
 
 判据：`python extra/ascend/oncard.py --arch dav-m300 cube emit_k32 emit_k64 emit_k128 emit_k256 emit_k512 emit_k1024`。
 
+### M/N tiling：一次 mad 一个 16×16 输出 fractal（`dav-m300` 实测）
+
+K 能到 1024 之后，剩下的 tile 轴只有 M/N。卡上的结论不是"能"或"不能"，而是**两个轴不对称**：
+
+| rung | 形状 | 做法 | 结果 |
+|---|---|---|---|
+| `m32` | 32×16×16 | 一次 mad `m=32`（A 两个 fractal） | **OK**，`max_abs_err=0` |
+| `tile_m2` | 32×16×16 | 两次 `m=16` mad，各写自己的 L0C fractal | **OK** |
+| `n32` | 16×32×16 | 一次 mad `n=32` | WRONG，288/512 写，正确行散落 |
+| `tile_n2f` | 16×32×16 | 两次 `m=16,n=16` mad + 出盘按 fractal 拼 | **OK** |
+| `tile_2x2f` | 32×32×16 | 四次 mad | **OK**，1024/1024 |
+| `tile_2x2k32f` | 32×32×32 | 四次 mad，K=32，host 按 fractal 打包输入 | **OK** |
+
+所以排布规则是：
+
+1. **M 轴一次 mad 可以 >16**（`m32` 精确）；N 轴不行，必须按 16 切片。
+2. **L0C 的 1KB fractal 偏移是可寻址的**（`tile_m2`/`bis_off`）：每个 mad 写自己的 fractal 完全可行。
+3. **出盘必须按 fractal 拼**：把每个 16×16 fractal 用 `DataCopyCO12DstParams(16,16,2,...)` 落到下一个
+   1KB。用 `dstStride` 当"GM 行 pitch"去摆一个宽输出（`tile_n2`/`tile_2x2`）**会丢 burst**：512 个字
+   里只写进去 272~288，正确的行是散的，而 `touched` 看着像"写了一部分"，很容易误判成布局问题。
+4. **输入按 fractal 打包由 host 负责**：K>16 或 N>16 时，把切片排成连续的 16×16 tile，A 的顺序是
+   `[m fragment][k slice]`、B 是 `[n fragment][k slice]`，与 `LoadData` 的 `srcStride=1` 走法一致。
+
+判据：`python extra/ascend/oncard.py --arch dav-m300 cube m32 tile_m2 tile_n2f tile_2x2f tile_2x2k32f`。
+
+### 这一节踩的两个坑，都不是硬件
+
+1. **`if` 写成了两个而不是 `elif`**：`mn` 分支之后那个 `if ... else` 的 `else` 会把 `a`/`b` 换成
+   全 1 的 16×16，于是内核收到全 1、参考是真正的图案，读回来是一整片 16.0（= ones@ones，k=16）。
+   这个"常数 16"看上去像 L0C 残留/标志位问题，花了一整轮 bisect 才发现是 harness 自己。
+2. **拟合器替我们说假话**：同一个 bug 让 `_mn_fit` 用全 1 参考去比，于是它对一个明显错的输出报
+   "nd row-major 拟合"。**拟合器的输出必须能和同一条日志里的 `got/want` 对得上**，对不上就是 harness 有病。
+
 ### 为什么不走 `Ops.WMMA`
 
 tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
