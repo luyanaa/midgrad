@@ -1074,6 +1074,35 @@ def _tiled(sym: str, mi: int, ni: int, k: int) -> str:
 {mads}  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
 {outs}}}
 '''
+# Bisect the tiled path: the same skeleton, one variable at a time. A stale-L0C readback (16.0, the mm_ok
+# answer, showing up in a rung that never computes ones) means the fixpipe copied something our mad did not
+# write, so the question is which of {subscripting, two mads, two copies} breaks it.
+def _variant(sym: str, mi: int, ni: int, k: int, mads: str, outs: str) -> str:
+  ab, bb, fa, fb = mi * 16 * k * 2, k * ni * 16 * 2, mi * k // 16, ni * k // 16
+  return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {ab});
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {bb});
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {ab});
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {bb});
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {1024 * max(mi * ni, 4)});
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  DataCopy(l1a, ga, {mi * 16 * k});
+  DataCopy(l1b, gb, {k * ni * 16});
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+  LoadData2DParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;
+  ld.repeatTimes = {fa}; ld.srcStride = {1 if fa > 1 else 0}; ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);
+  ld.repeatTimes = {fb}; ld.srcStride = {1 if fb > 1 else 0}; ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+{mads}  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+{outs}}}
+'''
 def _mn_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray", m: int, n: int) -> str:
   """Which reading of the output buffer, if any, is the product.
 
@@ -1151,6 +1180,18 @@ CUBE_RUNGS = {
   "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
   "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16))),
   "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16))),
+  # the bisect: subscripts alone, then two mads, then two copies, each one variable away from a pass
+  "bis_sub":   (_variant("cube_bis_sub", 1, 1, 16,
+                         "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[0], l0a[0], l0b[0], mp);\n",
+                         "  DataCopy(gc[0], l0c[0], CO12Dst(16, 16));\n"), dict(mn=(16, 16, 16))),
+  "bis_2mad":  (_variant("cube_bis_2mad", 1, 1, 16,
+                         "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[0], l0a[0], l0b[0], mp);\n"
+                         "  MmadParams mq(16, 16, 16, 0, false, true);\n  Mmad(l0c[256], l0a[0], l0b[0], mq);\n",
+                         "  DataCopy(gc[0], l0c[0], CO12Dst(16, 16));\n"), dict(mn=(16, 16, 16))),
+  # one mad, but into the *second* L0C fractal and read back from there: is L0C offset 1KB addressable?
+  "bis_off":   (_variant("cube_bis_off", 1, 1, 16,
+                         "  MmadParams mp(16, 16, 16, 0, false, true);\n  Mmad(l0c[256], l0a[0], l0b[0], mp);\n",
+                         "  DataCopy(gc[0], l0c[256], CO12Dst(16, 16));\n"), dict(mn=(16, 16, 16))),
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
 }
