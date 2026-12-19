@@ -1144,7 +1144,8 @@ def cube_rung(name:str) -> int:
     print(f"CUBE {name}|COMPILED|mock, nothing executed")
     return 0
   expect = None
-  if (mode := spec.get("mat")) is not None:
+  # `nk` alone is enough to describe a stacked-K rung; `mat` names the pattern the reference is built from
+  if (mode := spec.get("mat")) is not None or spec.get("nk"):
     # small integers everywhere, so fp16 is exact and a tiling mistake cannot hide in rounding
     if (nk := spec.get("nk") or (4 if mode == "k64" else 2 if mode in ("k32", "k32b") else 0)):
       i, j = np.indices((16, 16 * nk)); kk, ll = np.indices((16 * nk, 16))
