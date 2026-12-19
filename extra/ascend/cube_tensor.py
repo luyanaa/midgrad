@@ -73,14 +73,19 @@ def _register(dev, sym: str, src: str) -> tuple:
 
 
 def _pack_a(a: Tensor, mi: int, kf: int) -> Tensor:
-  """[m][k] row-major -> [m fragment][k slice][16][16], the order LoadData walks with srcStride=1."""
+  """[m][k] row-major -> [m fragment][k slice][16][16].
+
+  cube_mm no longer needs this: the kernel packs its own operands with 2D DMAs (`layout="rowmajor"`). It stays
+  because the pack rungs use it, and because a wrong strided copy and a wrong matmul look identical from
+  outside -- that is exactly how the split-grid bug hid.
+  """
   # contiguous() is not decoration: the ASCEND backend refuses a non-contiguous view, and a permute alone is
   # exactly that. It is a copy, so it is measurable -- and it is the cost a renderer-level version would not pay.
   return a.reshape(mi, FRACTAL, kf, FRACTAL).permute(0, 2, 1, 3).contiguous().reshape(mi * kf * FRACTAL * FRACTAL)
 
 
 def _pack_b(b: Tensor, ni: int, kf: int) -> Tensor:
-  """[k][n] row-major -> [n fragment][k slice][16][16]; the k-major to n-major turn is the mad's job."""
+  """[k][n] row-major -> [n fragment][k slice][16][16]; kept for the pack rungs, see _pack_a."""
   return b.reshape(kf, FRACTAL, ni, FRACTAL).permute(2, 0, 1, 3).contiguous().reshape(ni * kf * FRACTAL * FRACTAL)
 
 
@@ -92,9 +97,10 @@ def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
 def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   """c[m,n] fp32 = a[m,k] fp16 @ b[k,n] fp16, computed on the cube in one launch.
 
-  m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). `a` and `b` are cast, packed
-  and realised here, so this is a synchronous step in the graph rather than a kernel the scheduler can fuse -- a
-  deliberate intermediate: the point is to have the cube inside tinygrad and measured.
+  m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). `a` and `b` go to the kernel
+  in plain row-major order -- it packs them itself -- so the only rearrangement left on this side is turning the
+  fractal-major result back into a matrix. `a` and `b` are cast and realised here, so this is a synchronous step
+  in the graph rather than a kernel the scheduler can fuse: a deliberate intermediate.
   """
   if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
     raise NotImplementedError(f"cube_mm takes a[m,k] and b[k,n], got {a.shape} and {b.shape}")
@@ -110,9 +116,8 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   # before doing it: the ops are no-ops in theory, and the timing says whether they are in practice
   a16 = a if a.dtype == dtypes.float16 else a.cast(dtypes.float16)
   b16 = b if b.dtype == dtypes.float16 else b.cast(dtypes.float16)
-  ap, bp = _pack_a(a16, mi, kf), _pack_b(b16, ni, kf)
   t = _stamp(t, "cast", acc)
-  a_buf, b_buf = _buffer(ap), _buffer(bp)
+  a_buf, b_buf = _buffer(a16), _buffer(b16)
   t = _stamp(t, "realize in", acc)
   # The output must not go through Tensor.empty(): its realize() walks the whole compile-and-launch stack to
   # produce a buffer nobody reads, and that phase measured 1.3-1.6ms -- six times everything else in this
@@ -128,7 +133,7 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   sym = f"cce_cube_mm{m}_{n}_{k}"
-  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k))
+  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor"))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
   args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
