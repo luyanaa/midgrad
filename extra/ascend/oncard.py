@@ -1350,17 +1350,22 @@ def _hook_rung(name: str) -> int:
   os.environ["A_CUBE_MM"] = "1"
   from extra.ascend.cube_tensor import install_matmul_hook
   install_matmul_hook()
+  # the refusal case is fp32, not a shape: an fp16 matmul that the hook refuses falls through to the vector
+  # path, which emits `half` scalar math that ccec rejects on this part -- so it would test nothing but that
+  # older limitation. fp32 falls through to a path that works, which is what "untouched" has to mean.
   out, bad = [], 0
-  for (m, n, k, want_cube) in ((32, 32, 32, True), (64, 64, 64, True), (24, 24, 24, False)):
+  for (m, n, k, dt, want_cube) in ((32, 32, 32, np.float16, True), (64, 64, 64, np.float16, True),
+                                   (32, 32, 32, np.float32, False)):
     i, j = np.indices((m, k)); kk, ll = np.indices((k, n))
-    a = ((i * 3 + j) % 5).astype(np.float16)
-    b = ((kk + ll * 2) % 7).astype(np.float16)
+    a = ((i * 3 + j) % 5).astype(dt)
+    b = ((kk + ll * 2) % 7).astype(dt)
     want = a.astype(np.float32) @ b.astype(np.float32)
     got = (Tensor(a, device="ASCEND") @ Tensor(b, device="ASCEND")).numpy()
     mx = float(np.abs(got - want).max())
-    ok = mx <= (1e-2 if want_cube else 0.5)      # the fallback path accumulates in fp16, so it rounds
+    ok = mx <= 1e-2
     bad += 0 if ok else 1
-    out.append(f"{m}x{n}x{k}{'' if want_cube else ' (fallback)'} {'ok' if ok else f'WRONG {mx:g}'}")
+    out.append(f"{m}x{n}x{k} {np.dtype(dt).name}{'' if want_cube else ' (fallback)'} "
+               f"{'ok' if ok else f'WRONG {mx:g}'}")
   print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out))
   return 0 if not bad else 1
 
