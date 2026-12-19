@@ -199,7 +199,28 @@ class CCERenderer(CStyleLanguage):
     lanes = self._lane_count(uops)
     if (nblk:=self._grid_count(uops)) in (None, 1):
       return [], ["  " + x if x else x for x in [f"for (int lid = 0; lid < {lanes}; ++lid) {{", *kernel, "}"]]
-    inner = [x.replace(blkidx, "gb") for x in kernel]
+    # The grid is not always one axis: the heuristic can split it (2x4 for a 64x64 copy), and tinygrad
+    # linearises it with the first axis slowest. Substituting every axis with the same `gb` therefore walks
+    # only the diagonal of a split grid -- measured on a 310B1, a 64x64 permute-copy came back with a quarter
+    # of its rows right and the rest stale, while the same copy at 32x32 (a single axis) was exact. So give
+    # each axis its own digit of the linear block id.
+    ext = []
+    for u in uops:
+      if u.op is Ops.SPECIAL and u.arg[0] == "g":
+        try: ext.append(int(u.src[0].vmax))
+        except (TypeError, ValueError): ext = []; break
+    ext = ext if len(ext) > 1 else [nblk]
+    exprs = []
+    for k in range(len(ext)):
+      stride = 1
+      for e in ext[k + 1:]: stride *= e
+      exprs.append("gb" if len(ext) == 1 else f"((gb/{stride})%{ext[k]})")
+    inner, seen = [], 0
+    for line in kernel:
+      while blkidx in line:
+        line = line.replace(blkidx, exprs[seen] if seen < len(exprs) else "gb", 1)
+        seen += 1
+      inner.append(line)
     return [f"  if ({blkidx} != 0) return;  // one DMA covers the whole buffer: a 2nd block would race"], \
            [f"  for (int gb = 0; gb < {nblk}; ++gb) {{",
             f"    for (int lid = 0; lid < {lanes}; ++lid) {{",
