@@ -1223,6 +1223,9 @@ CUBE_RUNGS = {
                          "  DataCopy(gc[0], l0c[256], CO12Dst(16, 16));\n"), dict(mn=(16, 16, 16))),
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
+  # the same path at a size where the tiling matters: 4x4 output fractals, one launch
+  "tensor_64": (None,           dict(tensor=(64, 64, 64))),
+  "tensor_wd": (None,           dict(tensor=(16, 48, 32))),
 }
 CUBE_SENTINEL = 5.0  # the output buffer is prefilled with this, so an untouched rung reads it back
 NUMPY_OF = {"float16": "float16", "int8": "int8", "float32": "float32", "int32": "int32"}
@@ -1243,7 +1246,7 @@ def _layout_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
           for on, fo in views.items() if np.allclose(fo(fa(A) @ fb(B)), O, atol=1e-2)]
   return ", ".join(hits) if hits else "no nd/nz reading of A, B and out fits"
 
-def _tensor_rung() -> int:
+def _tensor_rung(name: str, m: int = 16, n: int = 16, k: int = 16) -> int:
   """The cube reached from tinygrad Tensors: does the whole path work, not just the kernel."""
   import numpy as np
   from tinygrad import Device, Tensor
@@ -1252,17 +1255,18 @@ def _tensor_rung() -> int:
   if getattr(dev, "mock", False):
     from tinygrad.renderer.cce import CCECompiler
     from tinygrad.renderer.cce_cube import cube_mm_src
-    CCECompiler(dev.arch, ascendc=True).compile(cube_mm_src("cce_cube_mm16"))
-    print("CUBE tensor|COMPILED|mock, nothing executed")
+    CCECompiler(dev.arch, ascendc=True).compile(cube_mm_src(f"cce_cube_mm{m}_{n}_{k}", m=m, n=n, k=k))
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
     return 0
-  i, j = np.indices((16, 16))
+  i, j = np.indices((m, k)); kk, ll = np.indices((k, n))
   a = ((i * 3 + j) % 5).astype(np.float16)
-  b = ((i + j * 2) % 7).astype(np.float16)
+  b = ((kk + ll * 2) % 7).astype(np.float16)
   want = a.astype(np.float32) @ b.astype(np.float32)
   got = cube_mm(Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")).numpy()
   mx = float(np.abs(got - want).max())
   ok = mx <= 1e-2
-  print(f"CUBE tensor|{'OK' if ok else 'WRONG'}|max_abs_err={mx:g}, through two Tensors, fp16 in fp32 out")
+  print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|max_abs_err={mx:g}, {m}x{n}x{k} through two Tensors, "
+        f"fp16 in fp32 out")
   return 0 if ok else 1
 
 def _k_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray") -> str:
@@ -1295,7 +1299,8 @@ def cube_rung(name:str) -> int:
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   import re  # the symbol name comes out of the source; the module level `re` is aliased as _re elsewhere
   src, spec = CUBE_RUNGS[name]
-  if spec.get("tensor"): return _tensor_rung()
+  if (ten := spec.get("tensor")) is not None:
+    return _tensor_rung(name, *(ten if isinstance(ten, tuple) else ()))
   gen = spec.get("gen") or {}
   if src is None:
     from tinygrad.renderer.cce_cube import cube_mm_src

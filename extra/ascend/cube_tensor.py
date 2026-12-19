@@ -7,6 +7,12 @@ on the Ascend device with their buffers, and hand back a normal fp32 Tensor. It 
 so: `a` and `b` are realized, one kernel is launched, the result is a plain Tensor that the rest of tinygrad
 can go on using.
 
+The tile is no longer one 16x16 fractal: the generator emits a whole matmul (`m`, `n` any multiple of 16, `k` up
+to 1024 in one mad), which puts two conditions on the host side. The operands have to arrive fractal-major --
+A as [m fragment][k slice], B as [n fragment][k slice] -- and the result comes back fractal-major
+[m fragment][n fragment], because the fixpipe loses bursts when a fractal is placed into a wider row. Both
+rearrangements are ordinary tinygrad ops here (`permute` + `reshape`), so they are measured, not hidden.
+
 Everything about the launch is the same shape as `extra/ascend/oncard.py cube`:
 rtDevBinaryRegister with the CUBE magic (an AIC kernel registered as AARF goes to the vector core),
 rtFunctionRegister per symbol, rtKernelLaunch with three pointers, rtStreamSynchronize. The compiled ELF and
@@ -34,7 +40,9 @@ _TIMING = os.environ.get("A_CUBE_TIMING") == "1"
 # ring pays for itself immediately. The catch is aliasing: a caller may hold at most _RING results at once,
 # which is the price of not walking the graph for an allocation.
 _OUT_RING = 4
-_OUTS: dict[str, list[tuple]] = {}
+# keyed by (device, m, n): a ring per output shape, because the buffer size follows the shape
+_OUTS: dict[tuple[str, int, int], list[tuple]] = {}
+_OUT_IDX: dict[tuple[str, int, int], int] = {}
 
 def _stamp(t0: float, label: str, acc: dict) -> float:
   t = time.perf_counter()
@@ -64,38 +72,61 @@ def _register(dev, sym: str, src: str) -> tuple:
   return entry
 
 
-def cube_mm(a: Tensor, b: Tensor) -> Tensor:
-  """c[16,16] fp32 = a[16,16] fp16 @ b[16,16] fp16, computed on the cube.
+def _pack_a(a: Tensor, mi: int, kf: int) -> Tensor:
+  """[m][k] row-major -> [m fragment][k slice][16][16], the order LoadData walks with srcStride=1."""
+  return a.reshape(mi, FRACTAL, kf, FRACTAL).permute(0, 2, 1, 3).reshape(mi * kf * FRACTAL * FRACTAL)
 
-  The tile is the one the card confirms (`cce_cube.cube_mm_src` refuses anything else), fp16 in and fp32 out.
-  `a` and `b` are cast and realised here, so this is a synchronous step in the graph rather than a kernel the
-  scheduler can fuse -- a deliberate intermediate: the point is to have the cube inside tinygrad and measured.
+
+def _pack_b(b: Tensor, ni: int, kf: int) -> Tensor:
+  """[k][n] row-major -> [n fragment][k slice][16][16]; the k-major to n-major turn is the mad's job."""
+  return b.reshape(kf, FRACTAL, ni, FRACTAL).permute(2, 0, 1, 3).reshape(ni * kf * FRACTAL * FRACTAL)
+
+
+def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
+  """[m fragment][n fragment][16][16] -> [m][n] row-major."""
+  return c.reshape(mi, ni, FRACTAL, FRACTAL).permute(0, 2, 1, 3).reshape(m, n)
+
+
+def cube_mm(a: Tensor, b: Tensor) -> Tensor:
+  """c[m,n] fp32 = a[m,k] fp16 @ b[k,n] fp16, computed on the cube in one launch.
+
+  m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). `a` and `b` are cast, packed
+  and realised here, so this is a synchronous step in the graph rather than a kernel the scheduler can fuse -- a
+  deliberate intermediate: the point is to have the cube inside tinygrad and measured.
   """
-  if a.shape != (FRACTAL, FRACTAL) or b.shape != (FRACTAL, FRACTAL):
-    raise NotImplementedError(f"cube_mm takes two {FRACTAL}x{FRACTAL} tiles, got {a.shape} and {b.shape}")
+  if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
+    raise NotImplementedError(f"cube_mm takes a[m,k] and b[k,n], got {a.shape} and {b.shape}")
+  m, k = a.shape
+  n = b.shape[1]
+  if m % FRACTAL or n % FRACTAL or k % FRACTAL or k > 1024:
+    raise NotImplementedError(f"cube_mm needs m, n and k to be multiples of {FRACTAL} (k <= 1024), "
+                              f"got m={m} n={n} k={k}")
+  mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
   acc: dict[str, float] = {}
   t = time.perf_counter()
   # casting or copying a tensor that is already fp16 and contiguous still goes through tinygrad's graph, so ask
   # before doing it: the ops are no-ops in theory, and the timing says whether they are in practice
   a16 = a if a.dtype == dtypes.float16 else a.cast(dtypes.float16)
   b16 = b if b.dtype == dtypes.float16 else b.cast(dtypes.float16)
+  ap, bp = _pack_a(a16, mi, kf), _pack_b(b16, ni, kf)
   t = _stamp(t, "cast", acc)
-  a_buf, b_buf = _buffer(a16), _buffer(b16)
+  a_buf, b_buf = _buffer(ap), _buffer(bp)
   t = _stamp(t, "realize in", acc)
   # The output must not go through Tensor.empty(): its realize() walks the whole compile-and-launch stack to
   # produce a buffer nobody reads, and that phase measured 1.3-1.6ms -- six times everything else in this
   # function. Allocate the tile directly and wrap it, so the only device work left is our own launch.
-  ring = _OUTS.setdefault(str(a.device), [])
+  key = (str(a.device), m, n)
+  ring = _OUTS.setdefault(key, [])
   if len(ring) < _OUT_RING:
-    buf = Buffer(str(a.device), FRACTAL * FRACTAL * dtypes.float32.itemsize, options=BufferSpec())
+    buf = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
     buf.allocate()
-    ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(FRACTAL, FRACTAL))))
-  c_buf, out = ring[_OUTS.setdefault(f"{a.device}#i", 0) % _OUT_RING]
-  _OUTS[f"{a.device}#i"] += 1
+    ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(mi, ni, FRACTAL, FRACTAL))))
+  c_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
+  _OUT_IDX[key] += 1
   t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
-  sym = f"cce_cube_mm{FRACTAL}"
-  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym))
+  sym = f"cce_cube_mm{m}_{n}_{k}"
+  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
   args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
@@ -106,4 +137,4 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
   t = _stamp(t, "sync", acc)
   if _TIMING: print("CUBE mm phases (us): " + " ".join(f"{k}={v:.0f}" for k, v in acc.items()))
-  return out
+  return _unpack_c(out, mi, ni, m, n)
