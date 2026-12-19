@@ -74,17 +74,19 @@ def _register(dev, sym: str, src: str) -> tuple:
 
 def _pack_a(a: Tensor, mi: int, kf: int) -> Tensor:
   """[m][k] row-major -> [m fragment][k slice][16][16], the order LoadData walks with srcStride=1."""
-  return a.reshape(mi, FRACTAL, kf, FRACTAL).permute(0, 2, 1, 3).reshape(mi * kf * FRACTAL * FRACTAL)
+  # contiguous() is not decoration: the ASCEND backend refuses a non-contiguous view, and a permute alone is
+  # exactly that. It is a copy, so it is measurable -- and it is the cost a renderer-level version would not pay.
+  return a.reshape(mi, FRACTAL, kf, FRACTAL).permute(0, 2, 1, 3).contiguous().reshape(mi * kf * FRACTAL * FRACTAL)
 
 
 def _pack_b(b: Tensor, ni: int, kf: int) -> Tensor:
   """[k][n] row-major -> [n fragment][k slice][16][16]; the k-major to n-major turn is the mad's job."""
-  return b.reshape(kf, FRACTAL, ni, FRACTAL).permute(2, 0, 1, 3).reshape(ni * kf * FRACTAL * FRACTAL)
+  return b.reshape(kf, FRACTAL, ni, FRACTAL).permute(2, 0, 1, 3).contiguous().reshape(ni * kf * FRACTAL * FRACTAL)
 
 
 def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
   """[m fragment][n fragment][16][16] -> [m][n] row-major."""
-  return c.reshape(mi, ni, FRACTAL, FRACTAL).permute(0, 2, 1, 3).reshape(m, n)
+  return c.reshape(mi, ni, FRACTAL, FRACTAL).permute(0, 2, 1, 3).contiguous().reshape(m, n)
 
 
 def cube_mm(a: Tensor, b: Tensor) -> Tensor:
