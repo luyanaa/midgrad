@@ -20,7 +20,7 @@ its registration are cached per tile shape, because rtFunctionRegister rejects a
 same symbol with different code (which is why tinygrad's own kernels are named by shape).
 """
 from __future__ import annotations
-import ctypes, os, time
+import ctypes, os, re, time
 from typing import cast
 from tinygrad import Device, Tensor, dtypes
 from tinygrad.device import Buffer, BufferSpec
@@ -55,8 +55,20 @@ def _buffer(t: Tensor) -> Buffer:
   return cast(Buffer, t.realize().uop.buffer).ensure_allocated()
 
 
+def _gm_params(src: str) -> int:
+  """How many GM pointers the generated kernel takes.
+
+  The launch has to hand the kernel exactly those, and a missing one is not a wrong answer: the card raised an
+  aicore exception (507015) for a whole round because `cube_mm` stopped appending the scratch pointer while the
+  symbol still declared one. Counted from the source, so the check cannot drift from the kernel.
+  """
+  sig = re.search(r"extern \"C\" __global__ \[aicore\] void \w+\((.*?)\) \{", src, re.S)
+  if sig is None: raise RuntimeError(f"ASCEND cube: no kernel signature in\n{src[:400]}")
+  return len([p for p in (x.strip() for x in sig.group(1).split(",")) if p])
+
+
 def _register(dev, sym: str, src: str) -> tuple:
-  """Compile and register once per symbol. Returns the stub to launch with."""
+  """Compile and register once per symbol. Returns the stub to launch with, plus the kernel's GM parameter count."""
   if (hit := _REGISTERED.get(sym)) is not None: return hit
   lib = CCECompiler(dev.arch, ascendc=True).compile(src)
   if DEBUG >= 2: print(f"ASCEND cube: {sym} {len(lib)} bytes, {dev.arch}")
@@ -68,7 +80,7 @@ def _register(dev, sym: str, src: str) -> tuple:
   ops.rt("rtDevBinaryRegister", ctypes.byref(bindata), ctypes.byref(handle))
   ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), sym.encode(),
          ctypes.cast(name, ctypes.c_void_p), ctypes.c_uint32(0))
-  _REGISTERED[sym] = entry = (hbuf, handle, stubbuf, name, bindata)
+  _REGISTERED[sym] = entry = (hbuf, handle, stubbuf, name, bindata, _gm_params(src))
   return entry
 
 
@@ -128,7 +140,6 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   if len(ring) < _OUT_RING:
     buf = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
     buf.allocate()
-    # the scratch the fixpipe lands in before the 2D DMA moves it: the same size, one scratch per ring slot
     ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(m, n))))
   c_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
   _OUT_IDX[key] += 1
@@ -136,11 +147,17 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   # the `__s<bytes>` suffix is how a kernel asks the runtime for its scratch pointer; see AscendProgram
   sym = f"cce_cube_mm{m}_{n}_{k}__s{m * n * dtypes.float32.itemsize}"
-  _, _, stubbuf, _, _ = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor",
-                                                         out_layout="rowmajor"))
+  _, _, stubbuf, _, _, nparam = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor",
+                                                                out_layout="rowmajor"))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
   args = b"".join(int(x._buf).to_bytes(8, "little") for x in (a_buf, b_buf, c_buf))
+  # the symbol said `__s<bytes>`, so the kernel's fourth parameter is a scratch pointer; this path registers and
+  # launches by hand rather than through AscendProgram, so it appends that pointer here. Forgetting it is not a
+  # wrong answer, it is an aicore exception: the kernel dereferences whatever followed the three buffers.
+  args += dev.scratch(m * n * dtypes.float32.itemsize).to_bytes(8, "little")
+  if len(args) // 8 != nparam:
+    raise RuntimeError(f"ASCEND cube: {sym} takes {nparam} pointers, the launch passes {len(args) // 8}")
   cbuf = ctypes.create_string_buffer(args, len(args))        # a stack copy is fine: rtKernelLaunch copies it
   ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
          ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
