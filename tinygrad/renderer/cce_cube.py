@@ -117,15 +117,24 @@ def out_params_quant(n: int, m: int, acc: str, ctype_out: str) -> str:
 
 
 def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
-                dtype_in: str = "float16", dtype_out: str = "float32") -> str:
+                dtype_in: str = "float16", dtype_out: str = "float32", layout: str = "fractal") -> str:
   """A self-contained kernel computing c[m,n] = a[m,k] @ b[k,n] with the precisions asked for.
 
-  The argument order is (a, b, c) and the pointer types follow dtype_in and dtype_out, so the host side packs
-  three pointers of the matching widths. Nothing is tiled: one launch is one fractal.
+  `layout` says who packed the operands:
+
+    "fractal"   A and B already arrive as [m fragment][k slice] and [n fragment][k slice] of contiguous
+                16x16 tiles (the `emit_*` rungs, and what the host side of cube_mm does)
+    "rowmajor"  plain row-major A[m,k] and B[k,n], and this kernel packs them with one 2D DMA per fractal:
+                a fractal is 16 rows of 16 elements with the matrix row pitch in between, which is exactly
+                what DataCopyParams describes. This is the form a drop-in matmul kernel needs.
+
+  Either way the result is fractal-major -- [m fragment][n fragment][16][16], one block per fractal -- because
+  placing a fractal into a wider row with dstStride loses output bursts (see ARCHS.md).
   """
-  _tile(m, n, k)
+  _tile(m, n, k, dtype_in)
   _require(dtype_in in ACC_OF, INT8_REASON if dtype_in == "int8" else f"the cube multiplies fp16, not {dtype_in}")
   _require(dtype_out in OUT_OF, f"unknown output dtype {dtype_out}")
+  _require(layout in ("fractal", "rowmajor"), f"layout is 'fractal' or 'rowmajor', not {layout}")
   acc, acc_size, acc_c = ACC_OF[dtype_in]
   ctype_out = OUT_OF[dtype_out]
   _require((acc, ctype_out) in QUANT,
@@ -133,11 +142,36 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   in_c = "half" if dtype_in == "float16" else "int8_t"
   mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
   a_bytes, b_bytes = IN_ITEMSIZE[dtype_in] * m * k, IN_ITEMSIZE[dtype_in] * k * n
-  tail = "".join(f"  DataCopy(gc[{FRACTAL * FRACTAL * (i * ni + j)}], l0c[{FRACTAL * FRACTAL * (i * ni + j)}], "
-                 f"{fractal_out_params(acc, ctype_out)});\n" for i in range(mi) for j in range(ni))
-  mads = "".join(f"  MmadParams m{i}_{j}({FRACTAL}, {FRACTAL}, {k}, 0, false, true);\n"
-                 f"  Mmad(l0c[{FRACTAL * FRACTAL * (i * ni + j)}], l0a[{FRACTAL * k * i}], "
-                 f"l0b[{FRACTAL * k * j}], m{i}_{j});\n" for i in range(mi) for j in range(ni))
+  cop = fractal_out_params(acc, ctype_out)
+  out_lines = [f"  DataCopy(gc[{FRACTAL * FRACTAL * (i * ni + j)}], l0c[{FRACTAL * FRACTAL * (i * ni + j)}], {cop});"
+               for i in range(mi) for j in range(ni)]
+  mad_lines = [f"  MmadParams m{i}_{j}({FRACTAL}, {FRACTAL}, {k}, 0, false, true);\n"
+               f"  Mmad(l0c[{FRACTAL * FRACTAL * (i * ni + j)}], l0a[{FRACTAL * k * i}], "
+               f"l0b[{FRACTAL * k * j}], m{i}_{j});" for i in range(mi) for j in range(ni)]
+
+  if layout == "fractal":
+    dma = [f"  DataCopy(l1a, ga, {m * k});      // every m and k fragment for A",
+           f"  DataCopy(l1b, gb, {k * n});      // every n and k fragment for B"]
+    ld = ["  LoadData2DParams ld;", "  ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;",
+          f"  ld.repeatTimes = {mi * kf}; ld.srcStride = {1 if mi * kf > 1 else 0}; ld.ifTranspose = false;",
+          "  LoadData(l0a, l1a, ld);", "  // B is k-major in memory and the cube wants n-major in L0B",
+          f"  ld.repeatTimes = {ni * kf}; ld.srcStride = {1 if ni * kf > 1 else 0}; ld.ifTranspose = true;",
+          "  LoadData(l0b, l1b, ld);"]
+  else:
+    dma = [f"  DataCopy(l1a[{frag * FRACTAL * FRACTAL}], ga[{off}], "
+           f"DataCopyParams({FRACTAL}, {FRACTAL * 2 // 32}, {(pitch - FRACTAL) * 2 // 32}, 0));"
+           for frag, off, pitch in _fractal_gm_offsets(m, k, mi, kf, "a")] + \
+          [f"  DataCopy(l1b[{frag * FRACTAL * FRACTAL}], gb[{off}], "
+           f"DataCopyParams({FRACTAL}, {FRACTAL * 2 // 32}, {(pitch - FRACTAL) * 2 // 32}, 0));"
+           for frag, off, pitch in _fractal_gm_offsets(n, k, ni, kf, "b")]
+    ld = ["  LoadData2DParams ld;", "  ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;",
+          "  ld.repeatTimes = 1; ld.srcStride = 0; ld.ifTranspose = false;"]
+    ld += [f"  LoadData(l0a[{FRACTAL * k * i + FRACTAL * FRACTAL * t}], "
+           f"l1a[{FRACTAL * FRACTAL * (i * kf + t)}], ld);" for i in range(mi) for t in range(kf)]
+    ld += ["  ld.ifTranspose = true;"]
+    ld += [f"  LoadData(l0b[{FRACTAL * k * j + FRACTAL * FRACTAL * t}], "
+           f"l1b[{FRACTAL * FRACTAL * (j * kf + t)}], ld);" for j in range(ni) for t in range(kf)]
+
   body = f"""extern "C" __global__ [aicore] void {sym}(__gm__ {in_c}* a, __gm__ {in_c}* b, __gm__ {ctype_out}* c) {{
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {a_bytes});   // [m fragment][k slice]
@@ -151,26 +185,29 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   GlobalTensor<{in_c}> ga, gb; GlobalTensor<{ctype_out}> gc;
   ga.SetGlobalBuffer((__gm__ {in_c}*)a); gb.SetGlobalBuffer((__gm__ {in_c}*)b);
   gc.SetGlobalBuffer((__gm__ {ctype_out}*)c);
-  DataCopy(l1a, ga, {m * k});            // every m and k fragment for A
-  DataCopy(l1b, gb, {k * n});            // every n and k fragment for B
+{chr(10).join(dma)}
   // L1 is filled by MTE2 and read by MTE1: without this pair the load can run first and read a stale buffer
   SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
-  LoadData2DParams ld;
-  // srcStride counts fragments: 1 is the next 512B, and 0 would read the first one k/16 times (measured)
-  ld.startIndex = 0; ld.repeatTimes = {mi * kf}; ld.srcStride = {1 if mi * kf > 1 else 0};
-  ld.sid = 0; ld.dstGap = 0; ld.ifTranspose = false;
-  LoadData(l0a, l1a, ld);
-  // B is k-major and the cube wants n-major in L0B; the layout fit on patterned inputs leaves A and the
-  // output alone, so this one flag is the whole difference
-  ld.repeatTimes = {ni * kf}; ld.srcStride = {1 if ni * kf > 1 else 0};
-  ld.ifTranspose = true;
-  LoadData(l0b, l1b, ld);
+{chr(10).join(ld)}
   SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
-{mads}
+{chr(10).join(mad_lines)}
   SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
-{tail}}}
+{chr(10).join(out_lines)}
+}}
 """
   return HEAD + body
+
+
+def _fractal_gm_offsets(width: int, k: int, frags: int, kf: int, which: str) -> list[tuple[int, int, int]]:
+  """(ub fragment index, GM element offset, row pitch) for each 16x16 fractal of a row-major operand."""
+  pitch = k if which == "a" else width
+  out = []
+  for i in range(frags):
+    for t in range(kf):
+      row = i * FRACTAL if which == "a" else t * FRACTAL        # A steps down m, B steps down k
+      col = t * FRACTAL if which == "a" else i * FRACTAL        # A steps across k, B steps across n
+      out.append((i * kf + t, row * pitch + col, pitch))
+  return out
 
 
 def cube_mm_bytes(m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL, dtype_in: str = "float16") -> int:

@@ -1181,6 +1181,10 @@ CUBE_RUNGS = {
   "emit_tile": (None,          dict(mn=(32, 32, 32),  kstack=True, fracout=True, gen=dict(m=32, n=32, k=32))),
   "emit_wide": (None,          dict(mn=(16, 48, 64),  kstack=True, fracout=True, gen=dict(m=16, n=48, k=64))),
   "emit_big":  (None,          dict(mn=(32, 32, 256), kstack=True, fracout=True, gen=dict(m=32, n=32, k=256))),
+  # row-major operands: the kernel packs them itself with one 2D DMA per fractal, which is the form a
+  # drop-in matmul kernel needs (no host rearrangement at all)
+  "emit_row":  (None,          dict(mn=(32, 32, 32),  fracout=True, gen=dict(m=32, n=32, k=32, layout="rowmajor"))),
+  "emit_row64": (None,         dict(mn=(64, 48, 64),  fracout=True, gen=dict(m=64, n=48, k=64, layout="rowmajor"))),
   # M/N > 16, one axis at a time, k held at 16 where a 16-wide row is exactly a fractal row
   "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
   # one mad with n>16, and the same shape placed by pitch: both lose bursts on the way out, see tile_n2f
