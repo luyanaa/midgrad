@@ -71,8 +71,8 @@ def _tile(m: int, n: int, k: int) -> None:
   """
   _require(m == FRACTAL and n == FRACTAL,
            f"M and N are still one fractal each, not m={m} n={n}; wider needs a fractal walk and has no rung")
-  _require(k % FRACTAL == 0 and FRACTAL <= k <= 32,
-           f"k must be 16 or 32 for now, not {k}; 32 is measured, larger is being probed and needs its rung")
+  _require(k % FRACTAL == 0 and FRACTAL <= k <= 256,
+           f"k must be a multiple of {FRACTAL} up to 256, not {k}")
 
 
 def out_params(n: int, m: int, ctype_out: str) -> str:

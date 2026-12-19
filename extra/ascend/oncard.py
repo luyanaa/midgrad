@@ -1049,6 +1049,10 @@ CUBE_RUNGS = {
   "emit_int8": (None,           dict(mat="rand", gen=dict(dtype_in="int8", dtype_out="int32"), tol=0.0)),
   # the generator's k=32 form against numpy: k32e/k32f pinned the recipe by hand, this is the same one emitted
   "emit_k32":  (None,           dict(mat="k32b", gen=dict(k=32))),
+  # k64 is exact in one mad, so the ceiling is not where the hand-written form stopped: keep walking out
+  "emit_k64":  (None,           dict(nk=4,   gen=dict(k=64))),
+  "emit_k128": (None,           dict(nk=8,   gen=dict(k=128))),
+  "emit_k256": (None,           dict(nk=16,  gen=dict(k=256))),
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
 }
@@ -1142,8 +1146,7 @@ def cube_rung(name:str) -> int:
   expect = None
   if (mode := spec.get("mat")) is not None:
     # small integers everywhere, so fp16 is exact and a tiling mistake cannot hide in rounding
-    if mode in ("k32", "k32b", "k64"):
-      nk = 4 if mode == "k64" else 2
+    if (nk := spec.get("nk") or (4 if mode == "k64" else 2 if mode in ("k32", "k32b") else 0)):
       i, j = np.indices((16, 16 * nk)); kk, ll = np.indices((16 * nk, 16))
       A, B = (i * 3 + j) % 5, (kk + ll * 2) % 7        # the 16 x 16*nk @ 16*nk x 16 the maths is about
       expect = (A.astype(np.float32) @ B.astype(np.float32)).astype(dout)
