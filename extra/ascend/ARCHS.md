@@ -561,6 +561,28 @@ m*n 元素的 scratch。`extra/ascend/cube_tensor.cube_mm` 已经切到这个形
 可行的接法已经有先例——现在就是靠符号名里的 `__b<blocks>` 把"一次 launch 装几个 block"从渲染器传给运行时；
 同样可以在符号名里带 `__s<bytes>`，由 `AscendProgram.__call__` 在参数尾巴上追加设备侧 scratch 地址。
 
+### 透明化的落点：`a @ b` 现在会走到 cube（`A_CUBE_MM=1`）
+
+renderer 换核还差一个 scratch 指针（tinygrad 只按它知道的 buffer 打包参数），所以落点暂时在 Python 侧：
+一个 `Tensor.matmul` 包装，规则统一、条件明确，不满足就原样走老路。
+
+判据（`mm_hook`，卡上）：
+
+| 形状 / dtype | gate | 走谁 | 结果 |
+|---|---|---|---|
+| 32×32×32 fp16 | true | cube | `max_abs_err=0` |
+| 64×64×64 fp16 | true | cube | `max_abs_err=0` |
+| 32×32×32 fp32 | false | 向量路径 | 精确（"没被动过"也要验） |
+
+三点经验，都是这一轮踩出来的：
+
+1. **`getenv` 是 `functools.cache` 的**：进程里第一次读某个键就定终身。`A_CUBE_MM` 是在开设备时读的，
+   所以测试要在**开设备之前**把它塞进环境；我在 rung 里晚设了一行，gate 就一直读到缓存的 0，hook 静默不触发。
+2. **打 `OpMixin.matmul` 没用**：tinygrad 的 mixin 在类创建时就组装进 `Tensor`，`Tensor.matmul` 是另一个
+   函数对象，必须打 `Tensor.matmul`。
+3. 拒绝路径要用 **fp32** 测：fp16 被拒绝会落到向量路径，而那条路会生成 `half` 标量运算，ccec 直接拒绝
+   —— 那是更早的限制，测不到 hook 本身。
+
 ### 为什么不走 `Ops.WMMA`
 
 tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
