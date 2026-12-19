@@ -689,6 +689,10 @@ using namespace AscendC;
 __aicore__ inline DataCopyCO12DstParams CO12DstBlk() {
   return DataCopyCO12DstParams(16, 16, 2, 0, QuantMode_t::NoQuant, 0, false, false);
 }
+// n elements per row, pitch in 32B blocks, so one 16x16 fractal can be dropped into a wider output matrix
+__aicore__ inline DataCopyCO12DstParams CO12Dst(int n, int pitch_elems) {
+  return DataCopyCO12DstParams(n, 16, pitch_elems * 4 / 32, 0, QuantMode_t::NoQuant, 0, false, false);
+}
 __aicore__ inline DataCopyCO12DstParams CO12DstNz() {
   return DataCopyCO12DstParams(16, 16, 16, 0, QuantMode_t::NoQuant, 0, false, true);
 }
@@ -1033,6 +1037,43 @@ def _mn(sym: str, m: int, n: int, k: int, b_stacked: bool = False, a_stacked: bo
   DataCopy(gc, l0c, DataCopyCO12DstParams({n}, {m}, {n * 4 // 32}, 0, QuantMode_t::NoQuant, 0, false, false));
 }}
 '''
+# One mad per output fractal: m=n=16 is the shape the card actually agrees with (m32/n32/mn32, where one mad
+# was asked for m or n > 16, came back as per-row constants -- not a layout error, the operand never arrived).
+# So M/N tiling is a loop of verified 16x16xK mads inside one kernel, each writing its own L0C fractal, and one
+# fixpipe copy per fractal with dstStride as the GM row pitch in 32B blocks.
+def _tiled(sym: str, mi: int, ni: int, k: int) -> str:
+  """mi x ni output fractals of 16x16, k in one mad each; A is mi*16 x k and B k x ni*16, both plain nd."""
+  ab, bb = mi * 16 * k * 2, k * ni * 16 * 2
+  fa, fb = mi * k // 16, ni * k // 16      # fractals per operand: one per (16 rows x 16 k)
+  mads = "".join(f"  MmadParams mp{i}_{j}(16, 16, {k}, 0, false, true);\n"
+                 f"  Mmad(l0c[{256 * (i * ni + j)}], l0a[{16 * k * i}], l0b[{16 * k * j}], mp{i}_{j});\n"
+                 for i in range(mi) for j in range(ni))
+  outs = "".join(f"  DataCopy(gc[{i * 16 * ni * 16 + j * 16}], l0c[{256 * (i * ni + j)}], CO12Dst(16, {ni * 16}));\n"
+                 for i in range(mi) for j in range(ni))
+  return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ half* a, __gm__ half* b, __gm__ float* c) {{
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, {ab});
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, {bb});
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, {ab});
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, {bb});
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, {mi * ni * 1024});
+  LocalTensor<half> l1a = bufA1.Get<half>(), l1b = bufB1.Get<half>();
+  LocalTensor<half> l0a = bufA2.Get<half>(), l0b = bufB2.Get<half>();
+  LocalTensor<float> l0c = bufC1.Get<float>();
+  GlobalTensor<half> ga, gb; GlobalTensor<float> gc;
+  ga.SetGlobalBuffer((__gm__ half*)a); gb.SetGlobalBuffer((__gm__ half*)b); gc.SetGlobalBuffer((__gm__ float*)c);
+  DataCopy(l1a, ga, {mi * 16 * k});
+  DataCopy(l1b, gb, {k * ni * 16});
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+  LoadData2DParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;
+  ld.repeatTimes = {fa}; ld.srcStride = {1 if fa > 1 else 0}; ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);
+  ld.repeatTimes = {fb}; ld.srcStride = {1 if fb > 1 else 0}; ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+{mads}  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+{outs}}}
+'''
 def _mn_fit(a: "np.ndarray", b: "np.ndarray", out: "np.ndarray", m: int, n: int) -> str:
   """Which reading of the output buffer, if any, is the product.
 
@@ -1106,6 +1147,10 @@ CUBE_RUNGS = {
   "m32":       (_mn("cube_m32", 32, 16, 16), dict(mn=(32, 16, 16))),
   "n32":       (_mn("cube_n32", 16, 32, 16), dict(mn=(16, 32, 16))),   # B unpacked: 16 rows of 32 halfs
   "mn32":      (_mn("cube_mn32", 32, 32, 16), dict(mn=(32, 32, 16))),  # four output fractals
+  # the same shapes done the way the card agrees with: a loop of 16x16 mads, one L0C fractal each
+  "tile_m2":   (_tiled("cube_mm2", 2, 1, 16),  dict(mn=(32, 16, 16))),
+  "tile_n2":   (_tiled("cube_mm2n", 1, 2, 16), dict(mn=(16, 32, 16))),
+  "tile_2x2":  (_tiled("cube_mm4", 2, 2, 16),  dict(mn=(32, 32, 16))),
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
 }
