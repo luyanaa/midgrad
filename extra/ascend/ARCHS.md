@@ -746,3 +746,43 @@ UOp(Ops.SINK, arg=KernelInfo(name='test', ...), src=(
 `Tensor.matmul` hook。`lower_sink` 是退一步的选项：REDUCE 还在，可以只认"一个 STORE + REDUCE 在
 单 RANGE 上 + 三段索引是 matmul 地址式"，代价是要像 `stablehlo` 那样**自己造 PROGRAM**
 （`ProgramInfo`、`SOURCE`、`BINARY` 都要自己填）。
+
+## 透明化第二步：cube matmul 成了图里的一个算子（`dav-m300` 实测）
+
+`Ops.CALL` 那条路没有直接用上：`Ops.NATIVE` 作 CALL body 在 cstyle 里是**内核内的一次函数调用**
+（`extern void <code>(); ... <code>()`），不是一次独立发射。真正可用的机制 tinygrad 已经有了，就是
+`UOp.custom_kernel`（`nn.embedding` 的反向就用它）：它把一段手写的 sink 包成 `Ops.CALL`，进调度，
+和后面的算子落在同一次 realize 里。落地在 `extra/ascend/cube_graph.py`。
+
+### 三段拼起来是这样的
+
+1. **名字带 tile**：内核自称 `cce_cube_mm<m>_<n>_<k>__s<bytes>`。渲染器只从名字认（`cce.cube_tile`），
+   因为它是唯一还没被线性化拆掉的东西——上面两个探针说明形状已经不在图里了。`__s` 复用既有的
+   scratch 侧信道。
+2. **body 只是为了让三个 buffer 成为参数**：`pc[0,0].store((pa[0,0]+pb[0,0]).cast(f32))`。一开始写的是
+   完整的 dot 表达式，`add_control_flow` 在 16³ 上直接 `assert r not in deps[x]`（16×16×32 却能过），
+   而这段 body 根本不会被渲染，为一个没人读的 body 跟线性化器较劲不值得。
+3. **渲染器按名字换核**：`CCERenderer.render_kernel` 开头 `if (mm:=cube_tile(function_name))`，直接
+   返回 `cube_mm_src(...)`。
+
+### 卡上踩到的两个坑，都是"静默错"，不是崩
+
+| 现象 | 原因 | 修法 |
+| --- | --- | --- |
+| 每个 tile 都错（16³ 差 118），无异常 | `AscendProgram` 找的是 `<name>__s<bytes>`，自命名内核的名字里已经带了 `__s1024`，于是去找 `...__s1024__s1024`，没找到 → **没传 scratch** | 先解析名字自己的后缀（`ops_ascend.py`） |
+| 输出全 0 + `507035 (vector core exception)` | 设备默认按 AARF（向量核）注册 ELF；AIC 内核被丢到向量核上跑 | 名字是 `cce_cube_mm*` 时用 CUBE magic（`0x43554245`）注册 |
+
+两个都是"参数/注册全对、结果全错"的类型，只有把 `dev.launches` 打出来才看得到线索
+（`('cce_cube_mm16_16_16__s1024', 1, 32)` —— 32 字节 = 三个指针 + scratch，说明侧信道通了）。
+
+### 定量结果（`cube graph_mm graph_fuse`，卡上）
+
+```
+graph_mm    OK   16x16x16 ok, 32x32x32 ok, 16x48x32 ok, 64x64x64 ok
+graph_fuse  OK   32x32x32 fused 2 launches, 32x32x32 ok, 64x64x64 fused 2 launches, 64x64x64 ok
+```
+
+`fused 2 launches` 是关键：`(cube_matmul(a,b) + 1.0).relu()` 在一次 realize 里只发两个内核（cube 一个，
+逐元素一个）。eager 的 `cube_mm` 是每次 matmul 一次同步，后面那串只能另起 realize。
+
+打开方式：`A_CUBE_GRAPH=1`（配合 `A_CUBE_MM=1` 的 hook 走图这条路，否则仍走 eager 的 `cube_mm`）。
