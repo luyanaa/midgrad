@@ -488,6 +488,35 @@ host 侧打包 + 传输，并在注释里写明"`pack_64` 一过就删掉 `_pack
 **这比它听起来重要**：一个静默搬错位置的分块拷贝，会让任何真实模型的重排结果错，而 cube 内核本身是
 精确的——这正是最容易被误判成"硬件不行"的那类失败。
 
+### 后端的分块拷贝 bug：拆开的 grid 需要每个轴一个索引（已修）
+
+`pack_32` 与 numpy 逐位相同，`pack_64` 不同。精确到根因是渲染器的一段：
+
+* 逐 lane 路径把整个 buffer 搬进 UB，然后**只让 block 0 跑**，用一个串行循环 `for (gb = 0; gb < nblk; ++gb)`
+  遍历整个 grid；
+* 它把**每一个 grid 轴**都替换成同一个 `gb`。而 tinygrad 会把 grid 拆成多轴（64×64 的 copy 是 2×4），
+  线性化时第一轴最慢——于是内核只走了对角线：1/4 的行对，其余是旧值。
+
+为什么一直没被发现：32×32 是**单轴**，而这正是 cube 所有 rung 的尺寸。修法是一个轴一个数字：
+
+```
+int gidx0 = ((gb/4)%2);   /* 2 */
+int gidx1 = ((gb/1)%4);   /* 4 */
+```
+
+判据：`pack_32`、`pack_64` 都 OK；顺带 `A_ARCH=dav-m300` 的 4096/16384 permute 也对。**`cube_mm` 的
+打包因此回到设备上**（`_pack_host` 删掉了）——这才是修 bug 而不是绕过去的收益。
+
+教训：**只在一波（wave）的尺寸上验正确性等于没验**。以后凡是"分块 + 多波"的 kernel，测试尺寸必须让
+grid 大于一次 launch 的块数，且形状要能触发 grid 拆轴。
+
+### 两个还活着的限制（都写在 rung 里）
+
+| 限制 | 现象 | 现状 |
+|---|---|---|
+| 逐 lane 路径只认一个 local 轴 | `local_max=(LANES,1,1)`；把三条轴放宽会同时弄坏 32×32 的 pack 和 `permute` 向量例 | 保持 `(LANES,1,1)`，`tensor_wd`（16×48 打包需要 3 轴）标 XFAIL |
+| 三轴 local 的形状无法渲染 | `cannot limit dim dims=(8, 3, 4), max_sizes=(32, 1, 1)` | 同上；**cube 内核本身是精确的**（`emit_wide`） |
+
 ### 为什么不走 `Ops.WMMA`
 
 tinygrad 里 `Ops.WMMA` 由 `codegen/opt/postrange.py` 的 tensor-core upcast 生成，前提是设备声明
