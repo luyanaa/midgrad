@@ -1053,6 +1053,9 @@ CUBE_RUNGS = {
   "emit_k64":  (None,           dict(nk=4,   gen=dict(k=64))),
   "emit_k128": (None,           dict(nk=8,   gen=dict(k=128))),
   "emit_k256": (None,           dict(nk=16,  gen=dict(k=256))),
+  # kept walking: 256 is exact too, so find where the mad itself stops rather than where we guessed
+  "emit_k512": (None,           dict(nk=32,  gen=dict(k=512))),
+  "emit_k1024": (None,          dict(nk=64,  gen=dict(k=1024))),
   # the same kernel, but reached from two fp16 Tensors instead of three raw buffers
   "tensor":    (None,           dict(tensor=True)),
 }
