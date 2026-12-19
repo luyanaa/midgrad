@@ -127,7 +127,7 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   # before doing it: the ops are no-ops in theory, and the timing says whether they are in practice
   a16 = a if a.dtype == dtypes.float16 else a.cast(dtypes.float16)
   b16 = b if b.dtype == dtypes.float16 else b.cast(dtypes.float16)
-  ap, bp = _pack_host(a16, mi, kf, kf, "a"), _pack_host(b16, ni, kf, kf, "b")
+  ap, bp = _pack_host(a16, mi, ni, kf, "a"), _pack_host(b16, mi, ni, kf, "b")
   t = _stamp(t, "cast", acc)
   a_buf, b_buf = _buffer(ap), _buffer(bp)
   t = _stamp(t, "realize in", acc)
