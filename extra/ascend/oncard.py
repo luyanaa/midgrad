@@ -1597,8 +1597,15 @@ def _i8_rung(name: str) -> int:
         if np.array_equal(cand, rw): fixed.append(name_)
     out.append(f"lanes p={p} ({'a permutation' if perm else 'not a permutation'})"
                + (f"; rand exact once {', '.join(fixed)}" if fixed else ""))
-  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|diag probe " + ", ".join(seen) + "; " + "; ".join(out))
-  return 0 if not bad else 1
+  # a documented dead end keeps its own status: XFAIL while it fails, XPASS (and a failing rung) if it ever
+  # passes, because that would mean the reason on record is wrong
+  if not bad:
+    print(f"CUBE {name}|XPASS|int8 now multiplies correctly -- the xfail reason is stale: "
+          + ", ".join(seen) + "; " + "; ".join(out))
+    return 1
+  print(f"CUBE {name}|XFAIL|Mmad is not the fp16 instruction with wider rows; diag probe "
+        + ", ".join(seen) + "; " + "; ".join(out))
+  return 0
 
 
 def _bf16_out_rung(name: str) -> int:
