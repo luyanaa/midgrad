@@ -705,6 +705,72 @@ beautiful_cifar.py  SpeedyConvNet（conv+bn+quick_gelu+pool）    bs=64/8/2/1 �
 **一条都没有被修**——这一轮只做到"确定边界"，`test/device/ascend/test_limits.py` 把 5 条边界钉住了（一旦
 某条被修，测试会失败提醒删掉它和这一段）。
 
+### Ops 缺口清零：55/55（`dav-m300` 实测，2026-12-20）
+
+上一节那三条"没修"的，加上审计里其余 20 个 op，这一轮一起清了。卡上最后一次全量：
+
+```
+55 ops, 55 ok, 0 not ok            # python extra/ascend/ops_audit.py
+27 tests OK                        # python -m unittest discover -s test/device/ascend -t .
+```
+
+起点 27/55，中间真正的原因只有四个，都不是"缺某个 op"：
+
+**1. 同名 kernel 会被当成同一个（静默错，最贵的一个）。** tinygrad 按**形状**给 kernel 命名，`x*2` 和 `x+3`
+在 64 个元素上都是 `E_16_4`；而 `rtFunctionRegister` 是按**名字**登记的。于是第二个注册被丢掉，启动的是第一个
+的代码 —— 卡上实测：`x*2` 和 `x+3` 返回同一串数。审计里 add/sub/mul/pow/neg 之类"单算子进程里都对、连着跑
+就错"全是这一个。修法：渲染器把 body 的 sha256 前 8 位拼进符号（`E_16_4_f590a46c`），运行时再从 ELF 的
+字符串表里把真实符号读回来（`rtFunctionRegister` 查的就是这串，唯一不会漂的通道），`__s`/`__b` 后缀照旧从
+符号里解析。
+
+**2. 单 block 的 launch 证不出 `per_block`。** `plan_elementwise` 用索引基址在角点 `gidx=1` 上的取值当
+`per_block`；grid 只有一个 block 时，opt 的 SPLIT 轴把 `gidx` 折没了，那个角点返回 0 —— 于是 plan 带着
+`per_block=0` 往下走：DMA 搬 0 字节、两个 GM 指针都是 `blockidx*0`、整个 tile 只发一次 128B repeat。卡上
+`x*2` 在 64 个 fp32 上返回 64 个垃圾数，而且**每个算子返回同一串垃圾**。一个 block 覆盖整个 lane sweep，
+所以那里就该用 `at(0, lanes 数)`。顺手把 `per_block == 0` 变成 bail，不再让它往下走。
+
+**3. `[aicore]` 属性：aicore 函数只能调 aicore 函数。** `static inline` 的 helper 一律报 "no matching function
+for call to 'cce_exp2'"（看着像类型错，其实是地址空间）。卡上逐个拼写探过：
+
+| 拼写 | 无 AscendC 头 | 有 AscendC 头 |
+|---|---|---|
+| `static inline` | ✗ | ✗ |
+| `[aicore] static inline` | ✓ | ✓ |
+| `static [aicore] inline` | ✓ | ✓ |
+| `__attribute__((aicore))` | ✗ | ✗ |
+| `__aicore__` | ✗ `unknown type name` | ✓ |
+| 宏 | ✓ | ✓ |
+
+`CCE_MATH` 里那 7 个 helper 现在都是 `[aicore] static inline`，exp/log/sin/cos/tanh/sigmoid/erf/floor/ceil/
+trunc/round 以及 softmax/log_softmax 一起通了。
+
+**4. bool 和 float 两个方向都不许 cast。** `(unsigned char)(x)` 和 `(float)(x < y)` 都是
+"cast between floating and unsigned integer variable is not allowed in aicore function"。一个字节本来就装得下
+一个 bool，存下去不用 cast；反向读出来发成 `((v) ? 1 : 0)`。cast_bool / cmplt 就是这么通的。
+
+### 一元逐元素现在会切块（UB 的真正修法）
+
+上一节的三个例子阻塞点里，最要命的是"一元逐元素整块 DMA"：`relu(49152)` 要 393216B，只有 253952B。现在
+`_per_lane_body` 的 block 循环可以按 pass 重基址（`gb - c*K`），每次 DMA `pass_elems` 并在 GM 上偏移
+`c*pass_elems`，pass 之间补一对 `MTE3 -> MTE2` 旗标（否则下一趟的 load 会落在这一趟 store 还在读的 UB 上）。
+4096 个 96 元素的 block 变成 2 趟 256，每 buffer 98304B。卡上实测：
+
+```
+16384 OK   49152 OK   131072 OK        # relu，与 numpy 逐位比
+```
+
+**还活着的一条**：`Tensor.rand(131072)` 这种 **buffer 尺寸不相等**的 kernel（threefry 的 counter 和输出不是一个
+大小）不能按上面的办法切，仍然要一个整 buffer 的 UB。它现在有自己的测试钉着
+（`test_limits.py::test_a_fill_of_unequal_buffers_still_needs_one_whole_pass`），解锁它要给"广播型 buffer"
+也做一遍同样的 walk。
+
+### 审计脚本自己错了 5 个（不是后端）
+
+`div`/`where`/`shrink`/`matmul`/`gather` 这 5 条一直是 FAIL，查下去全是用例写错：64 除 2 的广播、把 float 当
+`where` 的 condition、`shrink` 用了这个 API 没有的 (low, high) 形式、把 256 向量 tile 成 (32,32)、`gather`
+的参数序和参考语义都不对。`DEV=CPU python extra/ascend/ops_audit.py` 现在也是 55/55，所以这 55 条确实是后端
+的账。
+
 ### 回归防线在 test/，不在 oncard.py（约定）
 
 `oncard.py` 的 rung 表是**探路**用的：新形状、新指令先在这里出一个 rung，读一行输出。一旦结论站住，就
