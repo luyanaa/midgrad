@@ -1172,7 +1172,9 @@ CUBE_RUNGS = {
   # generated, not written out: the emitter that will feed the renderer, measured where it matters
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
-  "emit_int8": (None,           dict(mat="rand", gen=dict(dtype_in="int8", dtype_out="int32"), tol=0.0)),
+  # int8 through the generated emit path: k=32 because k0 is 32 for int8, and the reference is exact (integers)
+  "emit_int8": (None,           dict(mn=(16, 16, 32), gen=dict(dtype_in="int8", dtype_out="int32"), fracout=True,
+                                     tol=0.0)),
   # the generator's k=32 form against numpy: k32e/k32f pinned the recipe by hand, this is the same one emitted
   "emit_k32":  (None,           dict(mat="k32b", gen=dict(k=32))),
   # k64 is exact in one mad, so the ceiling is not where the hand-written form stopped: keep walking out
@@ -1276,8 +1278,8 @@ CUBE_RUNGS = {
   "mm_i8_gen": (None,           dict(i8g=(16, 16, 32))),
   "mm_i8_k64": (None,           dict(i8g=(32, 32, 64))),
   "mm_i8":     (None,           dict(i8=True,
-                                     xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
-                                           "rotation later, still not the product")),
+                                     xfail="the four blind readings of a 32B fractal row; the answer is "
+                                           "A nd + B nd with plain LoadData, see i8_nd and mm_i8_gen")),
   # the same matmul, but as a kernel in the graph (UOp.custom_kernel) instead of an eager launch
   "graph_mm":  (None,           dict(graph=True)),
   # and what that buys: matmul -> +1 -> relu in *one* realize, which the eager launch cannot do
@@ -2143,6 +2145,10 @@ def cube_rung(name:str) -> int:
                else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
     if (times := spec.get("times")) is not None: expect = expect * times
     a, b = a.astype(din), b.astype(din)
+    if gen.get("dtype_in") == "int8":
+      # the generated int8 kernel reads B n-major with a plain load (the transpose load spreads its non-k
+      # axis by two, measured), so the reference is unchanged and the buffer handed over is b.T
+      b = np.ascontiguousarray(b.T)
   else:
     a = np.ones((16, 16), din); b = np.ones((16, 16), din)
     if (want := spec.get("want")) is not None: expect = np.full((16, 16), want, np.float32)
