@@ -1270,6 +1270,7 @@ CUBE_RUNGS = {
   # the raw L0C, 16 rows of 32 int32, to see where the diag ones really sit
   "i8_dump":   (None,           dict(i8d=(False, True))),
   "i8_dump_a": (None,           dict(i8d=(True, False))),
+  "i8_out":    (None,           dict(i8o=True)),
   "mm_i8":     (None,           dict(i8=True,
                                      xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
                                            "rotation later, still not the product")),
@@ -1510,7 +1511,7 @@ CUBE_I8 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_i8(__gm__ int8
 '''
 
 
-def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool, dump: bool = False) -> str:
+def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool, dump: bool = False, stride: int = 0) -> str:
   """One int8 mad of K=32, with the L1->L0 loads written the way the installed AscendC headers write them.
 
   Everything here comes out of `highlevel_api/impl/matmul/matmul_macro_v220_impl.h`:
@@ -1530,8 +1531,13 @@ def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool, dump: bool = False) -> str:
   # dump mode asks the fixpipe for the whole apparent row instead of the 16 lanes a 16x16 fp32 result would
   # have: 32 int32 is 128B, so four 32B blocks of dstStride, and whatever lands at odd slots is what the
   # 2i stretch in the diag probe was hiding
-  dst = ("  DataCopy(gc, l0c, DataCopyCO12DstParams(32, 16, 4, 0, QuantMode_t::NoQuant, 0, false, false));"
-         if dump else "  DataCopy(gc, l0c, CO12DstBlk());")
+  # the fixpipe's dstStride is what the result's slot pitch comes out as (2 -> every other int32, 4 -> every
+  # fourth), which is the fp32 form's assumption showing: it counts 2 bytes per lane, not the 4 an int32
+  # accumulator lane occupies
+  dst = {True: "  DataCopy(gc, l0c, DataCopyCO12DstParams(32, 16, 4, 0, QuantMode_t::NoQuant, 0, false, false));\n",
+         False: "  DataCopy(gc, l0c, CO12DstBlk());\n"}[dump]
+  if stride: dst = (f"  DataCopy(gc, l0c, DataCopyCO12DstParams(16, 16, {stride}, 0, QuantMode_t::NoQuant, 0, false,"
+                    f" false));\n")
   ld_nd = '''  LoadData2dParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0; ld.repeatTimes = 1; ld.srcStride = 0;
   ld.ifTranspose = false;
   LoadData(l0{t}, l1{t}, ld);'''
@@ -1614,6 +1620,39 @@ def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
     return 1
   print(f"CUBE {name}|WRONG|{tag}, K0=32: " + "; ".join(out))
   return 0
+
+
+def _i8_out_rung(name: str) -> int:
+  """Sweep the fixpipe's dstStride for an int32 accumulator, on the diag probe that should be the identity.
+
+  `CO12DstBlk()` is the form that works for an fp32 accumulator (16 lanes = 64B = two 32B blocks) and it is
+  what every rung above fp16 uses. With int32 the result came back at every *other* slot, and at every fourth
+  when dstStride was 4 -- the slot pitch tracks dstStride, so the fix is in this field, not in the mad.
+  """
+  import numpy as np
+  from tinygrad import Device
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  i, j = np.indices((16, 32))
+  kk, ll = np.indices((32, 16))
+  a = np.where(i == j, 1, 0).astype(np.int8)
+  b = np.where(kk == ll, 1, 0).astype(np.int8)
+  ins = [np.ascontiguousarray(a), np.ascontiguousarray(b)]      # A nd, B wt
+  ident = np.eye(16, dtype=np.int64)
+  seen, ok = [], False
+  for stride in (1, 2, 3, 4):
+    src = cube_i8_v2_src(f"cube_i8out_{stride}", False, True, stride=stride)
+    try: got = _raw_launch(dev, src, ins, np.int32, 256).reshape(16, 16).astype(np.int64)
+    except Exception as e:
+      seen.append(f"s{stride} FAIL {type(e).__name__}"); continue
+    hit = np.array_equal(got, ident)
+    ok = ok or hit
+    if hit: seen.append(f"s{stride} identity")
+    else: seen.append(f"s{stride} ones at {np.argwhere(got != 0)[:4].tolist()}")
+  print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|int8 fixpipe stride sweep, A:nd B:wt K0=32: " + "; ".join(seen))
+  return 1 if ok else 0
 
 
 def _i8_dump_rung(name: str, a_wt: bool, b_wt: bool) -> int:
@@ -1935,6 +1974,7 @@ def cube_rung(name:str) -> int:
   if spec.get("bf16out"): return _bf16_out_rung(name)
   if (i8v := spec.get("i8v")) is not None: return _i8_v2_rung(name, *i8v)
   if (i8d := spec.get("i8d")) is not None: return _i8_dump_rung(name, *i8d)
+  if spec.get("i8o"): return _i8_out_rung(name)
   if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
