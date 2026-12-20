@@ -1,16 +1,17 @@
-"""Where the vector tier stops today, pinned so a fix shows up as a failing test.
+"""The three backend limits the `examples/` run turned up, pinned as tests.
 
-These came out of running the `examples/` models (`extra/ascend/compat.py`): every one of them failed on a
-backend limit rather than on its own code, and each is one line of tinygrad. When one of these tests starts
-passing, the limit is gone -- delete the test and the note in ARCHS.md, do not "fix" the assertion.
+They came out of running the models in `extra/ascend/compat.py`: every one of them failed on a backend limit
+rather than on its own code, and each is one line of tinygrad. All three are fixed now, so these are the
+regression tests for the fixes rather than a list of gaps:
 
-The three findings:
+* `relu` on 49152 elements used to need 393216B of UB on a part with 253952B. The per-lane walk is chunked
+  now, so a unary map of any size fits.
+* `exp` used to fail at every size: a plain `static inline` helper is not callable from an `[aicore]`
+  kernel, and `[aicore] static inline` is.
+* a 3-D local shape (`permute(0,2,1)` of a (4,3,3)) used to hit "cannot limit dim"; the lane limit is
+  3-dimensional now.
 
-* `relu` on 49152 elements needs 393216B of UB and this part has 253952B, while `a + b` on the same 49152
-  elements is fine. Binary elementwise is chunked and unary is not, which is why an activation on a normal
-  training batch is the thing that breaks a model here.
-* `exp` fails at every size -- 4096 elements is a ccec error, not a UB error.
-* a 3-D local shape (`permute(0,2,1)` of a (4,3,3)) hits "cannot limit dim dims=(4,3,3), max_sizes=(32,1,1)".
+See `extra/ascend/ARCHS.md` for the measurements behind each.
 """
 import unittest
 import numpy as np
@@ -28,30 +29,28 @@ WHY = "needs the ASCEND device"
 
 @unittest.skipUnless(DEV, WHY)
 class TestVectorLimits(unittest.TestCase):
-  def test_unary_elementwise_fits_16k_but_not_49k(self):
-    # 16384 fp32 is 64KB per buffer, which fits; 49152 needs two 192KB buffers and cannot be split
-    Tensor.rand(16384, device="ASCEND").relu().numpy()
-    with self.assertRaises(AssertionError) as cm:
-      Tensor.rand(49152, device="ASCEND").relu().numpy()
-    self.assertIn("bytes of UB", str(cm.exception))
+  def test_a_unary_map_chunks_past_the_ub_size(self):
+    # 49152 fp32 is 192KB per buffer, 393216B in and out: more than the 253952B this part has
+    for n in (16384, 49152, 131072):
+      a = Tensor.rand(n, device="ASCEND").numpy() - 0.5
+      got = Tensor(a, device="ASCEND").relu().numpy()
+      self.assertTrue(np.allclose(got, np.maximum(a, 0), atol=0), f"{n} elements came back wrong")
 
   def test_binary_elementwise_at_the_same_size_is_chunked(self):
-    # the asymmetry is the finding: 49152 works here and not in the test above
     a = Tensor.rand(49152, device="ASCEND")
     got = (a + a).numpy()
     self.assertEqual(got.shape, (49152,))
     self.assertTrue(np.allclose(got, 2 * a.numpy(), rtol=1e-6, atol=1e-6))
 
-  def test_exp_is_not_available_here(self):
-    # small enough that UB is not the question: this is the compiler, not the buffer budget
-    with self.assertRaises(Exception) as cm:
-      Tensor.rand(4096, device="ASCEND").exp().numpy()
-    self.assertNotIn("bytes of UB", str(cm.exception))
+  def test_math_helpers_are_callable_from_a_kernel(self):
+    # plain `static inline` is not: ccec wants the [aicore] attribute (see ARCHS.md)
+    x = (Tensor.rand(4096, device="ASCEND").numpy() - 0.5) * 4
+    self.assertTrue(np.allclose(Tensor(x, device="ASCEND").exp().numpy(), np.exp(x), rtol=1e-4, atol=1e-4))
 
-  def test_a_three_dimensional_local_shape_is_not_emitted(self):
-    with self.assertRaises(RuntimeError) as cm:
-      Tensor.rand(4, 3, 3, device="ASCEND").permute(0, 2, 1).contiguous().numpy()
-    self.assertIn("cannot limit dim", str(cm.exception))
+  def test_a_three_dimensional_local_shape_works(self):
+    a = Tensor.rand(4, 3, 3, device="ASCEND").numpy()
+    got = Tensor(a, device="ASCEND").permute(0, 2, 1).contiguous().numpy()
+    self.assertTrue(np.allclose(got, a.transpose(0, 2, 1), atol=0))
 
   def test_a_reduce_over_the_whole_tensor_works(self):
     # so the tensor size by itself is not the limit -- it is which kernel the emitter can split
