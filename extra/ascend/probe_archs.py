@@ -42,6 +42,17 @@ OPS: dict[str, str] = {
   "vsqrt":      "vsqrt(uc, ua, n, 1, 1, 8, 8);",
   "vrelu":      "vrelu(uc, ua, n, 1, 1, 8, 8);",
   "vector_dup": "vector_dup(uc, s, n, 1, 8);",
+  # the rest of the elementwise family, added when the op audit showed the vector tier was off on m300:
+  # without these rows the ISA table says "no" and every kernel falls back to the per-lane body
+  "vdiv":       "vdiv(uc, ua, ub, n, 1, 1, 1, 8, 8, 8);",
+  "vdivs":      "vdivs(uc, ua, s, n, 1, 1, 8, 8);",
+  "vsubs":      "vsubs(uc, ua, s, n, 1, 1, 8, 8);",
+  "vmaxs":      "vmaxs(uc, ua, s, n, 1, 1, 8, 8);",
+  "vmins":      "vmins(uc, ua, s, n, 1, 1, 8, 8);",
+  "vrsqrt":     "vrsqrt(uc, ua, n, 1, 1, 8, 8);",
+  "vsel":       "vsel(uc, ua, ub, ms, n, 1, 1, 1, 8, 8, 8);",
+  "vtrunc":     "vtrunc(uc, ua, n, 1, 1, 8, 8);",
+  "vfloor":     "vfloor(uc, ua, n, 1, 1, 8, 8);",
 }
 
 # a canonical AscendC kernel: if this compiles, the AscendC emitter has a backend on that core
@@ -72,6 +83,7 @@ SRC = '''extern "C" __global__ [aicore] void k(__gm__ {t}* a, __gm__ {t}* b, __g
   __ubuf__ {t}* ub = (__ubuf__ {t}*)1024;
   __ubuf__ {t}* uc = (__ubuf__ {t}*)2048;
   {t} s = ({t})2;
+  uint64_t ms[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};
   set_vector_mask((uint64_t)-1, (uint64_t)-1);
   {body}
 }}
