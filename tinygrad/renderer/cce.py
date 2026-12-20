@@ -254,8 +254,14 @@ class CCERenderer(CStyleLanguage):
     kernel timed *faster* so the search preferred it). Refuse the plan instead of emitting half a kernel.
     """
     if (nblk:=self._grid_count(uops)) is None: return True
-    out = [u for u in uops if u.op is Ops.PARAM and u.arg.slot == int(plan.out[2:])]
-    return not out or nblk * plan.per_block == int(out[0].max_numel())
+    # every global buffer has to be the tile (or fit inside one block): a reduce kernel's *input* is 64
+    # elements while its output is 1, and a plan sized off the output summed a fraction of the input
+    # (measured with a BEAM tile on an MLP: `sum` came back 0.0070 instead of 4.6517).
+    for u in uops:
+      if u.op is not Ops.PARAM or u.arg.addrspace != AddrSpace.GLOBAL: continue
+      numel = int(u.max_numel())
+      if nblk * plan.per_block != numel and numel > plan.per_block: return False
+    return True
 
   def _lane_count(self, uops:list[UOp]) -> int:
     return prod([int(u.src[0].vmax) for u in uops if u.op is Ops.SPECIAL and u.arg[0] == "l"]) or 1
