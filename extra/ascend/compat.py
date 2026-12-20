@@ -54,6 +54,34 @@ def _cifar_convnet(bs: int):
 
 CASES = {"transformer": _transformer, "mnist_cnn": _mnist_cnn, "cifar_convnet": _cifar_convnet}
 
+# The limits the examples ran into, each one a minimal repro. These are *backend* findings, not model problems:
+# every example above fails on one of them, and none of them is about the model's own code.
+PROBES = {
+  "unary 4096":      lambda: Tensor.rand(4096).relu(),
+  "unary 16384":     lambda: Tensor.rand(16384).relu(),
+  "unary 24576":     lambda: Tensor.rand(24576).relu(),
+  "unary 49152":     lambda: Tensor.rand(49152).relu(),
+  "binary 49152":    lambda: Tensor.rand(49152) + Tensor.rand(49152),
+  "exp 4096":        lambda: Tensor.rand(4096).exp(),
+  "exp 49152":       lambda: Tensor.rand(49152).exp(),
+  "reduce 49152":    lambda: Tensor.rand(49152).sum(),
+  "matmul 384x128x32": lambda: Tensor.rand(384, 128) @ Tensor.rand(128, 32),
+  "permute (4,3,3)": lambda: Tensor.rand(4, 3, 3).permute(0, 2, 1).contiguous(),
+}
+
+def probe_limits() -> int:
+  """Where the vector tier stops, one shape at a time."""
+  bad = 0
+  for tag, fn in PROBES.items():
+    try:
+      got = fn().numpy()
+      print(f"{tag:20s}|OK|shape={got.shape}")
+    except Exception as e:
+      bad += 1
+      print(f"{tag:20s}|FAIL|{_kind(e)}")
+  print(f"\n{len(PROBES)} probes, {len(PROBES)-bad} ok, {bad} failed")
+  return 0
+
 def seed_params(model, seed: int = 0) -> None:
   """Same weights on any backend: the model's own init calls the *device* RNG, which differs per backend."""
   rng = np.random.default_rng(seed)
@@ -97,7 +125,9 @@ def main() -> int:
   ap.add_argument("--batches", default=None, help="comma separated batch sizes")
   ap.add_argument("--save", default=None)
   ap.add_argument("--ref", default=None)
+  ap.add_argument("--limits", action="store_true", help="the minimal repros the examples ran into")
   args = ap.parse_args()
+  if args.limits: return probe_limits()
   names = args.only.split(",") if args.only else list(CASES)
   out, bad, n = [], 0, 0
   for name in names:
