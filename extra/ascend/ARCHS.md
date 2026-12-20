@@ -771,6 +771,52 @@ trunc/round 以及 softmax/log_softmax 一起通了。
 的参数序和参考语义都不对。`DEV=CPU python extra/ascend/ops_audit.py` 现在也是 55/55，所以这 55 条确实是后端
 的账。
 
+### BEAM：值，但先把三件事修掉（`dav-m300` 实测，2026-12-20）
+
+tinygrad 的 BEAM（`BEAM=<n>`，实现在 `codegen/opt/search.py`）是"枚举候选 opt → 编译 → 上卡计时 → 留最快的 n 个 →
+下一层"。在这颗片子上第一次跑，撞到三件事；前两件是后端的 bug，第三件是它的价钱。
+
+**1. 每个候选都计时成 `inf`（已修）。** `time_call` 的数字来自 `Program.__call__` 的返回值，`unwrap(None)` 直接断言，
+`_time_program` 把断言吞成 `[inf]*cnt`。我们的 launch 一直 `return None`，于是 BEAM 眼里所有候选一样快：它永远不会选，
+只会一层层展开到候选耗尽（一个 1024 元素的 kernel 搜了 **157 s** 还没结论）。修法：`wait=True` 时返回 launch 之后的
+drain 时间（秒，和 CPU backend 的约定一致）。主机入队 ~66 µs 且与候选无关，设备时间才是 BEAM 要比的东西。
+
+**2. BEAM 选出来的 tile 会算错（已修两处）。** 计时修好后它立刻开始挑"更快"的候选，而那些候选全错——都是**启发式
+永远不会产生的形状**，所以一直没暴露：
+
+| 挑出来的 | 症状 | 修法 |
+|---|---|---|
+| `SPLIT LOCAL 2`（1024 向量） | 一个 block 只覆盖 512 元素，后一半没写（索引基址的 lane sweep 只到一半） | `per_block` 把**所有**非 global 轴取到最大值，不只看第一个 lane 轴 |
+| `SPLIT LOCAL 256 padto`（65536） | grid 64 个 block 而 tile 只有 256 元素，launch 被钳到 1 核 → 63 个 block 从没跑（65536 里只对 256 个，而且"快"40%，BEAM 当然选它） | `nblk * per_block` 必须等于输出元素数，否则整个 plan 退回 per-lane |
+
+**3. 价钱：一个形状 ~2.5 min。** 每个候选都要过一次 ccec，micro 档的 kernel 还要 include `kernel_operator.h`，
+在 1 核 A55 上单次编译 ~9.5 s（卡上实测），一级 25 个候选 ≈ 157 s。好消息是选择会落盘
+（`diskcache_put("beam_search", ast, opts)`），同一个形状第二次免费。
+
+**值不值：大张量值，小张量看不出来。** `BEAM=0` vs `BEAM=2`（`IGNORE_BEAM_CACHE=1` 重搜、全部 `ok=True`）：
+
+| N（fp32 `x*3.0`） | BEAM=0 kernel | BEAM=2 kernel | 差 | BEAM 选的 |
+|---|---|---|---|---|
+| 1 024 | 26.7 µs | **23.3 µs** | −13% | `SPLIT UPCAST 4` |
+| 65 536 | 30.8 µs | **29.4 µs** | −5% | `LOCAL 32` + `LOCAL 4` |
+| 1 048 576 | 1 029.8 µs | **638.0 µs** | **−38%** | `LOCAL 32` + `LOCAL 16` |
+
+1M 那一行把带宽从 8.15 GB/s 推到 13.15 GB/s，已经贴着这颗片子实测的 ~14 GB/s 上限。但 **e2e 三行都是 ~2.0 ms**：
+一个 realize 的 2.4 ms 里 ~97% 是 tinygrad 自己的调度，kernel 时间根本不在用户的表里。所以 BEAM 的收益**只对
+"kernel 占主导"的负载成立**（在这个后端的经验线是 ≥ 1M fp32 的逐元素；矩阵乘/多 kernel 的模型要另算），
+而且它换的是**首次编译的一次性成本**（每个形状一次，落盘后免费）。
+
+用法：
+
+```bash
+A_ARCH=dav-m300 DEV=ASCEND BEAM=2 python extra/ascend/beam.py 1024,65536,1048576   # 基线/对比
+A_ARCH=dav-m300 DEV=ASCEND BEAM=2 IGNORE_BEAM_CACHE=1 BEAM_DEBUG=1 python ...      # 强制重搜，看它选什么
+```
+
+**一条纪律**：BEAM 的候选空间变了（换 opt 集合、改 `_vec_plan`、改 tile 规则）就要把 `ops_audit.py` 和
+`test/device/ascend/` 再跑一遍。上面那两个"算错"的 tile 就是这么发现的——**BEAM 是一个很好用的 fuzz 器，
+不是一个可信的优化器**：它只保证"快"，正确性得由我们保证。
+
 ### 回归防线在 test/，不在 oncard.py（约定）
 
 `oncard.py` 的 rung 表是**探路**用的：新形状、新指令先在这里出一个 rung，读一行输出。一旦结论站住，就
