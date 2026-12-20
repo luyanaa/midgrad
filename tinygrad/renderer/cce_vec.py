@@ -196,11 +196,17 @@ def _plan(uops:list[UOp]) -> VecPlan:
   if at(0, 0) != 0: raise _Bail("index base does not start at the block origin")
   # A one-block launch has no gidx term in the base at all, so `at(1, 0)` proves nothing about the block
   # size -- it returns 0 and the plan then DMA'd zero bytes and masked only one group (measured on a
-  # dav-m300: `x*2` on 64 floats came back as 64 elements of garbage). One block covers the whole lane
-  # sweep, which is `at(0, lane_extent)`.
+  # dav-m300: `x*2` on 64 floats came back as 64 elements of garbage). One block covers everything the
+  # lane axes reach, so evaluate *every* one of them at its maximum: an upcast axis is a separate range in
+  # the base (`SPLIT LOCAL 2` on a 1024-vector put 512B in one block while the base's lane sweep was only
+  # half of it, and the other half of the output was never written).
   gext = prod([int(x.src[0].vmax) for x in gspec]) if gspec else 1
-  lmax = int(lspec[0].src[0].vmax) if lspec else 1
-  per_block = at(1, 0) if gext > 1 else at(0, lmax)
+  def at_lane_max() -> int:
+    subs = {x: x.const_like(int(x.vmax)) for x in base.toposort() if x.op is Ops.SPECIAL and x.arg[0] != "g"}
+    got = base.substitute(subs).simplify()
+    if got.vmin != got.vmax: raise _Bail(f"index base is not affine in the lane axes: {got.render()}")
+    return int(got.vmin) + 1
+  per_block = at(1, 0) if gext > 1 else at_lane_max()
   if per_block % lanes or per_block == 0: raise _Bail("index base is not gidx*E + lid*lanes")
 
   # one store per lane: all of them must land in the same buffer
