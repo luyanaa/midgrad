@@ -100,10 +100,10 @@ def _mcast(dtype) -> str:
   return "half" if dtype == dtypes.float16 else "float" if dtype == dtypes.float32 else "double"
 
 CCE_MATH = """
-static inline float cce_as_float(int i) { union { int i; float f; } u; u.i = i; return u.f; }
-static inline int cce_as_int(float f) { union { int i; float f; } u; u.f = f; return u.i; }
+__aicore__ inline float cce_as_float(int i) { union { int i; float f; } u; u.i = i; return u.f; }
+__aicore__ inline int cce_as_int(float f) { union { int i; float f; } u; u.f = f; return u.i; }
 // 2^x: split into an integer exponent (the float bias trick) and a degree-5 poly on f in [0,1)
-static inline float cce_exp2(float x) {
+__aicore__ inline float cce_exp2(float x) {
   x = x < -126.0f ? -126.0f : (x > 126.0f ? 126.0f : x);
   int i = (int)(x + 127.0f);
   float f = x - (float)(i - 127);
@@ -111,7 +111,7 @@ static inline float cce_exp2(float x) {
   return p * cce_as_float(i << 23);
 }
 // log2(x) = e + log2(m), m in [1,2), from the atanh series in s=(m-1)/(m+1) which converges fast there
-static inline float cce_log2(float x) {
+__aicore__ inline float cce_log2(float x) {
   int b = cce_as_int(x);
   int e = ((b >> 23) & 0xFF) - 127;
   float m = cce_as_float((b & 0x7FFFFF) | 0x3F800000);
@@ -120,10 +120,10 @@ static inline float cce_log2(float x) {
   return (float)e + l * 1.4426950f;
 }
 // trunc toward zero, and the range of an int is the honest limit: |x| < 2^31
-static inline float cce_trunc(float x) { return (float)(int)x; }
-static inline float cce_round(float x) { return (float)(int)(x + (x < 0.0f ? -0.5f : 0.5f)); }
+__aicore__ inline float cce_trunc(float x) { return (float)(int)x; }
+__aicore__ inline float cce_round(float x) { return (float)(int)(x + (x < 0.0f ? -0.5f : 0.5f)); }
 // sin: reduce to [-pi,pi] by a rounded multiple of 2pi, then the Taylor terms to x^11 (1e-8 there)
-static inline float cce_sin(float x) {
+__aicore__ inline float cce_sin(float x) {
   float n = cce_round(x * 0.15915494f);
   x = x - n * 6.2831853f;
   float x2 = x * x;
