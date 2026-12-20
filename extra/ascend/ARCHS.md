@@ -626,34 +626,48 @@ numpy 没有 bfloat16，所以 rung 自己造比特：fp32 取高 16 位、就�
 
 **bf16 出也实测了**（`cube bf16_out`）：16×16×16 与 16×32×32 都与"fp32 乘积按就近舍偶压成 bf16"逐位相同。
 
-### int8：这一轮把它钉死了，不是"没试"（实测，4 种读法全否）
+### int8：配方在本地头文件里，两层都通了，只差 k 方向的打包（实测）
 
-int8 的猜想一直是"32B 行装 32 个 int8，所以 fractal 是 16×32，K 每次 mad 走 32"。这一轮按这个形状手写了
-一个 mad（A、B 各 512B 直拷，`MmadParams(16,16,32,...)`），结果**在卡上三种探针全部不成立**：
+先撤回上一版的两个结论，它们都是错的：
+
+* "int8 是另一条指令"——错。`GetMode()`（`highlevel_api/impl/matmul/matmul_macro_v220_impl.h`）对 int8 返回
+  `S82S32`，而 `MmadImpl`（`basic_api/impl/kernel_operator_mm_base_impl.h`，`Tuple<int32_t,int8_t,int8_t,
+  int32_t>` 分支）和 fp16 走的是**同一个 `MmadCal`**：模式由**目的类型**（`int32_t`）选，元件不变。
+* "32B 行装多少个只能实测"——不用猜。`GetHwK0()` 同一文件里写死了：fp16+fp32 累加 16、fp32 8、**int8 32**、
+  int4b 64。所以 int8 的 L0 fractal 是 16×32（512B），一次 mad 走 K=32，这条直觉原本就是对的。
+
+真正缺的是 **L1→L0 的取数**。头文件里 int8 从来不用 `LoadData(ifTranspose=1)`，而是
+`LoadDataWithTranspose`：`repeatTimes=CeilDiv(n, GetHwK0())`、`srcStride=CeilDiv(k, GetHwK0())`、`dstGap=1`、
+`dstFracGap=0`、`addrMode=inc`。卡上实测（`i8_nd` / `i8_wt` / `i8_awt`）：
 
 ```
-diag   A[i,k]=[k==i], B[k,j]=[k==j]  →  期望单位阵，实测非零落在 (i, p[i])，p = 2i mod 16（是个置换）
-upper  A[i,k]=[k==16+i]              →  0，正确：上半个 k 没有串到下半个
-rand   小整数，与 int32 乘积逐位比     →  不相等，且没有任何重排（行、列、正反）能对上
+i8_nd   B 侧用 plain LoadData    → ccec 直接编不过（与"官方从不这么写"一致）
+i8_wt   A 直拷, B 走 transpose   → 编过；diag 的 1 落在 [i, 2i]，rand 不对
+i8_awt  A 走 transpose, B 直拷   → 编过；diag 的 1 落在 [2i, i]，rand 不对
 ```
 
-再把"32B 行的四种读法"一次试完（`tB k32`、`tA tB k32`、`nd k32`、`tB k16`）——**四种全错**，连单位阵探针都
-不过。所以 `Mmad` 在这颗片子上跑 int8 时，不是"fp16 那条指令换了行宽"，是另一种取数方式，而这个方式在头文件
-里看不出来（`LoadData` 只对 `int4b_t` 做了专门分支，int8 一点提示都没有）。
+`[i,2i]` 不是错的乘积，是**对的结果被隔一个槽读出来**：mad 那层已经对了，错在 fixpipe 把 int32 累加器当
+16 位读。`i8_out` 扫 `dstStride=1..4`，落位一动不动（全是 2i），所以调 stride 没用；`i8_fix` 再试"低半字在
+2k、高半字在 2k+1 再拼回去"——diag 128/256、rand 5/256（拼回去 0/256），**半字拆分这个解释也否掉了**。
 
-记在 rung 里，标 `XFAIL` 并带上这四条已排除的读法，下一个人不用再从"32B 行装 32 个"这个直觉重新走一遍。
+留下的教训要写在探针上：`diag` 用 A=I、B=I，**对 k 方向的重排完全不敏感**（任何一致的 k 置换都过），它只
+能测 m/n 落位与输出映射。判断 k 打包必须用 `rand`，否则会像上一轮那样把"输出错"误判成"mad 错"。
+
+```
+i8_dump / i8_dump_a   16×32 宽拷贝，看 L0C 真实内容（even slots → fixpipe 是 16 位读）
+i8_out               dstStride 1..4 扫描：钉死"调 stride 无用"
+i8_fix               半字重组：否掉
+```
+
+下一个口子只有 k 方向打包一处：`rand` 对不上而 `diag` 对得上，说明 A/B 在 k 轴上的 32 个槽不是"16+16 顺
+排"。头文件给了 `dstFracGap = l0aRepeat - 1` 与 `l0aDstAddrStride = CeilDiv(usedK,32)*32*32`（A 侧）——这两
+个我们还没试过非零值。
 
 ### int8 的旧记录（保留）
 
 `emit_int8`（int8 入 → int32 累加 → int32 出）在卡上 252/256 错，且 8 种 nd/nz 组合**没有一种能解释**
-实测输出——这不是"参数不对"，而是片段的形状不同：一个 fractal 行是 32B，fp16 是 16 个元素，**int8 是
-32 个**。把 16×16 的 int8 平搬进 L1 再 `LoadData(repeatTimes=1)`，硬件按 16×32 去取，取到的不是我们
-以为的那半块。
-
-头文件里 `LoadData` 只对 `int4b_t` 做了专门分支，int8 没有任何特殊处理，所以这个形状只能实测：
-下一步是 int8 自己的阶梯——把 A/B 各自按 16×32 打包（K 方向补零到 32），再用 `Mmad` 的 `k=16` 与
-`k=32` 各试一次，看哪一个与 numpy 的 int32 结果逐位相同。在那之前生成器对 int8 直接
-`NotImplementedError`，探针表里显示 `SKIP` 并带上这句理由。
+实测输出。当时归因为"fractal 行是 32 个 int8"——形状是对的（`GetHwK0()=32` 已证），但取数方式不是直拷。
+在那之前生成器对 int8 直接 `NotImplementedError`，探针表里显示 `SKIP` 并带上这句理由。
 
 ### 一个 fp16 matmul 到渲染器手里长什么样（实测，离线）
 
@@ -887,7 +901,7 @@ graph_fuse  OK   32x32x32 fused 2 launches, 32x32x32 ok, 64x64x64 fused 2 launch
 ## 现在的全表（`dav-m300`，最后一次回归）
 
 ```
-64 cube rungs, 64 ok, 0 failed
+73 cube rungs, 66 ok, 7 open (int8 ladder + 2 documented XFAIL)
 vector: 13 cases, 10 ok, 3 skipped, 0 failed
 vecmm  : 0 of 18 variants wrong
 model16: output OK max_abs_err=0.0004（A_CUBE_MM=1 A_CUBE_GRAPH=1）
