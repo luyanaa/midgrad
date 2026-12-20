@@ -2110,6 +2110,10 @@ def cube_rung(name:str) -> int:
       expect = np.concatenate([expect[16 * i:16 * i + 16, 16 * j:16 * j + 16].reshape(-1)
                                for i in range(m_ // 16) for j in range(n_ // 16)]).reshape(M, N)
     a, b = a.astype(din), b.astype(din)
+    if gen.get("dtype_in") == "int8":
+      # the generated int8 kernel reads B n-major with a plain load (the transpose load spreads its non-k axis
+      # by two, measured), so the reference is unchanged and the buffer handed over is b.T
+      b = np.ascontiguousarray(b.T)
     if spec.get("kstack"):
       # the fragment order LoadData walks with srcStride=1: for A one fragment per (m fragment, k slice),
       # m slowest; for B one per (n fragment, k slice), n slowest. Same bytes, fractal order.
@@ -2147,10 +2151,6 @@ def cube_rung(name:str) -> int:
                else (a.astype(np.int64) @ b.astype(np.int64)).astype(dout)
     if (times := spec.get("times")) is not None: expect = expect * times
     a, b = a.astype(din), b.astype(din)
-    if gen.get("dtype_in") == "int8":
-      # the generated int8 kernel reads B n-major with a plain load (the transpose load spreads its non-k
-      # axis by two, measured), so the reference is unchanged and the buffer handed over is b.T
-      b = np.ascontiguousarray(b.T)
   else:
     a = np.ones((16, 16), din); b = np.ones((16, 16), din)
     if (want := spec.get("want")) is not None: expect = np.full((16, 16), want, np.float32)
