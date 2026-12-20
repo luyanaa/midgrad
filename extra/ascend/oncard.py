@@ -1432,6 +1432,42 @@ def _raw_launch(dev, src: str, ins: "list[np.ndarray]", out_dtype, out_elems: in
 # not 16, so a fractal is 16x32 (512B) and K is 32 per mad instead of 16. A and B are handed over already in
 # that shape -- a row-major 16x32 tile *is* one int8 fractal -- so the DMA is a straight 512B copy and the only
 # question left is whether the mad agrees.
+def cube_i8_src(sym: str, trans_a: bool, trans_b: bool, k: int) -> str:
+  """One int8 mad, with the two things that can be flipped: which side is transposed into L0, and k.
+
+  Written four ways because there are only four cheap readings of "a 32B fractal row": transpose A, transpose
+  B, both, neither -- and k=16 if the hardware wants half of the tile. The diag probe says which one is right
+  in one card round trip, instead of guessing from a random product.
+  """
+  return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ int8_t* a, __gm__ int8_t* b, __gm__ int32_t* c) {{
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 256 * 4);
+  LocalTensor<int8_t> l1a = bufA1.Get<int8_t>(), l1b = bufB1.Get<int8_t>();
+  LocalTensor<int8_t> l0a = bufA2.Get<int8_t>(), l0b = bufB2.Get<int8_t>();
+  LocalTensor<int32_t> l0c = bufC1.Get<int32_t>();
+  GlobalTensor<int8_t> ga, gb; GlobalTensor<int32_t> gc;
+  ga.SetGlobalBuffer((__gm__ int8_t*)a); gb.SetGlobalBuffer((__gm__ int8_t*)b);
+  gc.SetGlobalBuffer((__gm__ int32_t*)c);
+  DataCopy(l1a, ga, 512);
+  DataCopy(l1b, gb, 512);
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+  LoadData2DParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0; ld.repeatTimes = 1; ld.srcStride = 0;
+  ld.ifTranspose = {"true" if trans_a else "false"};
+  LoadData(l0a, l1a, ld);
+  ld.ifTranspose = {"true" if trans_b else "false"};
+  LoadData(l0b, l1b, ld);
+  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+  MmadParams mp(16, 16, {k}, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  DataCopy(gc, l0c, CO12DstBlk());
+}}
+'''
+
 CUBE_I8 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_i8(__gm__ int8_t* a, __gm__ int8_t* b, __gm__ int32_t* c) {
   TPipe pipe;
   TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
@@ -1490,6 +1526,22 @@ def _i8_rung(name: str) -> int:
     "upper": (np.where(i == j - 16, 1, 0).astype(np.int8), np.where(kk == ll, 1, 0).astype(np.int8)),
     "rand": (((i * 3 + j) % 5 - 2).astype(np.int8), ((kk + ll * 2) % 7 - 3).astype(np.int8)),
   }
+  # which of the four cheap readings reproduces the identity?
+  i0, j0 = np.indices((16, 32))
+  kk0, ll0 = np.indices((32, 16))
+  diag_a, diag_b = np.where(i0 == j0, 1, 0).astype(np.int8), np.where(kk0 == ll0, 1, 0).astype(np.int8)
+  seen = []
+  for tag, ta, tb, kk in (("tB k32", False, True, 32), ("tA tB k32", True, True, 32),
+                          ("nd k32", False, False, 32), ("tB k16", False, True, 16)):
+    want_d = diag_a[:, :kk].astype(np.int32) @ diag_b[:kk, :].astype(np.int32)
+    try:
+      got_d = _raw_launch(dev, cube_i8_src(f"cube_i8_{tag.replace(' ', '_')}", ta, tb, kk),
+                          [diag_a, diag_b], np.int32, 256).reshape(16, 16)
+      seen.append(f"{tag} {'ok' if np.array_equal(got_d, want_d) else 'wrong'}")
+    except Exception as e:
+      seen.append(f"{tag} FAIL {type(e).__name__}")
+  print(f"CUBE {name}|INFO|diag probe: " + ", ".join(seen))
+
   got_of = {}
   out, bad = [], 0
   for label, (a, b) in cases.items():
