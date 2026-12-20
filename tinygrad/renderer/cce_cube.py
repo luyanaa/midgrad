@@ -47,16 +47,20 @@ HEAD = """#include "kernel_operator.h"
 using namespace AscendC;
 """
 
-# the operand types the cube multiplies, and the accumulator each forces. int8 is deliberately absent: the
-# card ran it and got 252/256 elements wrong with no nd/nz reading fitting, which is what a different fractal
-# shape looks like -- a 32B row is 32 int8 and only 16 fp16. The headers special-case int4b_t in LoadData and
-# nothing else, so the int8 fragment has to be measured before it can be generated (see ARCHS.md).
+# the operand types the cube multiplies, and the accumulator each forces. int8 lands as int32 and is selected by
+# the destination type, not by a different instruction: `GetMode()` in
+# highlevel_api/impl/matmul/matmul_macro_v220_impl.h returns S82S32 and MmadImpl sends it through the same
+# MmadCal as fp16. What is different is the fractal: `GetHwK0()` pins the k width at 32 for int8 (16 for fp16,
+# 8 for fp32), so a 32B row holds 32 int8 and one mad covers k=32. Measured on the card: 16x16x32 bit-exact
+# against an int32 numpy product (`oncard.py cube i8_nd`).
 # bf16 is in here next to fp16 because the header types allow it and the mmad reads its operand type from the
-# LocalTensor, not from a parameter -- but it is only "generated" until `oncard.py cube mm_bf16` passes on the
-# card, which is the same rule int8 is held to. Same itemsize, same L0 footprint, different exponent range.
-ACC_OF = {"float16": ("float", 4, "float"), "bfloat16": ("float", 4, "float")}
-IN_ITEMSIZE = {"float16": 2, "bfloat16": 2}
-INT8_REASON = "int8 is unmapped: a 32B fractal row holds 32 int8, not 16, and the card measured 252/256 wrong"
+# LocalTensor, not from a parameter. Same itemsize, same L0 footprint, different exponent range.
+ACC_OF = {"float16": ("float", 4, "float"), "bfloat16": ("float", 4, "float"),
+          "int8": ("int32_t", 4, "int32_t")}
+IN_ITEMSIZE = {"float16": 2, "bfloat16": 2, "int8": 1}
+# GetHwK0(): how many k elements one 32B fractal row holds. This, not a taste for 16, is what the loads and the
+# fractal packing have to agree with.
+K0_OF = {"float16": 16, "bfloat16": 16, "int8": 32}
 # the fixpipe's own conversion table: (accumulator, output) -> QuantMode_t. Everything not in here would be a
 # silent no-op or a compile error, so it is a table and not a judgement call.
 # Only the pairs whose quantiser needs no scale tensor. int32->half and fp32->int8 exist in the header but want
@@ -82,7 +86,8 @@ def _tile(m: int, n: int, k: int, dtype_in: str = "float16") -> None:
   """
   _require(m % FRACTAL == 0 and m >= FRACTAL and n % FRACTAL == 0 and n >= FRACTAL,
            f"m and n must be multiples of {FRACTAL}, not m={m} n={n}")
-  _require(k % FRACTAL == 0 and FRACTAL <= k <= 1024, f"k must be a multiple of {FRACTAL} up to 1024, not {k}")
+  k0 = K0_OF.get(dtype_in, FRACTAL)
+  _require(k % k0 == 0 and k0 <= k <= 1024, f"k must be a multiple of {k0} for {dtype_in} up to 1024, not {k}")
   item = IN_ITEMSIZE.get(dtype_in, 1)
   _require(m * k * item <= 64 * 1024, f"L0A needs {m * k * item} bytes for m={m} k={k}, over 64KB")
   _require(k * n * item <= 64 * 1024, f"L0B needs {k * n * item} bytes for k={k} n={n}, over 64KB")
@@ -142,7 +147,7 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
                  needs a fourth pointer, `s`, sized m*n elements.
   """
   _tile(m, n, k, dtype_in)
-  _require(dtype_in in ACC_OF, INT8_REASON if dtype_in == "int8" else f"the cube multiplies fp16/bf16, not {dtype_in}")
+  _require(dtype_in in ACC_OF, f"the cube multiplies fp16/bf16/int8, not {dtype_in}")
   _require(dtype_out in OUT_OF, f"unknown output dtype {dtype_out}")
   _require(layout in ("fractal", "rowmajor"), f"layout is 'fractal' or 'rowmajor', not {layout}")
   _require(out_layout in ("fractal", "rowmajor"), f"out_layout is 'fractal' or 'rowmajor', not {out_layout}")
@@ -151,8 +156,11 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   _require((acc, ctype_out) in QUANT,
            f"the fixpipe cannot take a {acc} accumulator out as {ctype_out}; see its SupportType table")
   in_c = {"float16": "half", "bfloat16": "bfloat16_t"}.get(dtype_in, "int8_t")
-  mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
-  a_bytes, b_bytes = IN_ITEMSIZE[dtype_in] * m * k, IN_ITEMSIZE[dtype_in] * k * n
+  k0 = K0_OF[dtype_in]                      # k elements per 32B fractal row, 32 for int8
+  item = IN_ITEMSIZE[dtype_in]
+  frag_row_bytes = k0 * item                # 32B for every dtype, by construction
+  mi, ni, kf = m // FRACTAL, n // FRACTAL, k // k0
+  a_bytes, b_bytes = item * m * k, item * k * n
   cop = fractal_out_params(acc, ctype_out)
   row_bytes = FRACTAL * OUT_ITEMSIZE[ctype_out]                    # one fractal row, 32B or 64B
   _require(row_bytes % 32 == 0, f"a fractal row of {FRACTAL} x {ctype_out} does not fill whole 32B blocks")
@@ -176,29 +184,42 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   mad_lines = [f"  MmadParams m{i}_{j}({FRACTAL}, {FRACTAL}, {k}, 0, false, true);\n"
                f"  Mmad(l0c[{FRACTAL * FRACTAL * (i * ni + j)}], l0a[{FRACTAL * k * i}], "
                f"l0b[{FRACTAL * k * j}], m{i}_{j});" for i in range(mi) for j in range(ni)]
+  # B is k-major in memory for fp16/bf16 and the cube wants n-major in L0B, hence the transpose load below.
+  # int8 must not use it: the transpose load spreads the non-k axis by two (measured), so int8 takes B n-major
+  # with a plain LoadData and the host hands it over as b.T
+  b_major = "n" if dtype_in == "int8" else "k"
 
   if layout == "fractal":
     dma = [f"  DataCopy(l1a, ga, {m * k});      // every m and k fragment for A",
            f"  DataCopy(l1b, gb, {k * n});      // every n and k fragment for B"]
     ld = ["  LoadData2DParams ld;", "  ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;",
           f"  ld.repeatTimes = {mi * kf}; ld.srcStride = {1 if mi * kf > 1 else 0}; ld.ifTranspose = false;",
-          "  LoadData(l0a, l1a, ld);", "  // B is k-major in memory and the cube wants n-major in L0B",
-          f"  ld.repeatTimes = {ni * kf}; ld.srcStride = {1 if ni * kf > 1 else 0}; ld.ifTranspose = true;",
+          "  LoadData(l0a, l1a, ld);",
+          # int8 takes B n-major with a plain load: the transpose load spreads its non-k axis by two, measured
+          # (`i8_wt` puts the diag ones at [i, 2i]; plain loads put them on the diagonal)
+          ("  // B arrives n-major here, and no transpose load: that one spreads its non-k axis by two"
+           if b_major == "n" else "  // B is k-major in memory and the cube wants n-major in L0B"),
+          f"  ld.repeatTimes = {ni * kf}; ld.srcStride = {1 if ni * kf > 1 else 0}; "
+          f"ld.ifTranspose = {str(b_major == 'k').lower()};",
           "  LoadData(l0b, l1b, ld);"]
   else:
-    dma = [f"  DataCopy(l1a[{frag * FRACTAL * FRACTAL}], ga[{off}], "
-           f"DataCopyParams({FRACTAL}, {FRACTAL * 2 // 32}, {(pitch - FRACTAL) * 2 // 32}, 0));"
-           for frag, off, pitch in _fractal_gm_offsets(m, k, mi, kf, "a")] + \
-          [f"  DataCopy(l1b[{frag * FRACTAL * FRACTAL}], gb[{off}], "
-           f"DataCopyParams({FRACTAL}, {FRACTAL * 2 // 32}, {(pitch - FRACTAL) * 2 // 32}, 0));"
-           for frag, off, pitch in _fractal_gm_offsets(n, k, ni, kf, "b")]
+    # a fractal row is k0 elements, so one burst is k0*item bytes -- 32B for every dtype, and the gap to the
+    # next row of the same fractal is whatever the pitch leaves over
+    burst, per_frag = k0 * item // 32, FRACTAL * k0
+    b_offs = _fractal_gm_offsets(n, k, ni, kf, "n" if b_major == "n" else "k", k0)
+    dma = [f"  DataCopy(l1a[{frag * per_frag}], ga[{off}], "
+           f"DataCopyParams({FRACTAL}, {burst}, {((pitch - k0) * item) // 32}, 0));"
+           for frag, off, pitch in _fractal_gm_offsets(m, k, mi, kf, "a", k0)] + \
+          [f"  DataCopy(l1b[{frag * per_frag}], gb[{off}], "
+           f"DataCopyParams({FRACTAL}, {burst}, {((pitch - k0) * item) // 32}, 0));"
+           for frag, off, pitch in b_offs]
     ld = ["  LoadData2DParams ld;", "  ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0;",
           "  ld.repeatTimes = 1; ld.srcStride = 0; ld.ifTranspose = false;"]
-    ld += [f"  LoadData(l0a[{FRACTAL * k * i + FRACTAL * FRACTAL * t}], "
-           f"l1a[{FRACTAL * FRACTAL * (i * kf + t)}], ld);" for i in range(mi) for t in range(kf)]
-    ld += ["  ld.ifTranspose = true;"]
-    ld += [f"  LoadData(l0b[{FRACTAL * k * j + FRACTAL * FRACTAL * t}], "
-           f"l1b[{FRACTAL * FRACTAL * (j * kf + t)}], ld);" for j in range(ni) for t in range(kf)]
+    ld += [f"  LoadData(l0a[{FRACTAL * k * i + per_frag * t}], "
+           f"l1a[{per_frag * (i * kf + t)}], ld);" for i in range(mi) for t in range(kf)]
+    ld += [f"  ld.ifTranspose = {str(b_major == 'k').lower()};"]
+    ld += [f"  LoadData(l0b[{FRACTAL * k * j + per_frag * t}], "
+           f"l1b[{per_frag * (j * kf + t)}], ld);" for j in range(ni) for t in range(kf)]
 
   extra = f", __gm__ {ctype_out}* s" if out_layout == "rowmajor" else ""
   ub_out = (f"  TBuf<TPosition::VECCALC> bufU; pipe.InitBuffer(bufU, {mi * ni * FRACTAL * FRACTAL * OUT_ITEMSIZE[ctype_out]});\n"
@@ -233,14 +254,19 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   return HEAD + body
 
 
-def _fractal_gm_offsets(width: int, k: int, frags: int, kf: int, which: str) -> list[tuple[int, int, int]]:
-  """(ub fragment index, GM element offset, row pitch) for each 16x16 fractal of a row-major operand."""
-  pitch = k if which == "a" else width
+def _fractal_gm_offsets(width: int, k: int, frags: int, kf: int, which: str,
+                        k0: int = FRACTAL) -> list[tuple[int, int, int]]:
+  """(ub fragment index, GM element offset, row pitch) for each 16 x k0 fractal of a row-major operand.
+
+  `which` is which axis runs down the fractal's rows: "a"/"n" mean the operand is handed over side-major (m or
+  n down the rows, k across), "k" means it is k-major, which is how fp16 B arrives.
+  """
+  pitch = k if which in ("a", "n") else width
   out = []
   for i in range(frags):
     for t in range(kf):
-      row = i * FRACTAL if which == "a" else t * FRACTAL        # A steps down m, B steps down k
-      col = t * FRACTAL if which == "a" else i * FRACTAL        # A steps across k, B steps across n
+      row = i * FRACTAL if which in ("a", "n") else t * FRACTAL
+      col = t * k0 if which in ("a", "n") else i * FRACTAL
       out.append((i * kf + t, row * pitch + col, pitch))
   return out
 

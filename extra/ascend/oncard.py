@@ -1272,6 +1272,9 @@ CUBE_RUNGS = {
   "i8_dump_a": (None,           dict(i8d=(True, False))),
   "i8_out":    (None,           dict(i8o=True)),
   "i8_fix":    (None,           dict(i8f=True)),
+  # the generated kernel, not a hand-written one: int8 is in ACC_OF now
+  "mm_i8_gen": (None,           dict(i8g=(16, 16, 32))),
+  "mm_i8_k64": (None,           dict(i8g=(32, 32, 64))),
   "mm_i8":     (None,           dict(i8=True,
                                      xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
                                            "rotation later, still not the product")),
@@ -1623,6 +1626,45 @@ def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
     return 1
   print(f"CUBE {name}|WRONG|{tag}, K0=32: " + "; ".join(out))
   return 0
+
+
+def _i8_gen_rung(name: str, dims: "tuple[int,int,int]" = (16, 16, 32)) -> int:
+  """The *generated* int8 kernel, against an int32 numpy product.
+
+  `i8_nd` proved the shape by hand: A side-major, B n-major, plain `LoadData` into both L0 buffers, one mad of
+  k=32, int32 accumulator. This rung asks the generator for the same thing -- twice, at 16x16x32 and at
+  32x32x64, because the second one has two k fractals per L0 tile and that is where a k0 mistake would show.
+  """
+  import numpy as np
+  from tinygrad import Device
+  from tinygrad.renderer.cce_cube import cube_mm_src
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  m, n, k = dims
+  i, j = np.indices((m, k))
+  kk, ll = np.indices((k, n))
+  a = ((i * 3 + j) % 7 - 3).astype(np.int8)
+  b = ((kk * 2 + ll) % 5 - 2).astype(np.int8)
+  want = a.astype(np.int32) @ b.astype(np.int32)
+  mi, ni, k0 = m // 16, n // 16, 32
+  kf = k // k0
+  try:
+    src = cube_mm_src(f"cube_i8gen{m}_{n}_{k}", m=m, n=n, k=k, dtype_in="int8", dtype_out="int32",
+                      layout="rowmajor")
+    # GM figures the kernel reads: A is [m][k] as written, B is [n][k] -- n-major, which is b.T
+    got = _raw_launch(dev, src, [a.reshape(-1), np.ascontiguousarray(b.T).reshape(-1)], np.int32,
+                      mi * ni * 16 * 16).reshape(mi, ni, 16, 16).transpose(0, 2, 1, 3).reshape(m, n)
+  except Exception as e:
+    print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:90]}")
+    return 0
+  ok = np.array_equal(got.astype(np.int32), want)
+  print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|generated int8 {m}x{n}x{k} (k0={k0}, kf={kf}), "
+        + ("bit-exact against the int32 product" if ok else
+           f"{int(np.count_nonzero(got != want))}/{m * n} off, got[0,:4]={got[0, :4].tolist()} "
+           f"want[0,:4]={want[0, :4].tolist()}"))
+  return 1 if ok else 0
 
 
 def _i8_fix_rung(name: str) -> int:
@@ -2030,6 +2072,7 @@ def cube_rung(name:str) -> int:
   if (i8d := spec.get("i8d")) is not None: return _i8_dump_rung(name, *i8d)
   if spec.get("i8o"): return _i8_out_rung(name)
   if spec.get("i8f"): return _i8_fix_rung(name)
+  if (i8g := spec.get("i8g")) is not None: return _i8_gen_rung(name, i8g)
   if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
