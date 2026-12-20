@@ -42,7 +42,7 @@ def _mnist_cnn(bs: int):
   model = Model()
   x = Tensor(np.random.default_rng(0).random((bs, 1, 28, 28), dtype=np.float32))
   y = Tensor(((np.arange(bs) * 3) % 10).astype(np.int32))
-  return model, model.forward, x, y
+  return model, model.__call__, x, y
 
 def _cifar_convnet(bs: int):
   """examples/beautiful_cifar.py: SpeedyConvNet, which adds batch norm, quick_gelu and pooling to the mix."""
@@ -58,14 +58,16 @@ def seed_params(model, seed: int = 0) -> None:
   """Same weights on any backend: the model's own init calls the *device* RNG, which differs per backend."""
   rng = np.random.default_rng(seed)
   for p in get_parameters(model):
-    v = (rng.random(p.shape, dtype=np.float32).astype(np.float64) - 0.5) * 0.2
-    p.replace(Tensor(v.astype(np.float32), device=p.device, dtype=p.dtype))
+    v = ((rng.random(p.shape, dtype=np.float32) - 0.5) * 0.2).astype(np.float32).reshape(p.shape)
+    p.replace(Tensor(v, device=p.device, dtype=p.dtype))
 
 def _kind(e: Exception) -> str:
   """Which layer said no: the emitter, the compiler, or the runtime."""
   msg = str(e)
   if "bytes of UB" in msg: return "UB-overflow"
-  if "ccec failed" in msg or type(e).__name__ == "CompileError": return "compile"
+  if "ccec failed" in msg or type(e).__name__ == "CompileError":
+    first = next((l for l in msg.splitlines() if "error:" in l), "")
+    return f"compile ({first.strip()[:110] or 'no message'})"
   if isinstance(e, NotImplementedError): return "unsupported"
   return type(e).__name__
 
