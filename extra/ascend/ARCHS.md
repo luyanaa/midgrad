@@ -626,48 +626,63 @@ numpy 没有 bfloat16，所以 rung 自己造比特：fp32 取高 16 位、就�
 
 **bf16 出也实测了**（`cube bf16_out`）：16×16×16 与 16×32×32 都与"fp32 乘积按就近舍偶压成 bf16"逐位相同。
 
-### int8：配方在本地头文件里，两层都通了，只差 k 方向的打包（实测）
+### int8：打通了（实测，逐位精确）
 
-先撤回上一版的两个结论，它们都是错的：
-
-* "int8 是另一条指令"——错。`GetMode()`（`highlevel_api/impl/matmul/matmul_macro_v220_impl.h`）对 int8 返回
-  `S82S32`，而 `MmadImpl`（`basic_api/impl/kernel_operator_mm_base_impl.h`，`Tuple<int32_t,int8_t,int8_t,
-  int32_t>` 分支）和 fp16 走的是**同一个 `MmadCal`**：模式由**目的类型**（`int32_t`）选，元件不变。
-* "32B 行装多少个只能实测"——不用猜。`GetHwK0()` 同一文件里写死了：fp16+fp32 累加 16、fp32 8、**int8 32**、
-  int4b 64。所以 int8 的 L0 fractal 是 16×32（512B），一次 mad 走 K=32，这条直觉原本就是对的。
-
-真正缺的是 **L1→L0 的取数**。头文件里 int8 从来不用 `LoadData(ifTranspose=1)`，而是
-`LoadDataWithTranspose`：`repeatTimes=CeilDiv(n, GetHwK0())`、`srcStride=CeilDiv(k, GetHwK0())`、`dstGap=1`、
-`dstFracGap=0`、`addrMode=inc`。卡上实测（`i8_nd` / `i8_wt` / `i8_awt`）：
+配方三句话，全部有卡上证据：
 
 ```
-i8_nd   B 侧用 plain LoadData    → ccec 直接编不过（与"官方从不这么写"一致）
-i8_wt   A 直拷, B 走 transpose   → 编过；diag 的 1 落在 [i, 2i]，rand 不对
-i8_awt  A 走 transpose, B 直拷   → 编过；diag 的 1 落在 [2i, i]，rand 不对
+A 按侧轴主序（[m][k]），B 按 n 主序（[n][k] = b.T），两侧都用 plain LoadData
+k0 = 32（GetHwK0()），一次 mad 走 k=32，累加器是 int32
+模式 S82S32 由目的类型（int32_t）选，元件与 fp16 共用 MmadCal，没有第二种指令
 ```
 
-`[i,2i]` 不是错的乘积，是**对的结果被隔一个槽读出来**：mad 那层已经对了，错在 fixpipe 把 int32 累加器当
-16 位读。`i8_out` 扫 `dstStride=1..4`，落位一动不动（全是 2i），所以调 stride 没用；`i8_fix` 再试"低半字在
-2k、高半字在 2k+1 再拼回去"——diag 128/256、rand 5/256（拼回去 0/256），**半字拆分这个解释也否掉了**。
-
-留下的教训要写在探针上：`diag` 用 A=I、B=I，**对 k 方向的重排完全不敏感**（任何一致的 k 置换都过），它只
-能测 m/n 落位与输出映射。判断 k 打包必须用 `rand`，否则会像上一轮那样把"输出错"误判成"mad 错"。
+卡上：
 
 ```
-i8_dump / i8_dump_a   16×32 宽拷贝，看 L0C 真实内容（even slots → fixpipe 是 16 位读）
-i8_out               dstStride 1..4 扫描：钉死"调 stride 无用"
-i8_fix               半字重组：否掉
+i8_nd       16x16x32 diag + rand 逐位精确
+mm_i8_gen   生成器直出 16x16x32       逐位精确
+mm_i8_k64   生成器直出 32x32x64 (kf=2) 逐位精确
+emit_int8   生成器 + emit 路径 int8->int32 逐位精确
 ```
 
-下一个口子只有 k 方向打包一处：`rand` 对不上而 `diag` 对得上，说明 A/B 在 k 轴上的 32 个槽不是"16+16 顺
-排"。头文件给了 `dstFracGap = l0aRepeat - 1` 与 `l0aDstAddrStride = CeilDiv(usedK,32)*32*32`（A 侧）——这两
-个我们还没试过非零值。
+**上一版两个结论都要撤回**，它们错在同一处——把 transpose load 的症状算在 fractal 和 fixpipe 头上：
 
-### int8 的旧记录（保留）
+* "int8 是另一种取数方式"：错。指令一样，`GetMode()` 返回 `S82S32`，`MmadImpl` 的
+  `Tuple<int32_t,int8_t,int8_t,int32_t>` 分支调的就是 `MmadCal`（`kernel_operator_mm_base_impl.h`）。
+* "fixpipe 把 int32 当 16 位读、需要半字重组"：错。`CO12DstBlk()` 对 int32 就是对的；`i8_dump` 里那些
+  "even slots"、`i8_fix` 里失败的重组，都是上游取数错造成的假象。
+* 真正的元凶：**int8 的 `LoadDataWithTranspose` 把非 k 轴按 2 展开**。A 侧用它，行变成 2i；B 侧用它，
+  列变成 2i（`i8_wt` 的 diag 1 落在 `[i,2i]`，`i8_awt` 落在 `[2i,i]`）。`dstStride` 扫 1..4 一动不动，
+  因为它根本不是输出问题。
 
-`emit_int8`（int8 入 → int32 累加 → int32 出）在卡上 252/256 错，且 8 种 nd/nz 组合**没有一种能解释**
-实测输出。当时归因为"fractal 行是 32 个 int8"——形状是对的（`GetHwK0()=32` 已证），但取数方式不是直拷。
-在那之前生成器对 int8 直接 `NotImplementedError`，探针表里显示 `SKIP` 并带上这句理由。
+形状对照（`GetHwK0()`，同一文件里写死了，不用猜）：
+
+| dtype | K0 | L0 fractal | 累积器 |
+|---|---|---|---|
+| fp16 / bf16 | 16 | 16x16 = 512B | fp32 |
+| int8 | **32** | 16x32 = 512B | **int32** |
+| fp32 | 8 | 16x8 | fp32 |
+
+三个排查教训，都写进 rung 里了：
+
+1. **`diag`（A=I、B=I）对 k 方向的重排完全不敏感**——任何一致的 k 置换都过。它只能测 m/n 落位与输出映射。
+   判断 k 打包必须用 `rand`。
+2. `i8_nd` 第一次"编不过"不是硬件拒绝，是我自己 codegen 出两个同名 `ld`（`redefinition of 'ld'`）。
+   差点被读成"plain LoadData 不支持 int8"。
+3. 远端样例（`gitee.com/ascend/samples/operator/ascendc`）与本问题相关的三个 README 都是"待补充"空壳；
+   唯一权威来源是安装的 AscendC 头文件。
+
+int8 的 rung 阶梯（全部保留，作为否定证据）：
+
+```
+i8_nd / i8_wt / i8_awt   三种取数组合：nd/nd 通过，带 transpose 的两个都出 2i
+i8_dump / i8_dump_a      16x32 宽拷贝，看 L0C 真实内容
+i8_out                   dstStride 1..4 扫描：钉死"调 stride 无用"
+i8_fix                   半字重组：否掉（这条结论本身也是错的，留着当教训）
+mm_i8                    最早那四种盲读，XFAIL，注释指向 i8_nd
+mm_i8_gen / mm_i8_k64    生成器直出，kf=1 与 kf=2
+emit_int8                生成器 + emit 路径
+```
 
 ### 一个 fp16 matmul 到渲染器手里长什么样（实测，离线）
 
@@ -901,7 +916,7 @@ graph_fuse  OK   32x32x32 fused 2 launches, 32x32x32 ok, 64x64x64 fused 2 launch
 ## 现在的全表（`dav-m300`，最后一次回归）
 
 ```
-73 cube rungs, 66 ok, 7 open (int8 ladder + 2 documented XFAIL)
+rungs are listed by count in the table at the end of this file; int8 is green
 vector: 13 cases, 10 ok, 3 skipped, 0 failed
 vecmm  : 0 of 18 variants wrong
 model16: output OK max_abs_err=0.0004（A_CUBE_MM=1 A_CUBE_GRAPH=1）
