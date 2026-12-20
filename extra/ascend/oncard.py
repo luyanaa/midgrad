@@ -2074,26 +2074,39 @@ def mmbench() -> int:
     return ms, (len(dev.launches) - before) / n
 
   print(f"MMBENCH dav-m300: fp32 vector vs fp16 cube, ms per matmul (20 steps after 3 warm)")
-  print(f"{'tile':>14s} {'GFLOP':>7s} {'vector':>9s} {'cube eager':>11s} {'cube graph':>11s} {'+relu':>8s} {'launches':>9s}")
+  print(f"{'tile':>14s} {'GFLOP':>7s} {'vector':>9s} {'cube eager':>11s} {'cube graph':>11s} {'+relu':>8s} {'jit':>7s} {'launches':>9s}")
   for (m, n, k) in ((64, 64, 64), (96, 96, 96), (128, 128, 128)):
     rng = np.random.default_rng(0)
-    a32, b32 = rng.random((m, k), np.float32), rng.random((k, n), np.float32)
-    ta32, tb32 = Tensor(a32, device="ASCEND"), Tensor(b32, device="ASCEND")
-    a16, b16 = a32.astype(np.float16), b32.astype(np.float16)
+    a16 = rng.random((m, k), np.float32).astype(np.float16)
+    b16 = rng.random((k, n), np.float32).astype(np.float16)
     ta16, tb16 = Tensor(a16, device="ASCEND"), Tensor(b16, device="ASCEND")
+    # the fp32 baseline is fed the *same values* the cube sees, widened back to fp32. Handing it the original
+    # fp32 matrices instead would make the error below mostly the rounding of the inputs (measured 2.4e-2 at
+    # 128^3), which says nothing about the two accumulation paths
+    a32, b32 = a16.astype(np.float32), b16.astype(np.float32)
+    ta32, tb32 = Tensor(a32, device="ASCEND"), Tensor(b32, device="ASCEND")
     gflop = 2 * m * n * k / 1e9
     tv, _ = timeit(lambda: (ta32 @ tb32).realize())
     te, _ = timeit(lambda: cube_mm(ta16, tb16).realize())
     tg, nl = timeit(lambda: cube_matmul(ta16, tb16).realize())
     tf, nlf = timeit(lambda: (cube_matmul(ta16, tb16) + 1.0).relu().realize())
-    print(f"{m}x{n}x{k:>4d} {1e3 * gflop / tg:>7.1f} {tv:>9.2f} {te:>11.2f} {tg:>11.2f} {tf:>8.2f} "
+    # and the same step captured: the ~3.5ms that the graph column spends is host work the scheduler redoes
+    # every call, and TinyJit is the thing that stops redoing it
+    from tinygrad import TinyJit
+    jf = TinyJit(lambda x, y: (cube_matmul(x, y) + 1.0).relu())
+    jts = []
+    for _ in range(4):
+      t0 = _t.perf_counter(); jout = jf(ta16, tb16); dev.synchronize(); jts.append((_t.perf_counter() - t0) * 1e3)
+    tjit = sorted(jts[1:])[0]
+    print(f"{m}x{n}x{k:>4d} {1e3 * gflop / tg:>7.1f} {tv:>9.2f} {te:>11.2f} {tg:>11.2f} {tf:>8.2f} {tjit:>7.2f} "
           f"{nl:>4.1f}/{nlf:.1f}")
     # the numbers have to agree before the timings mean anything: fp16 in, fp32 accumulate, both sides
     want = a16.astype(np.float32) @ b16.astype(np.float32)
     got, ref = cube_matmul(ta16, tb16).numpy(), (ta32 @ tb32).numpy()
     err = float(np.abs(got - want).max() / (np.abs(want).max() + 1e-9))
     errv = float(np.abs(ref - want).max() / (np.abs(want).max() + 1e-9))
-    print(f"{'':>14s} rel err: cube {err:.2e}, vector(fp32 in) {errv:.2e}")
+    errj = float(np.abs(jout.numpy() - np.maximum(want + 1.0, 0.0)).max() / (np.abs(want).max() + 1e-9))
+    print(f"{'':>14s} rel err: cube {err:.2e}, vector(same inputs) {errv:.2e}, jit {errj:.2e}")
   print("MMBENCH dav-m300|OK|launches column is per step: cube graph / cube graph + relu")
   return 0
 
