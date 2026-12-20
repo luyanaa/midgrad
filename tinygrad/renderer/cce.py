@@ -278,7 +278,8 @@ class CCERenderer(CStyleLanguage):
     k_max = min(k_max, knob) if knob > 1 else k_max
     return max([d for d in range(1, k_max + 1) if nblk % d == 0] or [1])
 
-  def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str) -> tuple[list[str], list[str]]:
+  def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str, rebase:str="",
+                     blocks:int|None=None) -> tuple[list[str], list[str]]:
     """(guard, body) for the per-lane path, plus the serialization it needs.
 
     This path DMA's the *whole* buffer into UB and writes the *whole* buffer back (see the note where
@@ -305,19 +306,23 @@ class CCERenderer(CStyleLanguage):
         try: ext.append(int(u.src[0].vmax))
         except (TypeError, ValueError): ext = []; break
     ext = ext if len(ext) > 1 else [nblk]
+    # `rebase` is the first block of the pass this body runs in (see the chunked prologue): the UB
+    # indices it computes have to start at 0 in every pass, or the second pass reads the first one's slot
+    gbs = f"(gb-{rebase})" if rebase else "gb"
     exprs = []
     for k in range(len(ext)):
       stride = 1
       for e in ext[k + 1:]: stride *= e
-      exprs.append("gb" if len(ext) == 1 else f"((gb/{stride})%{ext[k]})")
+      exprs.append(gbs if len(ext) == 1 else f"(({gbs}/{stride})%{ext[k]})")
     inner, seen = [], 0
     for line in kernel:
       while blkidx in line:
         line = line.replace(blkidx, exprs[seen] if seen < len(exprs) else "gb", 1)
         seen += 1
       inner.append(line)
+    first, count = rebase or "0", blocks or nblk
     return [f"  if ({blkidx} != 0) return;  // one DMA covers the whole buffer: a 2nd block would race"], \
-           [f"  for (int gb = 0; gb < {nblk}; ++gb) {{",
+           [f"  for (int gb = {first}; gb < ({first})+{count}; ++gb) {{",
             f"    for (int lid = 0; lid < {lanes}; ++lid) {{",
             *("      " + x for x in inner), "    }", "  }"]
 
@@ -383,12 +388,29 @@ class CCERenderer(CStyleLanguage):
     coal = self._coalesce(self._grid_count(uops), plan) if micro else 1
     chunk, nchunks, banks = (coal * plan.per_block, 1, 1) if micro else \
                             (self._tiling(plan, len(glob)) if tile else (0, 1, 1))
+    # The per-lane path below walks *every* tinygrad block in one pass and DMA's the whole buffer, so UB
+    # has to hold all of it. A batch-sized elementwise map does not fit -- 49152 fp32 in and out is 393216B
+    # on a part with 253952B -- so the walk is split: each pass rebases the block loop onto its own slice
+    # and DMA's `pass_elems` at the matching GM offset. Only a map whose buffers are all one size can be
+    # split, because a broadcast buffer has to stay whole in UB.
+    lane_bufs = [u for _,(_u,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
+    pass_elems, pass_blocks, npass = 0, 0, 1
+    if not tile and len({u.max_numel() for u in lane_bufs}) == 1 \
+       and (ub_room := self.arch_info.ub_size) is not None and (nlane:=self._grid_count(uops)) and nlane > 1:
+      numel = lane_bufs[0].max_numel()
+      per_blk, nbytes = numel // nlane, sum(u.dtype.itemsize for u in lane_bufs)
+      if per_blk and numel % nlane == 0 and nbytes and ub_room // nbytes < numel:
+        k = (ub_room // nbytes) // per_blk           # blocks whose slice fits, in and out together
+        while k >= 1 and nlane % k: k -= 1           # every pass covers the same count
+        if 1 <= k < nlane and (k * per_blk * lane_bufs[0].dtype.itemsize) % blk == 0:
+          pass_elems, pass_blocks, npass = k * per_blk, k, nlane // k
     ub_off, ub, ubname_i = 0, 0, []
     for i,(name,(u,mutable)) in enumerate(bufs):
       if u.addrspace == AddrSpace.ALU:  # a scalar kernel argument, passed by value
         params.append(f"{self._render_dtype(u.dtype, 1, AddrSpace.ALU, override_ptr=False)} {name}")
         continue
-      keep = plan.dtype.itemsize * chunk * banks if tile else u.max_numel() * u.dtype.itemsize
+      keep = plan.dtype.itemsize * chunk * banks if tile else \
+             (pass_elems if pass_elems else u.max_numel()) * u.dtype.itemsize
       ulen = round_up(max(keep, blk), blk)
       params.append(f"{self._render_dtype(u.dtype, 1, u.addrspace, override_ptr=True)} g{i}")
       ubname = f"ub{u.arg.slot}" if tile else name
@@ -418,15 +440,27 @@ class CCERenderer(CStyleLanguage):
     pipe = "PIPE_V" if tile else "PIPE_S"
     sync_in = [f"set_flag(PIPE_MTE2, {pipe}, EVENT_ID0);", f"wait_flag(PIPE_MTE2, {pipe}, EVENT_ID0);"] if sync else []
     sync_out = [f"set_flag({pipe}, PIPE_MTE3, EVENT_ID0);", f"wait_flag({pipe}, PIPE_MTE3, EVENT_ID0);"] if sync else []
-    if not tile:  # the per-lane body still moves the whole buffer in one DMA: tiling is the vector path's job
-      prologue = [dma_copy("gm_to_ubuf", ubname_i[i], f"g{i}", u.max_numel() * u.dtype.itemsize, blk)
+    if not tile:  # the per-lane body moves a whole buffer per DMA: tiling is what the vector path owns
+      # a chunked pass moves `pass_elems` at GM offset c*pass_elems; without one, the whole buffer at 0
+      gm = (f"(g{{i}}+c*{pass_elems})" if pass_elems else "g{i}")
+      prologue = [dma_copy("gm_to_ubuf", ubname_i[i], gm.format(i=i), (pass_elems or u.max_numel()) * u.dtype.itemsize, blk)
                   for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
-      epilogue = [dma_copy("ubuf_to_gm", f"g{i}", ubname_i[i], u.max_numel() * u.dtype.itemsize, blk)
+      epilogue = [dma_copy("ubuf_to_gm", gm.format(i=i), ubname_i[i], (pass_elems or u.max_numel()) * u.dtype.itemsize, blk)
                   for i,(_,(u,m)) in enumerate(bufs) if m and u.addrspace != AddrSpace.ALU]
-      guard, body = self._per_lane_body(kernel, uops, "(int)get_block_idx()")
-      text = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
-              *guard, *("  " + x for x in prologue), *("  " + x for x in sync_in), "", *body, "",
-              *("  " + x for x in sync_out), *("  " + x for x in epilogue), "}"]
+      guard, body = self._per_lane_body(kernel, uops, "(int)get_block_idx()",
+                                        rebase=f"c*{pass_blocks}" if npass > 1 else "", blocks=pass_blocks or None)
+      head = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{"]
+      if npass == 1:
+        text = [*head, *guard, *("  " + x for x in prologue), *("  " + x for x in sync_in), "", *body, "",
+                *("  " + x for x in sync_out), *("  " + x for x in epilogue), "}"]
+        return "\n".join((prefix or []) + [CCE_MATH] + text)
+      # between passes the MTE3 of the store and the MTE2 of the next load share UB: order them, or the
+      # next pass's load can land while this pass's store is still reading (same reasoning as the tile path)
+      loop_sync = ["  set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);", "  wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);"] \
+                  if sync else []
+      text = [*head, *guard, f"  for (int c = 0; c < {npass}; ++c) {{",
+              *("  " + x for x in prologue), *("  " + x for x in sync_in), "", *("  " + x for x in body), "",
+              *("  " + x for x in sync_out), *("  " + x for x in epilogue), *loop_sync, "  }", "}"]
       return "\n".join((prefix or []) + [CCE_MATH] + text)
 
     hd = "c*" + str(chunk) if nchunks > 1 else ""
