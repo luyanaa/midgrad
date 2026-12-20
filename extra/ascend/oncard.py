@@ -1173,8 +1173,10 @@ CUBE_RUNGS = {
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
   # int8 through the generated emit path: k=32 because k0 is 32 for int8, and the reference is exact (integers)
-  "emit_int8": (None,           dict(mn=(16, 16, 32), gen=dict(dtype_in="int8", dtype_out="int32", k=32),
-                                     fracout=True, tol=0.0)),
+  # `layout="rowmajor"`: the generic rung hands over row-major operands, and the generator's default is the
+  # host-packed fractal figure. One 16x16 fractal means the output order is the same either way
+  "emit_int8": (None,           dict(mn=(16, 16, 32), gen=dict(dtype_in="int8", dtype_out="int32", k=32,
+                                                                layout="rowmajor"), tol=0.0)),
   # the generator's k=32 form against numpy: k32e/k32f pinned the recipe by hand, this is the same one emitted
   "emit_k32":  (None,           dict(mat="k32b", gen=dict(k=32))),
   # k64 is exact in one mad, so the ceiling is not where the hand-written form stopped: keep walking out
