@@ -203,9 +203,8 @@ def _plan(uops:list[UOp]) -> VecPlan:
   gext = prod([int(x.src[0].vmax) for x in gspec]) if gspec else 1
   def at_lane_max() -> int:
     subs = {x: x.const_like(int(x.vmax)) for x in base.toposort() if x.op is Ops.SPECIAL and x.arg[0] != "g"}
-    import os
-    if os.getenv("A_DBG_BLOCK"):
-      print("DBG base", base.render(), "axes", [(x.arg, int(x.vmin), int(x.vmax), x.src[0].vmax) for x in base.toposort() if x.op is Ops.SPECIAL])
+    # no lane axis at all: nothing says how wide the block is, so this kernel keeps the per-lane body
+    if not subs: raise _Bail("index base does not depend on a lane axis")
     got = base.substitute(subs).simplify()
     if got.vmin != got.vmax: raise _Bail(f"index base is not affine in the lane axes: {got.render()}")
     return int(got.vmin) + 1
