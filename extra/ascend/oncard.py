@@ -1539,9 +1539,11 @@ def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool, dump: bool = False, stride:
          False: "  DataCopy(gc, l0c, CO12DstBlk());\n"}[dump]
   if stride: dst = (f"  DataCopy(gc, l0c, DataCopyCO12DstParams(16, 16, {stride}, 0, QuantMode_t::NoQuant, 0, false,"
                     f" false));\n")
-  ld_nd = '''  LoadData2dParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0; ld.repeatTimes = 1; ld.srcStride = 0;
-  ld.ifTranspose = false;
-  LoadData(l0{t}, l1{t}, ld);'''
+  # one declaration per side: sharing `ld` between A and B is a plain C redefinition, which is what the first
+  # run of `i8_nd` reported -- so "plain LoadData is rejected for int8" was never measured
+  ld_nd = '''  LoadData2dParams ld{t}; ld{t}.startIndex = 0; ld{t}.sid = 0; ld{t}.dstGap = 0; ld{t}.repeatTimes = 1;
+  ld{t}.srcStride = 0; ld{t}.ifTranspose = false;
+  LoadData(l0{t}, l1{t}, ld{t});'''
 
   def load(side: str, wt: bool) -> str:
     if not wt: return ld_nd.replace("{t}", side)
