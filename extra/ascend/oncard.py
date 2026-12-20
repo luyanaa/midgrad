@@ -1257,6 +1257,10 @@ CUBE_RUNGS = {
   "mm_hook":   (None,           dict(hook=True)),     # `a @ b` through the matmul hook, including a refusal
   # bf16 operands: same bytes per element as fp16, but the ease-out range a training run wants
   "mm_bf16":   (None,           dict(bf16=True)),
+  # and bf16 as the *output* of the fixpipe, which was generated but never measured
+  "bf16_out":  (None,           dict(bf16out=True)),
+  # int8 operands: the fractal is 16x32 here, not 16x16, so this one starts from a hand-written mad
+  "mm_i8":     (None,           dict(i8=True)),
   # the same matmul, but as a kernel in the graph (UOp.custom_kernel) instead of an eager launch
   "graph_mm":  (None,           dict(graph=True)),
   # and what that buys: matmul -> +1 -> relu in *one* realize, which the eager launch cannot do
@@ -1378,6 +1382,159 @@ def _hook_rung(name: str) -> int:
     bad += 0 if ok else 1
     out.append(f"{m}x{n}x{k} {np.dtype(dt).name}{'' if want_cube else ' (fallback)'} "
                f"{'ok' if ok else f'WRONG {mx:g}'}")
+  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out))
+  return 0 if not bad else 1
+
+
+def _raw_launch(dev, src: str, ins: "list[np.ndarray]", out_dtype, out_elems: int, scratch: int = 0,
+                block_dim: "np.ndarray|None" = None):
+  """Compile one AIC kernel, register it with the CUBE magic, launch one block, hand back the output.
+
+  The rungs that are not on the generated path (the int8 ladder, the bf16 output) all need the same six steps,
+  and getting the magic wrong sends AIC code to the vector core, which answers with a fault and an untouched
+  buffer -- so it is written once here.
+  """
+  import ctypes, re
+  import numpy as np
+  from tinygrad import BufferSpec
+  from tinygrad.renderer.cce import CCECompiler
+  from tinygrad.runtime import ops_ascend as ops
+  from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
+  lib = CCECompiler(dev.arch, ascendc=True).compile(src)
+  bufs = [dev.allocator._alloc(x.nbytes, BufferSpec()) for x in ins] + \
+         [dev.allocator._alloc(out_elems * out_dtype.itemsize, BufferSpec())]
+  if scratch: bufs.append(dev.allocator._alloc(scratch, BufferSpec()))
+  for buf, x in zip(bufs, ins): dev.allocator._copyin(int(buf.buf), memoryview(np.ascontiguousarray(x)))
+  sentinel = np.full(out_elems, CUBE_SENTINEL, out_dtype)
+  dev.allocator._copyin(int(bufs[len(ins)].buf), memoryview(sentinel))
+  hbuf = ctypes.create_string_buffer(lib, len(lib))
+  handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
+  sym = re.search(r"void (\w+)\(", src).group(1).encode()
+  info = ctypes.create_string_buffer(sym, len(sym) + 1)
+  bindata = ops.rtDevBinary_t(magic=RT_DEV_BINARY_MAGIC_ELF, version=0,
+                              data=ctypes.cast(hbuf, ctypes.c_void_p), length=len(lib))
+  ops.rt("rtDevBinaryRegister", ctypes.byref(bindata), ctypes.byref(handle))
+  ops.rt("rtFunctionRegister", handle, ctypes.cast(stubbuf, ctypes.c_void_p), sym,
+         ctypes.cast(info, ctypes.c_void_p), ctypes.c_uint32(0))
+  args = b"".join(int(x.buf).to_bytes(8, "little") for x in bufs)
+  cbuf = ctypes.create_string_buffer(args, len(args))
+  ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
+         ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
+  ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
+  out = np.full(out_elems, CUBE_SENTINEL, out_dtype)
+  dev.allocator._copyout(memoryview(out), int(bufs[len(ins)].buf))
+  for x in bufs: ops.rt("rtFree", ctypes.c_void_p(x.buf))
+  return out
+
+
+# The first int8 attempt, written by hand because the fractal is a different shape: a 32B row holds 32 int8,
+# not 16, so a fractal is 16x32 (512B) and K is 32 per mad instead of 16. A and B are handed over already in
+# that shape -- a row-major 16x32 tile *is* one int8 fractal -- so the DMA is a straight 512B copy and the only
+# question left is whether the mad agrees.
+CUBE_I8 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_i8(__gm__ int8_t* a, __gm__ int8_t* b, __gm__ int32_t* c) {
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 256 * 4);
+  LocalTensor<int8_t> l1a = bufA1.Get<int8_t>(), l1b = bufB1.Get<int8_t>();
+  LocalTensor<int8_t> l0a = bufA2.Get<int8_t>(), l0b = bufB2.Get<int8_t>();
+  LocalTensor<int32_t> l0c = bufC1.Get<int32_t>();
+  GlobalTensor<int8_t> ga, gb; GlobalTensor<int32_t> gc;
+  ga.SetGlobalBuffer((__gm__ int8_t*)a); gb.SetGlobalBuffer((__gm__ int8_t*)b);
+  gc.SetGlobalBuffer((__gm__ int32_t*)c);
+  DataCopy(l1a, ga, 512);
+  DataCopy(l1b, gb, 512);
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+  LoadData2DParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0; ld.repeatTimes = 1; ld.srcStride = 0;
+  ld.ifTranspose = false;
+  LoadData(l0a, l1a, ld);
+  ld.ifTranspose = true;
+  LoadData(l0b, l1b, ld);
+  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+  MmadParams mp(16, 16, 32, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  DataCopy(gc, l0c, CO12DstBlk());
+}
+'''
+
+
+def _i8_rung(name: str) -> int:
+  """int8 operands, one mad of K=32: does the cube's 16x32 int8 fractal behave as the header implies?
+
+  A 32B row is 32 int8, so an int8 fractal is 16x32 -- twice the k of an fp16 fractal -- and a row-major 16x32
+  tile *is* that fractal. This rung hands both operands over in exactly that shape (512B each, straight DMA),
+  runs one mad with k=32, and compares against an int32 numpy product. If it is exact, int8 works and the
+  generator can be taught the wider tile; if not, the reading is wrong and nothing above it should be built.
+  """
+  import numpy as np
+  from tinygrad import Device
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  i, j = np.indices((16, 32))
+  kk, ll = np.indices((32, 16))
+  a = ((i * 3 + j) % 5 - 2).astype(np.int8)          # small signed values: exact in int8 and in int32
+  b = ((kk + ll * 2) % 7 - 3).astype(np.int8)
+  want = a.astype(np.int32) @ b.astype(np.int32)
+  try:
+    out = _raw_launch(dev, CUBE_I8, [a, b], np.int32, 256)
+  except Exception as e:
+    print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:110]}")
+    return 1
+  got = out.reshape(16, 16)
+  ok = bool(np.array_equal(got, want))
+  if not ok:
+    cands = {"row-major": got, "transposed": got.T}
+    fits = [name_ for name_, c in cands.items() if np.array_equal(c, want)]
+    extra = f"; output fit: {', '.join(fits)}" if fits else "; no reading of the output equals the product"
+    print(f"CUBE {name}|WRONG|got[0,:3]={got[0, :3]}, want[0,:3]={want[0, :3]}{extra}")
+  else:
+    print(f"CUBE {name}|OK|16x16x32 int8 -> int32, bit-exact, one mad")
+  return 0 if ok else 1
+
+
+def _bf16_out_rung(name: str) -> int:
+  """bf16 out of the fixpipe (F322BF16): generated until now, measured here.
+
+  Same operands as the fp16 rung, but the output lands as bf16 in GM, so the check is "decode what the fixpipe
+  wrote and compare to the fp32 product rounded to bf16". The kernel is the generated one -- this rung only
+  supplies the buffers and the reference.
+  """
+  import numpy as np
+  from tinygrad import Device
+  from tinygrad.renderer.cce_cube import cube_mm_src
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+
+  def to_bf16(x):
+    u = x.astype(np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+  def from_bf16(bits): return (bits.astype(np.uint32) << 16).view(np.float32)
+
+  out, bad = [], 0
+  for (m, n, k) in ((16, 16, 16), (16, 32, 32)):
+    rng = np.random.default_rng(0)
+    a = rng.random((m, k)).astype(np.float16)
+    b = rng.random((k, n)).astype(np.float16)
+    sym = f"cce_cube_bf16out{m}_{n}_{k}"
+    src = cube_mm_src(sym, m, n, k, dtype_in="float16", dtype_out="bfloat16",
+                      layout="rowmajor", out_layout="rowmajor")
+    try:
+      got_bits = _raw_launch(dev, src, [a, b], np.uint16, m * n, scratch=m * n * 2)
+    except Exception as e:
+      out.append(f"{m}x{n}x{k} FAIL {type(e).__name__}: {str(e).splitlines()[0][:70]}"); bad += 1; continue
+    want_bits = to_bf16(a.astype(np.float32) @ b.astype(np.float32)).reshape(m, n)
+    same = int(np.count_nonzero(got_bits.reshape(m, n) == want_bits))
+    ok = same == m * n
+    bad += 0 if ok else 1
+    out.append(f"{m}x{n}x{k} {'ok' if ok else f'WRONG {same}/{m * n} equal'}")
   print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out))
   return 0 if not bad else 1
 
@@ -1514,6 +1671,8 @@ def cube_rung(name:str) -> int:
   if spec.get("hook"): return _hook_rung(name)
   if spec.get("graph"): return _graph_rung(name, fuse=spec["graph"] == "fuse")
   if spec.get("bf16"): return _bf16_rung(name)
+  if spec.get("bf16out"): return _bf16_out_rung(name)
+  if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
     return _tensor_rung(name, *(ten if isinstance(ten, tuple) else ()), xfail=spec.get("xfail"))
