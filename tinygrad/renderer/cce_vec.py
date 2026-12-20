@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from tinygrad.dtype import dtypes
+from tinygrad.helpers import prod
 from tinygrad.uop.ops import Ops, UOp
 
 # Whole-tile vector lowering for element-wise kernels.
@@ -193,8 +194,14 @@ def _plan(uops:list[UOp]) -> VecPlan:
     if got.vmin != got.vmax: raise _Bail(f"index base is not affine in the hardware indices: {got.render()}")
     return int(got.vmin)
   if at(0, 0) != 0: raise _Bail("index base does not start at the block origin")
-  per_block = at(1, 0)
-  if at(0, 1) != lanes or per_block % lanes: raise _Bail("index base is not gidx*E + lid*lanes")
+  # A one-block launch has no gidx term in the base at all, so `at(1, 0)` proves nothing about the block
+  # size -- it returns 0 and the plan then DMA'd zero bytes and masked only one group (measured on a
+  # dav-m300: `x*2` on 64 floats came back as 64 elements of garbage). One block covers the whole lane
+  # sweep, which is `at(0, lane_extent)`.
+  gext = prod([int(x.src[0].vmax) for x in gspec]) if gspec else 1
+  lmax = int(lspec[0].src[0].vmax) if lspec else 1
+  per_block = at(1, 0) if gext > 1 else at(0, lmax)
+  if per_block % lanes or per_block == 0: raise _Bail("index base is not gidx*E + lid*lanes")
 
   # one store per lane: all of them must land in the same buffer
   out_slot = _slot_of(store0.src[0].src[0])
