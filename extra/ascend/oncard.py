@@ -15,6 +15,12 @@ numpy reference and times it.
 
 Each case runs in its own process with its own timeout: a bad pipe sync hangs the core, and a hang
 must not eat the rest of the run. The parent prints one line per case, so the whole table is pasteable.
+
+What this is *for*: exploring. A shape or an instruction gets a rung here first, and once it is known good it is
+promoted into the suite -- `test/device/ascend/test_cube_src.py` for what the generator emits (no card needed)
+and `test/device/ascend/test_cube.py` for the numbers on the card. Both skip cleanly without an NPU, so the
+guard against a regression is those tests, not this table; a rung that a test already covers is history, kept
+because the negative results are worth reading.
 """
 from __future__ import annotations
 import os, subprocess, sys, time

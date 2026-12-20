@@ -626,6 +626,27 @@ numpy 没有 bfloat16，所以 rung 自己造比特：fp32 取高 16 位、就�
 
 **bf16 出也实测了**（`cube bf16_out`）：16×16×16 与 16×32×32 都与"fp32 乘积按就近舍偶压成 bf16"逐位相同。
 
+### 回归防线在 test/，不在 oncard.py（约定）
+
+`oncard.py` 的 rung 表是**探路**用的：新形状、新指令先在这里出一个 rung，读一行输出。一旦结论站住，就
+promote 进测试，之后由测试守：
+
+```
+test/device/ascend/test_cube_src.py   生成器吐出来的形状，不需要卡：K0 表、int8 不得用 transpose load、
+                                      512B 的 k 切片步长、dtype 对、各种拒绝
+test/device/ascend/test_cube.py       卡上的数字：fp16/bf16/int8 走 cube_mm，int32 与 bf16 累加器，
+                                      能暴露真 bug 的 shape，以及两个 gate（子进程，因为 getenv 会缓存）
+```
+
+两者在没有 NPU 的机器上都是 skip，所以 `python -m unittest discover -s test/device/ascend -t .` 到处可跑：
+
+```
+没有卡                                Ran 21 tests ... OK (skipped=9)
+卡上 A_ARCH=dav-m300                  Ran 21 tests ... OK        (~48s)
+```
+
+rung 已经等于测试覆盖的，就是历史记录（否定结论尤其值得留），不再当防线用。
+
 ### int8：打通了（实测，逐位精确）
 
 配方三句话，全部有卡上证据：
