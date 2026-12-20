@@ -31,10 +31,19 @@ WHY = "needs the ASCEND device"
 class TestVectorLimits(unittest.TestCase):
   def test_a_unary_map_chunks_past_the_ub_size(self):
     # 49152 fp32 is 192KB per buffer, 393216B in and out: more than the 253952B this part has
+    rng = np.random.default_rng(0)
     for n in (16384, 49152, 131072):
-      a = Tensor.rand(n, device="ASCEND").numpy() - 0.5
+      a = rng.random(n, dtype=np.float32) - 0.5
       got = Tensor(a, device="ASCEND").relu().numpy()
       self.assertTrue(np.allclose(got, np.maximum(a, 0), atol=0), f"{n} elements came back wrong")
+
+  def test_a_fill_of_unequal_buffers_still_needs_one_whole_pass(self):
+    # `Tensor.rand` on the device is a threefry kernel whose counter buffer is a different size from its
+    # output, so the chunked walk does not apply to it (see ARCHS.md): 131072 elements need one whole
+    # 524288B buffer and this part has 253952B. Pinned so the next fix shows up as a failing test.
+    with self.assertRaises(AssertionError) as cm:
+      Tensor.rand(131072, device="ASCEND").numpy()
+    self.assertIn("bytes of UB", str(cm.exception))
 
   def test_binary_elementwise_at_the_same_size_is_chunked(self):
     a = Tensor.rand(49152, device="ASCEND")
