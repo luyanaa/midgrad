@@ -759,10 +759,18 @@ trunc/round 以及 softmax/log_softmax 一起通了。
 16384 OK   49152 OK   131072 OK        # relu，与 numpy 逐位比
 ```
 
-**还活着的一条**：`Tensor.rand(131072)` 这种 **buffer 尺寸不相等**的 kernel（threefry 的 counter 和输出不是一个
-大小）不能按上面的办法切，仍然要一个整 buffer 的 UB。它现在有自己的测试钉着
-（`test_limits.py::test_a_fill_of_unequal_buffers_still_needs_one_whole_pass`），解锁它要给"广播型 buffer"
-也做一遍同样的 walk。
+**还活着的一条，而且原因不是"buffer 尺寸不相等"**：`Tensor.rand(131072)` 和三个 conv/BN 的 kernel 仍然要一个
+整 buffer 的 UB。把每个 buffer 的索引表达式按 g/l 逐个求值（`A_MOCK` + 一个 spy，见下面那张表）才看清：
+**这些 kernel 在同一个 block 里用多个基址访问同一个 buffer**，所以 UB 索引是*绝对*的，任何 chunk 都压不下去：
+
+| kernel | buffer | 一个 block 里的基址 | 每 g 的增量 |
+|---|---|---|---|
+| `E_2048_32_2`（threefry fill） | 输出 131072 | 0 和 **65536** | 32 和 **65568** |
+| `r_12_3_8_2_8_4_32_6_6`（mnist conv） | in/out 18432 | 0 / 576 / 1152 / 1728 | 56（`gidx1` 不动） |
+
+真正的修法是**按访问重映射 UB 索引**（给每个基址分配一段 UB 并把渲染出的索引减掉基址），那是改地址生成，不是改
+chunk 大小。它现在有自己的测试钉着
+（`test_limits.py::test_a_kernel_that_addresses_one_buffer_at_two_bases_needs_the_whole_buffer`）。
 
 ### 审计脚本自己错了 5 个（不是后端）
 

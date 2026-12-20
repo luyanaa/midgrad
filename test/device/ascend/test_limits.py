@@ -37,10 +37,12 @@ class TestVectorLimits(unittest.TestCase):
       got = Tensor(a, device="ASCEND").relu().numpy()
       self.assertTrue(np.allclose(got, np.maximum(a, 0), atol=0), f"{n} elements came back wrong")
 
-  def test_a_fill_of_unequal_buffers_still_needs_one_whole_pass(self):
-    # `Tensor.rand` on the device is a threefry kernel whose counter buffer is a different size from its
-    # output, so the chunked walk does not apply to it (see ARCHS.md): 131072 elements need one whole
-    # 524288B buffer and this part has 253952B. Pinned so the next fix shows up as a failing test.
+  def test_a_kernel_that_addresses_one_buffer_at_two_bases_needs_the_whole_buffer(self):
+    # `Tensor.rand(131072)` fills two halves of one buffer in the same block: the body stores at
+    # `gb*32 + lid` and at `65536 + gb*32 + lid`, so its UB indices are absolute and a per-block slice
+    # cannot hold them (measured: slot 0 has two g-strides, 32 and 65568). No chunk size fixes an
+    # absolute index, so this needs the whole 524288B and this part has 253952B. Pinned so the real fix --
+    # remapping UB indices per access -- shows up as a failing test.
     with self.assertRaises(AssertionError) as cm:
       Tensor.rand(131072, device="ASCEND").numpy()
     self.assertIn("bytes of UB", str(cm.exception))
