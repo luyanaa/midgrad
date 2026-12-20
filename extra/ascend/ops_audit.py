@@ -24,7 +24,7 @@ def _pos(n=64, seed=1): return np.random.default_rng(seed).random(n, dtype=np.fl
 # name -> (callable returning a Tensor, callable returning the numpy reference)
 def cases() -> dict[str, tuple]:
   a, b = _f32(), _f32()
-  p, q = _pos(), _pos(2)
+  p, q = _pos(), _pos(64, 2)
   i = np.random.default_rng(3).integers(-50, 50, 64).astype(np.int32)
   mask = (a > 0)
   A, B = _f32(256), _f32(256)
@@ -68,7 +68,7 @@ def cases() -> dict[str, tuple]:
     "cast_bool": (lambda: Tensor(a).cast("bool").cast("float32"), lambda: (a != 0).astype(np.float32)),
     # comparisons, where
     "cmplt":    (lambda: (Tensor(a) < Tensor(b)).cast("float32"), lambda: (a < b).astype(np.float32)),
-    "where":    (lambda: Tensor(a).where(Tensor(b), Tensor(-b)), lambda: np.where(a != 0, b, -b)),
+    "where":    (lambda: Tensor(mask).where(Tensor(b), Tensor(a)), lambda: np.where(mask, b, a)),
     "where_c":  (lambda: (Tensor(a) > 0).where(Tensor(a), Tensor(0.0)), lambda: np.where(a > 0, a, 0)),
     # integer
     "idiv":     (lambda: Tensor(i) // 7, lambda: np.floor_divide(i, 7)),
@@ -84,14 +84,17 @@ def cases() -> dict[str, tuple]:
     "permute3": (lambda: Tensor(A.reshape(4, 8, 8)).permute(2, 0, 1).contiguous(), lambda: A.reshape(4, 8, 8).transpose(2, 0, 1)),
     "cat":      (lambda: Tensor(a).cat(Tensor(b)), lambda: np.concatenate([a, b])),
     "pad":      (lambda: Tensor(a).pad((2, 2)), lambda: np.pad(a, (2, 2))),
-    "shrink":   (lambda: Tensor(a).shrink(((4, 60),), 0.2), lambda: np.clip(a[4:60], 0.2, np.inf)),
+    "shrink":   (lambda: Tensor(a).shrink(((4, 60),)), lambda: a[4:60]),
     # fused / higher level
     "softmax":  (lambda: Tensor(A.reshape(8, 32)).softmax(-1), lambda: np.exp(A.reshape(8, 32) - A.reshape(8, 32).max(-1, keepdims=True)) / np.exp(A.reshape(8, 32) - A.reshape(8, 32).max(-1, keepdims=True)).sum(-1, keepdims=True)),
     "logsoftmax": (lambda: Tensor(A.reshape(8, 32)).log_softmax(-1), lambda: A.reshape(8, 32) - A.reshape(8, 32).max(-1, keepdims=True) - np.log(np.exp(A.reshape(8, 32) - A.reshape(8, 32).max(-1, keepdims=True)).sum(-1, keepdims=True))),
     "layernorm": (lambda: Tensor(A.reshape(8, 32)).layernorm(-1), lambda: (A.reshape(8, 32) - A.reshape(8, 32).mean(-1, keepdims=True)) / np.sqrt(A.reshape(8, 32).var(-1, keepdims=True) + 1e-5)),
-    "matmul":   (lambda: Tensor(np.tile(A, (8, 1))).reshape(8, 8, 32) @ Tensor(np.tile(B, (32, 1)).reshape(32, 32)), None),
+    "matmul":   (lambda: Tensor(A.reshape(8, 32)) @ Tensor(_f32(256, 5).reshape(32, 8)),
+                 lambda: A.reshape(8, 32) @ _f32(256, 5).reshape(32, 8)),
     "one_hot":  (lambda: Tensor(i % 7).one_hot(7).cast("float32"), lambda: np.eye(7, dtype=np.float32)[i % 7]),
-    "gather":   (lambda: Tensor(A).reshape(16, 16).gather(Tensor(np.array([[0, 1], [2, 3]])), 0), lambda: A.reshape(16, 16)[np.array([[0, 1], [2, 3]])]),
+    # torch.gather semantics: out[i][j] = src[index[i][j]][j], which plain fancy indexing is not
+    "gather":   (lambda: Tensor(A).reshape(16, 16).gather(0, Tensor(np.array([[0, 1], [2, 3]]))),
+                 lambda: A.reshape(16, 16)[np.array([[0, 1], [2, 3]]), np.arange(2)[None, :]]),
   }
 
 def kind(e: Exception) -> str:
