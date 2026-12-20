@@ -626,6 +626,46 @@ numpy 没有 bfloat16，所以 rung 自己造比特：fp32 取高 16 位、就�
 
 **bf16 出也实测了**（`cube bf16_out`）：16×16×16 与 16×32×32 都与"fp32 乘积按就近舍偶压成 bf16"逐位相同。
 
+### examples/ 兼容性：三个阻塞点，一个例子都跑不起来（实测）
+
+用 `python extra/ascend/compat.py` 把 `examples/` 里三个模型原样建起来，跑一次 forward + backward（参数用
+numpy 播种，所以任何 backend 上权重都一样）：
+
+```
+transformer.py      extra.models.transformer.Transformer(10,6,2,128,4,32)   bs=64 → UB 459264B
+                                                              bs=8/16 → ccec: undeclared 'exp2'
+                                                              bs=1/2/4 → cannot limit dim (4,3,3)
+beautiful_mnist.py  Model()（conv+bn+池化）                    bs=64/8/2 → UB 4922624/618240/352896B
+                                                              bs=1 → cannot limit dim (16,3,2)
+beautiful_cifar.py  SpeedyConvNet（conv+bn+quick_gelu+pool）    bs=64/8/2/1 → UB 6691392B / exp2
+```
+
+三个阻塞点都不是模型的问题，各是后端的一处缺口，且都有两行以内的最小复现（`compat.py --limits`）：
+
+| 阻塞点 | 最小复现 | 数字 |
+|---|---|---|
+| 一元逐元素不切块 | `Tensor.rand(49152).relu()` | 需要 393216B UB，只有 253952B |
+| 同尺寸的二元逐元素**会**切块 | `Tensor.rand(49152) + Tensor.rand(49152)` | OK |
+| 整个张量 reduce 也行 | `Tensor.rand(49152).sum()` | OK |
+| `exp` 根本编不过 | `Tensor.rand(4096).exp()` | `ccec: use of undeclared identifier 'exp2'` |
+| 3 维 local shape | `Tensor.rand(4,3,3).permute(0,2,1).contiguous()` | `cannot limit dim dims=(4,3,3), max_sizes=(32,1,1)` |
+| 大矩阵乘 | `Tensor.rand(384,128) @ Tensor.rand(128,32)` | 需要 262144B UB（K 方向必须整块常驻） |
+
+所以"能不能跑模型"的真正边界不是 tensor 有多大，而是**这个 kernel 的形状 emitter 能不能切开**。
+
+三处修改的位置：
+
+1. **一元逐元素切块**：`cce.py` 的 `_vec_plan` 对二元 op 已经按 chunk 切，一元（`relu`/`max(x,0)`）没有。同一条路
+   补上即可 —— 这一处解锁三个模型里大部分的激活。
+2. **`exp2` → `vexp`**：卡上头文件写死了 `vexp`（fp32/fp16）与 `vln`
+   （`basic_api/impl/dav_m300/kernel_operator_vec_unary_impl.h:279-289`），CCE 没有 `exp2`。渲染器把
+   `Ops.EXP2` 发成 `vexp(x * ln2)`（或先看 `vexp` 的 mask/repeat 签名）即可，softmax/log_softmax 通。
+3. **3 维 local shape**：`_vec_plan` 的 limiter 只接受两个非 reduce 维（`dims=(4,3,3)` 报错）；`max_sizes=(32,1,1)`
+   说明它想保留最内维、其余压平，但对 3 维不做这个折叠。
+
+**一条都没有被修**——这一轮只做到"确定边界"，`test/device/ascend/test_limits.py` 把 5 条边界钉住了（一旦
+某条被修，测试会失败提醒删掉它和这一段）。
+
 ### 回归防线在 test/，不在 oncard.py（约定）
 
 `oncard.py` 的 rung 表是**探路**用的：新形状、新指令先在这里出一个 rung，读一行输出。一旦结论站住，就
