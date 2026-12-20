@@ -106,7 +106,13 @@ def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
   return c.reshape(mi, ni, FRACTAL, FRACTAL).permute(0, 2, 1, 3).contiguous().reshape(m, n)
 
 
-def cube_mm(a: Tensor, b: Tensor) -> Tensor:
+# tensor dtypes the cube can multiply. bf16 travels as uint16 bits: numpy has no bfloat16, so the rung builds
+# the bit patterns itself and hands the buffer over as-is
+IN_OF = {dtypes.float16: "float16", dtypes.bfloat16: "bfloat16"}
+BITS_OF = {dtypes.uint16: "bfloat16"}     # a uint16 buffer read as bf16, for the rung that has no bf16 numpy
+
+
+def cube_mm(a: Tensor, b: Tensor, dtype_in: str | None = None) -> Tensor:
   """c[m,n] fp32 = a[m,k] fp16 @ b[k,n] fp16, computed on the cube in one launch.
 
   m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). Everything stays row-major
@@ -117,6 +123,9 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   """
   if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
     raise NotImplementedError(f"cube_mm takes a[m,k] and b[k,n], got {a.shape} and {b.shape}")
+  dtype_in = dtype_in or IN_OF.get(a.dtype)
+  if dtype_in not in ("float16", "bfloat16"):
+    raise NotImplementedError(f"cube_mm multiplies fp16 or bf16, not {a.dtype}")
   m, k = a.shape
   n = b.shape[1]
   if m % FRACTAL or n % FRACTAL or k % FRACTAL or k > 1024:
@@ -127,8 +136,11 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   t = time.perf_counter()
   # casting or copying a tensor that is already fp16 and contiguous still goes through tinygrad's graph, so ask
   # before doing it: the ops are no-ops in theory, and the timing says whether they are in practice
-  a16 = a if a.dtype == dtypes.float16 else a.cast(dtypes.float16)
-  b16 = b if b.dtype == dtypes.float16 else b.cast(dtypes.float16)
+  # no cast when the operands are already the type the kernel multiplies; a bf16 buffer arrives as uint16 bits
+  # and casting it would change the numbers, so it is passed through untouched
+  same_in = a.dtype in IN_OF or (dtype_in == "bfloat16" and a.dtype in BITS_OF)
+  a16 = a if same_in else a.cast(dtypes.float16)
+  b16 = b if same_in else b.cast(dtypes.float16)
   t = _stamp(t, "cast", acc)
   a_buf, b_buf = _buffer(a16), _buffer(b16)
   t = _stamp(t, "realize in", acc)
@@ -146,8 +158,10 @@ def cube_mm(a: Tensor, b: Tensor) -> Tensor:
   t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   # the `__s<bytes>` suffix is how a kernel asks the runtime for its scratch pointer; see AscendProgram
-  sym = f"cce_cube_mm{m}_{n}_{k}__s{m * n * dtypes.float32.itemsize}"
-  _, _, stubbuf, _, _, nparam = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, layout="rowmajor",
+  sym = f"cce_cube_mm{m}_{n}_{k}" + ("" if dtype_in == "float16" else "_bf16") + \
+        f"__s{m * n * dtypes.float32.itemsize}"
+  _, _, stubbuf, _, _, nparam = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, dtype_in=dtype_in,
+                                                                dtype_out="float32", layout="rowmajor",
                                                                 out_layout="rowmajor"))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field

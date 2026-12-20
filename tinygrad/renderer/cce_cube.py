@@ -51,8 +51,11 @@ using namespace AscendC;
 # card ran it and got 252/256 elements wrong with no nd/nz reading fitting, which is what a different fractal
 # shape looks like -- a 32B row is 32 int8 and only 16 fp16. The headers special-case int4b_t in LoadData and
 # nothing else, so the int8 fragment has to be measured before it can be generated (see ARCHS.md).
-ACC_OF = {"float16": ("float", 4, "float")}
-IN_ITEMSIZE = {"float16": 2}
+# bf16 is in here next to fp16 because the header types allow it and the mmad reads its operand type from the
+# LocalTensor, not from a parameter -- but it is only "generated" until `oncard.py cube mm_bf16` passes on the
+# card, which is the same rule int8 is held to. Same itemsize, same L0 footprint, different exponent range.
+ACC_OF = {"float16": ("float", 4, "float"), "bfloat16": ("float", 4, "float")}
+IN_ITEMSIZE = {"float16": 2, "bfloat16": 2}
 INT8_REASON = "int8 is unmapped: a 32B fractal row holds 32 int8, not 16, and the card measured 252/256 wrong"
 # the fixpipe's own conversion table: (accumulator, output) -> QuantMode_t. Everything not in here would be a
 # silent no-op or a compile error, so it is a table and not a judgement call.
@@ -139,7 +142,7 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
                  needs a fourth pointer, `s`, sized m*n elements.
   """
   _tile(m, n, k, dtype_in)
-  _require(dtype_in in ACC_OF, INT8_REASON if dtype_in == "int8" else f"the cube multiplies fp16, not {dtype_in}")
+  _require(dtype_in in ACC_OF, INT8_REASON if dtype_in == "int8" else f"the cube multiplies fp16/bf16, not {dtype_in}")
   _require(dtype_out in OUT_OF, f"unknown output dtype {dtype_out}")
   _require(layout in ("fractal", "rowmajor"), f"layout is 'fractal' or 'rowmajor', not {layout}")
   _require(out_layout in ("fractal", "rowmajor"), f"out_layout is 'fractal' or 'rowmajor', not {out_layout}")
@@ -147,7 +150,7 @@ def cube_mm_src(sym: str, m: int = FRACTAL, n: int = FRACTAL, k: int = FRACTAL,
   ctype_out = OUT_OF[dtype_out]
   _require((acc, ctype_out) in QUANT,
            f"the fixpipe cannot take a {acc} accumulator out as {ctype_out}; see its SupportType table")
-  in_c = "half" if dtype_in == "float16" else "int8_t"
+  in_c = {"float16": "half", "bfloat16": "bfloat16_t"}.get(dtype_in, "int8_t")
   mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
   a_bytes, b_bytes = IN_ITEMSIZE[dtype_in] * m * k, IN_ITEMSIZE[dtype_in] * k * n
   cop = fractal_out_params(acc, ctype_out)

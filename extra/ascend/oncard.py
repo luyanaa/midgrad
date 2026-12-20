@@ -1255,6 +1255,8 @@ CUBE_RUNGS = {
   "tensor_64": (None,           dict(tensor=(64, 64, 64))),
   # and the rearrangement on its own, since a wrong pack and a wrong kernel look identical from outside
   "mm_hook":   (None,           dict(hook=True)),     # `a @ b` through the matmul hook, including a refusal
+  # bf16 operands: same bytes per element as fp16, but the ease-out range a training run wants
+  "mm_bf16":   (None,           dict(bf16=True)),
   # the same matmul, but as a kernel in the graph (UOp.custom_kernel) instead of an eager launch
   "graph_mm":  (None,           dict(graph=True)),
   # and what that buys: matmul -> +1 -> relu in *one* realize, which the eager launch cannot do
@@ -1380,6 +1382,51 @@ def _hook_rung(name: str) -> int:
   return 0 if not bad else 1
 
 
+def _bf16_rung(name: str) -> int:
+  """bf16 operands on the cube: same 2 bytes per element as fp16, 8 exponent bits instead of 5.
+
+  numpy has no bfloat16, so both ends are done by hand here: the inputs are rounded from fp32 the way the
+  hardware would (round to nearest even on the top 16 bits, which is a bias of 0x7FFF plus the low bit of the
+  result) and handed to the device as uint16 *bits*; the reference decodes the same bits back to fp32 by
+  shifting left 16. Nothing is cast on the device, so what the kernel multiplies is exactly what numpy used.
+
+  The cube reads its operand type off the LocalTensor, not off a parameter, so nothing in the instruction
+  encodes bf16 -- either the part multiplies bf16 or it does not, and this rung is the only way to know.
+  """
+  import numpy as np
+  from tinygrad import Device, Tensor, dtypes
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  from extra.ascend.cube_tensor import cube_mm
+
+  def to_bf16(x: "np.ndarray") -> "np.ndarray":
+    u = x.astype(np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+  def from_bf16(bits: "np.ndarray") -> "np.ndarray":
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+  out, bad = [], 0
+  for (m, n, k) in ((16, 16, 16), (32, 32, 64), (64, 48, 32)):
+    rng = np.random.default_rng(0)
+    a_bits, b_bits = to_bf16(rng.random((m, k))), to_bf16(rng.random((k, n)))
+    ta = Tensor(a_bits, device="ASCEND"); tb = Tensor(b_bits, device="ASCEND")
+    want = from_bf16(a_bits) @ from_bf16(b_bits)
+    try:
+      got = cube_mm(ta, tb, dtype_in="bfloat16").numpy()
+    except Exception as e:
+      out.append(f"{m}x{n}x{k} FAIL {type(e).__name__}: {str(e).splitlines()[0][:70]}"); bad += 1; continue
+    mx = float(np.abs(got - want).max())
+    ok = mx <= 1e-2 + 1e-3 * float(np.abs(want).max())
+    bad += 0 if ok else 1
+    out.append(f"{m}x{n}x{k} {'ok' if ok else f'WRONG {mx:g}'}")
+  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out)
+        + ("" if not bad else "; bf16 on this cube is generated but not measured"))
+  return 0 if not bad else 1
+
+
 def _graph_rung(name: str, fuse: bool = False) -> int:
   """The cube matmul as a kernel in the graph (`UOp.custom_kernel`), not an eager launch.
 
@@ -1459,6 +1506,7 @@ def cube_rung(name:str) -> int:
   src, spec = CUBE_RUNGS[name]
   if spec.get("hook"): return _hook_rung(name)
   if spec.get("graph"): return _graph_rung(name, fuse=spec["graph"] == "fuse")
+  if spec.get("bf16"): return _bf16_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
     return _tensor_rung(name, *(ten if isinstance(ten, tuple) else ()), xfail=spec.get("xfail"))
