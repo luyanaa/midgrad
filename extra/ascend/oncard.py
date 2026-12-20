@@ -1269,13 +1269,21 @@ CUBE_RUNGS = {
   # exact -- so `Mmad` on this part is not the fp16 instruction with wider rows.
   # int8 with the loads copied from the installed AscendC header instead of guessed: (transpose A, transpose B)
   "i8_nd":     (None,           dict(i8v=(False, False))),
-  "i8_wt":     (None,           dict(i8v=(False, True))),
-  "i8_awt":    (None,           dict(i8v=(True, False))),
+  # the two negatives that matter: the int8 transpose load spreads its non-k axis by two, so these stay wrong
+  # on purpose -- they are the evidence for "use plain loads", not open work
+  "i8_wt":     (None,           dict(i8v=(False, True),
+                                     xfail="int8 B through LoadDataWithTranspose: its non-k axis is spread by "
+                                           "two (diag ones at [i,2i]); plain nd/nd is the answer, see i8_nd")),
+  "i8_awt":    (None,           dict(i8v=(True, False),
+                                     xfail="int8 A through LoadDataWithTranspose: rows come back as 2i; see i8_nd")),
   # the raw L0C, 16 rows of 32 int32, to see where the diag ones really sit
   "i8_dump":   (None,           dict(i8d=(False, True))),
   "i8_dump_a": (None,           dict(i8d=(True, False))),
-  "i8_out":    (None,           dict(i8o=True)),
-  "i8_fix":    (None,           dict(i8f=True)),
+  "i8_out":    (None,           dict(i8o=True,
+                                     xfail="dstStride 1..4 does not move the slots: the placement was the load, "
+                                           "not the copy")),
+  "i8_fix":    (None,           dict(i8f=True,
+                                     xfail="the 16-bit-view reassembly was never a real defect, see i8_nd")),
   # the generated kernel, not a hand-written one: int8 is in ACC_OF now
   "mm_i8_gen": (None,           dict(i8g=(16, 16, 32))),
   "mm_i8_k64": (None,           dict(i8g=(32, 32, 64))),
@@ -1587,7 +1595,7 @@ def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool, dump: bool = False, stride:
 '''
 
 
-def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
+def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool, xfail: "str|None" = None) -> int:
   """The three int8 rungs this round adds: the two loads the header specifies, and the all-straight one.
 
     nd/nd    both operands already in fractal order: isolates the mad from the transpose load
@@ -1628,6 +1636,7 @@ def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
   if not bad:
     print(f"CUBE {name}|OK|int8 A@B bit-exact, {tag}, K0=32, S82S32 via the int32 destination; " + ", ".join(out))
     return 1
+  if xfail: print(f"CUBE {name}|XFAIL|{xfail}; " + "; ".join(out)); return 0
   print(f"CUBE {name}|WRONG|{tag}, K0=32: " + "; ".join(out))
   return 0
 
@@ -1671,7 +1680,7 @@ def _i8_gen_rung(name: str, dims: "tuple[int,int,int]" = (16, 16, 32)) -> int:
   return 1 if ok else 0
 
 
-def _i8_fix_rung(name: str) -> int:
+def _i8_fix_rung(name: str, xfail: "str|None" = None) -> int:
   """Turn the fixpipe's 16-bit view of an int32 accumulator back into the matrix, exactly.
 
   With the wide copy (32 columns, dstStride 4) the diag ones sit in even slots, so the copy is reading L0C as
@@ -1718,11 +1727,13 @@ def _i8_fix_rung(name: str) -> int:
   if wins:
     print(f"CUBE {name}|OK|int8 16x16 A@B recovered bit-exactly by '{wins[0]}' ({detail})")
     return 1
-  print(f"CUBE {name}|WRONG|no reassembly of the 16-bit view gives the product ({detail})")
+  status = "XFAIL" if xfail else "WRONG"
+  print(f"CUBE {name}|{status}|" + (f"{xfail}; " if xfail else "") + f"no reassembly of the 16-bit view "
+        f"gives the product ({detail})")
   return 0
 
 
-def _i8_out_rung(name: str) -> int:
+def _i8_out_rung(name: str, xfail: "str|None" = None) -> int:
   """Sweep the fixpipe's dstStride for an int32 accumulator, on the diag probe that should be the identity.
 
   `CO12DstBlk()` is the form that works for an fp32 accumulator (16 lanes = 64B = two 32B blocks) and it is
@@ -1751,7 +1762,9 @@ def _i8_out_rung(name: str) -> int:
     ok = ok or hit
     if hit: seen.append(f"s{stride} identity")
     else: seen.append(f"s{stride} ones at {np.argwhere(got != 0)[:4].tolist()}")
-  print(f"CUBE {name}|{'OK' if ok else 'WRONG'}|int8 fixpipe stride sweep, A:nd B:wt K0=32: " + "; ".join(seen))
+  status = "OK" if ok else ("XFAIL" if xfail else "WRONG")
+  print(f"CUBE {name}|{status}|" + (f"{xfail}; " if xfail and not ok else "int8 fixpipe stride sweep, A:nd B:wt K0=32: ")
+        + "; ".join(seen))
   return 1 if ok else 0
 
 
@@ -2072,10 +2085,10 @@ def cube_rung(name:str) -> int:
   if spec.get("graph"): return _graph_rung(name, fuse=spec["graph"] == "fuse")
   if spec.get("bf16"): return _bf16_rung(name)
   if spec.get("bf16out"): return _bf16_out_rung(name)
-  if (i8v := spec.get("i8v")) is not None: return _i8_v2_rung(name, *i8v)
+  if (i8v := spec.get("i8v")) is not None: return _i8_v2_rung(name, *i8v, xfail=spec.get("xfail"))
   if (i8d := spec.get("i8d")) is not None: return _i8_dump_rung(name, *i8d)
-  if spec.get("i8o"): return _i8_out_rung(name)
-  if spec.get("i8f"): return _i8_fix_rung(name)
+  if spec.get("i8o"): return _i8_out_rung(name, spec.get("xfail"))
+  if spec.get("i8f"): return _i8_fix_rung(name, spec.get("xfail"))
   if (i8g := spec.get("i8g")) is not None: return _i8_gen_rung(name, i8g)
   if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
