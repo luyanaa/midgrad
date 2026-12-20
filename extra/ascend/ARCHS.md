@@ -626,6 +626,45 @@ numpy 没有 bfloat16，所以 rung 自己造比特：fp32 取高 16 位、就�
 
 **bf16 出也实测了**（`cube bf16_out`）：16×16×16 与 16×32×32 都与"fp32 乘积按就近舍偶压成 bf16"逐位相同。
 
+### Ops 覆盖：先做审计，再谈"补齐"（实测）
+
+`python extra/ascend/ops_audit.py` 是这一轮的账本：55 个 tensor op，每个几千个元素（**小到尺寸不可能是
+失败原因**），与 numpy 比。四种结论分开报，因为修法不同：`unsupported`/`UB-overflow` = 生成器没有形式、
+`compile` = ccec 拒了我们发的形式、`WRONG` = 跑通了但数不对（只有这一种是 bug）。
+
+起点 **26/55**，这一轮做到 **27/55**。期间最重要的一条不是补了哪个 op，而是：
+
+**`dav-m300` 上 ccec 没有任何 raw 向量 intrinsic。** 探针（`probe_archs.py --archs dav-m300`）对每一项都报
+"not on this core"，**连 `vadd` 都是**；而 rung 表里那些"vadd 系"用例之所以过，是因为它们走的是 **per-lane
+标量路径**（ccec 在 `-O2` 下自己向量化）。也就是说 `cce_vec.py` 那套整块向量 lowering 在这颗片子上**从来没
+有生效过**（`ISA["dav-m300"]` 全 `nnn`，`_vec_plan` 永远返回 None）。
+
+这条直接解释了上一节的三处阻塞点里的头一处：per-lane 路径**整块 DMA**（`keep = u.max_numel()*itemsize`），
+所以 49152 个 fp32 的一元 op 就要 393216B UB。**真正的修法是把 per-lane 路径也切块**，不是继续往向量表里
+加 op —— 那在本目标上不会被执行到。
+
+这一轮落下的修复（都在卡上验过）：
+
+| 修的东西 | 之前 | 现在 |
+|---|---|---|
+| 3 维 local shape | `cannot limit dim dims=(4,3,3)` | `permute3` OK（`LANE_LIMIT` 32→1024；向量路径 >128 车道自动退回 per-lane） |
+| `INFINITY` / `NAN` | `use of undeclared identifier` | 常量字面量 → `Tensor.max()` OK |
+| float→bool cast | `cast between floating and unsigned integer` | 渲染成 `(v != 0)` |
+| ccec 无 `<math.h>` | `exp2/log2/sin/trunc` 全缺 | 前置里加了 `cce_exp2`/`cce_log2`/`cce_sin`/`cce_trunc`/`cce_round`（1e-7 量级）**但还没编过**，见下 |
+
+**没有做完、且必须说清楚的三件（下一轮直接从这里接）：**
+
+1. `cce_exp2` 等 helper 已经写进每个 kernel 的前置，但**调用点仍然编不过**：`static inline` 的函数不能被
+   `[aicore]` kernel 调用（报 "no matching function"，看着像类型错但不是），而 `__aicore__` 这个拼写只在
+   AscendC 头文件在场时存在（改了它之后所有 kernel 第 2 行就 `unknown type name`，已回滚）。还差一次探针：
+   `[aicore]` / `__attribute__((aicore))` 到底哪个拼写被 ccec 接受（我那次探针 kernel 自己有错，三个形式
+   都是 2 errors，没区分开）。
+2. **per-lane 路径切块**：上面那条根因。`_per_lane_body` 现在是 `for gb / for lid` 包住整块 DMA，要加一层
+   chunk 循环并把 UB/GM 指针按 chunk 偏移 —— 这是解锁 `examples/` 里所有模型的那一处。
+3. **CPU fallback 还没写**。按"向量/矩阵表达不了就回落 CPU"的约定，它要落在 `Tensor.alu` 这一层（每个 op
+   一个钩子，`Device` 声明自己做不到的 op 集合，默认开）。这一轮只把"哪些 op 需要它"测清楚了：
+   `exp/log/sin/trunc/round` 在 helper 修好前就是这一集合。
+
 ### examples/ 兼容性：三个阻塞点，一个例子都跑不起来（实测）
 
 用 `python extra/ascend/compat.py` 把 `examples/` 里三个模型原样建起来，跑一次 forward + backward（参数用
