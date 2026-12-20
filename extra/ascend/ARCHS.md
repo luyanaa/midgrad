@@ -821,6 +821,12 @@ A_ARCH=dav-m300 DEV=ASCEND BEAM=2 python extra/ascend/beam.py 1024,65536,1048576
 A_ARCH=dav-m300 DEV=ASCEND BEAM=2 IGNORE_BEAM_CACHE=1 BEAM_DEBUG=1 python ...      # 强制重搜，看它选什么
 ```
 
+**端到端（MLP，`oncard.py model`，卡上实测）**：`BEAM=2` 能跑完整个搜索 + 训练步，但结果是**12 个量不对**
+（`loss` 是 `nan`），同一份代码 `BEAM=0` 是 0 wrong；`ops_audit.py` 在 `BEAM=2` 下仍是 55/55。也就是说 BEAM 选的
+tile 在 **matmul/reduce 形态的 kernel** 上还会算错，逐元素那一路是准的。这一轮已经因此修掉两类静默错（见上表），
+还有一类没抓住；在抓住之前 **`BEAM>=1` 只用于跑 benchmark，不能用来跑模型**。下一步是给 `_vec_plan`/per-lane
+切块补上"reduce 形态"的校验（现在的校验只看 buffer 与 tile 的对应关系，看不出 reduce 树在 lane 上的语义）。
+
 **一条纪律**：BEAM 的候选空间变了（换 opt 集合、改 `_vec_plan`、改 tile 规则）就要把 `ops_audit.py` 和
 `test/device/ascend/` 再跑一遍。上面那两个"算错"的 tile 就是这么发现的——**BEAM 是一个很好用的 fuzz 器，
 不是一个可信的优化器**：它只保证"快"，正确性得由我们保证。
