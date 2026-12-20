@@ -1401,11 +1401,12 @@ def _raw_launch(dev, src: str, ins: "list[np.ndarray]", out_dtype, out_elems: in
   from tinygrad.runtime import ops_ascend as ops
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
   lib = CCECompiler(dev.arch, ascendc=True).compile(src)
+  out_dt = np.dtype(out_dtype)
   bufs = [dev.allocator._alloc(x.nbytes, BufferSpec()) for x in ins] + \
-         [dev.allocator._alloc(out_elems * out_dtype.itemsize, BufferSpec())]
+         [dev.allocator._alloc(out_elems * out_dt.itemsize, BufferSpec())]
   if scratch: bufs.append(dev.allocator._alloc(scratch, BufferSpec()))
   for buf, x in zip(bufs, ins): dev.allocator._copyin(int(buf.buf), memoryview(np.ascontiguousarray(x)))
-  sentinel = np.full(out_elems, CUBE_SENTINEL, out_dtype)
+  sentinel = np.full(out_elems, CUBE_SENTINEL, out_dt)
   dev.allocator._copyin(int(bufs[len(ins)].buf), memoryview(sentinel))
   hbuf = ctypes.create_string_buffer(lib, len(lib))
   handle, stubbuf = ctypes.c_void_p(), ctypes.create_string_buffer(8)
@@ -1421,7 +1422,7 @@ def _raw_launch(dev, src: str, ins: "list[np.ndarray]", out_dtype, out_elems: in
   ops.rt("rtKernelLaunch", ctypes.c_void_p(ctypes.cast(stubbuf, ctypes.c_void_p).value), ctypes.c_uint32(1),
          ctypes.cast(cbuf, ctypes.c_void_p), ctypes.c_uint32(len(args)), None, ctypes.c_void_p(dev.stream))
   ops.rt("rtStreamSynchronize", ctypes.c_void_p(dev.stream))
-  out = np.full(out_elems, CUBE_SENTINEL, out_dtype)
+  out = np.full(out_elems, CUBE_SENTINEL, out_dt)
   dev.allocator._copyout(memoryview(out), int(bufs[len(ins)].buf))
   for x in bufs: ops.rt("rtFree", ctypes.c_void_p(x.buf))
   return out
