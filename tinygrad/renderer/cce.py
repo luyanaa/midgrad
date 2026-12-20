@@ -187,7 +187,13 @@ class CCERenderer(CStyleLanguage):
   infinity, nan = "3.402823466e38f", "(0.0f/0.0f)"
 
   def render_cast(self, u:UOp, val:str) -> str:
-    if u.dtype == dtypes.bool: return f"(({val}) != 0)"     # ccec: "cast between floating and unsigned integer"
+    # ccec refuses both directions of a bool/float conversion outright: "cast between floating and unsigned
+    # integer variable is not allowed in aicore function". Measured on a dav-m300, with both a compare
+    # stored as a byte and a byte loaded and widened to float.
+    if u.dtype == dtypes.bool: return f"(({val}) != 0)"
+    if u.src and u.src[0].dtype == dtypes.bool:
+      t = self.render_type(u)
+      return f"(({val}) ? ({t})1 : ({t})0)"
     return super().render_cast(u, val)
 
   def render_buffer(self, x:UOp):
