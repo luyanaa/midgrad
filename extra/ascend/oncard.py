@@ -1267,6 +1267,9 @@ CUBE_RUNGS = {
   "i8_nd":     (None,           dict(i8v=(False, False))),
   "i8_wt":     (None,           dict(i8v=(False, True))),
   "i8_awt":    (None,           dict(i8v=(True, False))),
+  # the raw L0C, 16 rows of 32 int32, to see where the diag ones really sit
+  "i8_dump":   (None,           dict(i8d=(False, True))),
+  "i8_dump_a": (None,           dict(i8d=(True, False))),
   "mm_i8":     (None,           dict(i8=True,
                                      xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
                                            "rotation later, still not the product")),
@@ -1507,7 +1510,7 @@ CUBE_I8 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_i8(__gm__ int8
 '''
 
 
-def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool) -> str:
+def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool, dump: bool = False) -> str:
   """One int8 mad of K=32, with the L1->L0 loads written the way the installed AscendC headers write them.
 
   Everything here comes out of `highlevel_api/impl/matmul/matmul_macro_v220_impl.h`:
@@ -1524,6 +1527,11 @@ def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool) -> str:
   tile that *is* the fractal (straight 512B DMA, plain `LoadData`), `wt` is the [k][side] figure the transpose
   load reads (`a.T` / `b` as the host writes them).
   """
+  # dump mode asks the fixpipe for the whole apparent row instead of the 16 lanes a 16x16 fp32 result would
+  # have: 32 int32 is 128B, so four 32B blocks of dstStride, and whatever lands at odd slots is what the
+  # 2i stretch in the diag probe was hiding
+  dst = ("  DataCopy(gc, l0c, DataCopyCO12DstParams(32, 16, 4, 0, QuantMode_t::NoQuant, 0, false, false));"
+         if dump else "  DataCopy(gc, l0c, CO12DstBlk());")
   ld_nd = '''  LoadData2dParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0; ld.repeatTimes = 1; ld.srcStride = 0;
   ld.ifTranspose = false;
   LoadData(l0{t}, l1{t}, ld);'''
@@ -1558,7 +1566,7 @@ def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool) -> str:
   MmadParams mp(16, 16, 32, 0, false, true);
   Mmad(l0c, l0a, l0b, mp);
   SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
-  DataCopy(gc, l0c, CO12DstBlk());
+{dst}
 }}
 '''
 
@@ -1605,6 +1613,42 @@ def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
     print(f"CUBE {name}|OK|int8 A@B bit-exact, {tag}, K0=32, S82S32 via the int32 destination; " + ", ".join(out))
     return 1
   print(f"CUBE {name}|WRONG|{tag}, K0=32: " + "; ".join(out))
+  return 0
+
+
+def _i8_dump_rung(name: str, a_wt: bool, b_wt: bool) -> int:
+  """What is actually in L0C after the int8 mad: 16 rows of 32 int32, copied whole.
+
+  The diag probe on `i8_wt`/`i8_awt` came back with the identity stretched by two -- ones at [i, 2i] and
+  [2i, i] -- which is not a wrong product, it is the right product read at every other slot. This rung copies
+  the full apparent row so the layout can be read instead of inferred: if the ones sit at even slots only, the
+  fixpipe parameters are the bug; if they are contiguous, the mad is.
+  """
+  import numpy as np
+  from tinygrad import Device
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  i, j = np.indices((16, 32))
+  kk, ll = np.indices((32, 16))
+  a = np.where(i == j, 1, 0).astype(np.int8)
+  b = np.where(kk == ll, 1, 0).astype(np.int8)
+  src = cube_i8_v2_src(f"cube_i8dump_{int(a_wt)}{int(b_wt)}", a_wt, b_wt, dump=True)
+  ins = [np.ascontiguousarray(a.T if a_wt else a), np.ascontiguousarray(b if b_wt else b.T)]
+  try: raw = _raw_launch(dev, src, ins, np.int32, 512)
+  except Exception as e:
+    print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:90]}")
+    return 0
+  got = raw.reshape(16, 32)
+  nz = np.argwhere(got != 0)
+  slots = sorted({int(c) for _, c in nz})
+  even_only = all(c % 2 == 0 for c in slots)
+  print(f"CUBE {name}|INFO|A:{'wt' if a_wt else 'nd'} B:{'wt' if b_wt else 'nd'}, 16x32 dump, "
+        f"{len(nz)} nonzeros, columns touched: {slots[:20]}, "
+        f"{'all even -> the fixpipe copy is the bug' if even_only else 'not just even slots'}")
+  print(f"  row0 {got[0].tolist()}")
+  print(f"  row1 {got[1].tolist()}")
   return 0
 
 
@@ -1889,6 +1933,7 @@ def cube_rung(name:str) -> int:
   if spec.get("bf16"): return _bf16_rung(name)
   if spec.get("bf16out"): return _bf16_out_rung(name)
   if (i8v := spec.get("i8v")) is not None: return _i8_v2_rung(name, *i8v)
+  if (i8d := spec.get("i8d")) is not None: return _i8_dump_rung(name, *i8d)
   if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
