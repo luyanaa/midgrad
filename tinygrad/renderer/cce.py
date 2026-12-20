@@ -238,11 +238,24 @@ class CCERenderer(CStyleLanguage):
       for st in plan.steps:
         if not (st.arity == "s" and st.ascendc in MICRO_SCALAR or st.arity == "b" and st.ascendc in MICRO_BINARY):
           return None
-      return plan
+      return plan if self._block_covers_tensor(plan, uops) else None
     if plan.lanes > 128: return None    # one vector mask is 128 lanes; wider groups stay per-lane
     for st in plan.steps:
       if self.arch_info.has(st.raw, kind) is not True: return None
     return plan
+
+  def _block_covers_tensor(self, plan:"cce_vec.VecPlan", uops:list[UOp]) -> bool:
+    """Does `nblk * per_block` account for the whole output, or would the launch drop blocks?
+
+    The launch is clamped to the vector cores (`AscendProgram.grid_cap`), so a grid larger than the clamp is
+    only safe when the kernel itself walks the rest -- that is what coalescing (`__b<n>`) is for. When the
+    two numbers disagree the kernel covers half a tensor and the rest is stale, which is exactly what BEAM's
+    `SPLIT LOCAL 256 padto` produced (a 64-block grid with a 256-element tile: 63 blocks never ran, and the
+    kernel timed *faster* so the search preferred it). Refuse the plan instead of emitting half a kernel.
+    """
+    if (nblk:=self._grid_count(uops)) is None: return True
+    out = [u for u in uops if u.op is Ops.PARAM and u.arg.slot == int(plan.out[2:])]
+    return not out or nblk * plan.per_block == int(out[0].max_numel())
 
   def _lane_count(self, uops:list[UOp]) -> int:
     return prod([int(u.src[0].vmax) for u in uops if u.op is Ops.SPECIAL and u.arg[0] == "l"]) or 1
