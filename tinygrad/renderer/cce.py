@@ -257,10 +257,17 @@ class CCERenderer(CStyleLanguage):
     # every global buffer has to be the tile (or fit inside one block): a reduce kernel's *input* is 64
     # elements while its output is 1, and a plan sized off the output summed a fraction of the input
     # (measured with a BEAM tile on an MLP: `sum` came back 0.0070 instead of 4.6517).
+    written = {u.src[0].src[0].arg.slot for u in uops if u.op is Ops.STORE and u.src[0].op is Ops.INDEX
+               and u.src[0].src[0].op is Ops.PARAM}
     for u in uops:
       if u.op is not Ops.PARAM or u.arg.addrspace != AddrSpace.GLOBAL: continue
-      numel = int(u.max_numel())
-      if nblk * plan.per_block != numel and numel > plan.per_block: return False
+      numel, slot = int(u.max_numel()), u.arg.slot
+      if nblk * plan.per_block == numel: continue
+      # a written buffer has to be exactly the tile: a reduce's output is one element while the tree
+      # covers `per_block` lanes, and the vector call then wrote `per_block` elements into it (measured:
+      # `sum` gave 0.0070 instead of 4.6517). A read-only buffer smaller than a block is a broadcast and
+      # is fine; one bigger than a block cannot be held by it.
+      if slot in written or numel > plan.per_block: return False
     return True
 
   def _lane_count(self, uops:list[UOp]) -> int:
