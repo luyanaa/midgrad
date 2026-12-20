@@ -1399,7 +1399,9 @@ def _bf16_rung(name: str) -> int:
   if getattr(dev, "mock", False):
     print(f"CUBE {name}|COMPILED|mock, nothing executed")
     return 0
+  os.environ["A_CUBE_GRAPH"] = "1"      # the in-graph path is checked too, and its gate reads os.environ
   from extra.ascend.cube_tensor import cube_mm
+  from extra.ascend.cube_graph import cube_matmul
 
   def to_bf16(x: "np.ndarray") -> "np.ndarray":
     u = x.astype(np.float32).view(np.uint32)
@@ -1414,14 +1416,19 @@ def _bf16_rung(name: str) -> int:
     a_bits, b_bits = to_bf16(rng.random((m, k))), to_bf16(rng.random((k, n)))
     ta = Tensor(a_bits, device="ASCEND"); tb = Tensor(b_bits, device="ASCEND")
     want = from_bf16(a_bits) @ from_bf16(b_bits)
-    try:
-      got = cube_mm(ta, tb, dtype_in="bfloat16").numpy()
-    except Exception as e:
-      out.append(f"{m}x{n}x{k} FAIL {type(e).__name__}: {str(e).splitlines()[0][:70]}"); bad += 1; continue
-    mx = float(np.abs(got - want).max())
-    ok = mx <= 1e-2 + 1e-3 * float(np.abs(want).max())
-    bad += 0 if ok else 1
-    out.append(f"{m}x{n}x{k} {'ok' if ok else f'WRONG {mx:g}'}")
+    # a uint16 buffer is not bf16 as far as the tensor layer knows, so the graph path needs the view; both
+    # paths get the same bits either way
+    tb_a, tb_b = ta.bitcast(dtypes.bfloat16), tb.bitcast(dtypes.bfloat16)
+    for how, fn in (("eager", lambda: cube_mm(ta, tb, dtype_in="bfloat16")),
+                    ("graph", lambda: cube_matmul(tb_a, tb_b))):
+      try:
+        got = fn().numpy()
+      except Exception as e:
+        out.append(f"{m}x{n}x{k} {how} FAIL {type(e).__name__}: {str(e).splitlines()[0][:60]}"); bad += 1; continue
+      mx = float(np.abs(got - want).max())
+      ok = mx <= 1e-2 + 1e-3 * float(np.abs(want).max())
+      bad += 0 if ok else 1
+      out.append(f"{m}x{n}x{k} {how} {'ok' if ok else f'WRONG {mx:g}'}")
   print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + ", ".join(out)
         + ("" if not bad else "; bf16 on this cube is generated but not measured"))
   return 0 if not bad else 1

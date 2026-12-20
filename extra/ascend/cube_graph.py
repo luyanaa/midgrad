@@ -21,7 +21,14 @@ from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp
 from tinygrad.renderer.cce_cube import cube_mm_bytes
 
-def _sym(m: int, n: int, k: int) -> str: return f"cce_cube_mm{m}_{n}_{k}__s{m * n * dtypes.float32.itemsize}"
+def _sym(m: int, n: int, k: int, dtype_in: str = "float16") -> str:
+  """The kernel's symbol: the tile (and the operand type, when it is not fp16) plus `__s<bytes>`.
+
+  The renderer reads the tile off this name -- it is the only part of a kernel that survives lowering
+  intact (see ARCHS.md) -- and `__s` is the runtime's scratch side channel (see AscendProgram).
+  """
+  return f"cce_cube_mm{m}_{n}_{k}" + ("" if dtype_in == "float16" else "_bf16") + \
+         f"__s{m * n * dtypes.float32.itemsize}"
 
 
 def cube_ok(a: Tensor, b: Tensor) -> bool:
@@ -30,7 +37,7 @@ def cube_ok(a: Tensor, b: Tensor) -> bool:
   # rung already asked would read a cached 0 for the life of the process (the same trap as A_CUBE_MM)
   if os.environ.get("A_CUBE_GRAPH", "0") not in ("1", "fuse"): return False
   if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]: return False
-  if a.dtype is not dtypes.float16 or b.dtype is not dtypes.float16: return False
+  if a.dtype not in (dtypes.float16, dtypes.bfloat16) or b.dtype is not a.dtype: return False
   if str(a.device) != str(b.device) or not str(a.device).startswith("ASCEND"): return False
   m, k = a.shape
   try: cube_mm_bytes(m, b.shape[1], k)      # raises when the tile does not fit in L0A/L0B/L0C
@@ -54,7 +61,8 @@ def cube_matmul(a: Tensor, b: Tensor) -> Tensor:
     # nobody reads: measured, the same graph passed at 16x16x32 and tripped `assert r not in deps[x]` at
     # 16x16x16.
     part = (pa.index(0, 0).load() + pb.index(0, 0).load()).cast(dtypes.float32)
-    return pc.index(0, 0).store(part).sink(arg=KernelInfo(name=_sym(m, n, k)))
+    dt_in = "bfloat16" if a.dtype is dtypes.bfloat16 else "float16"
+    return pc.index(0, 0).store(part).sink(arg=KernelInfo(name=_sym(m, n, k, dt_in)))
 
   # custom_kernel hands back every source with the call as a dependency; the output is the one it wrote
   return a.custom_kernel(b, out, fxn=fxn)[2]
