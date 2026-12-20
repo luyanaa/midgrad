@@ -83,7 +83,7 @@ SRC = '''extern "C" __global__ [aicore] void k(__gm__ {t}* a, __gm__ {t}* b, __g
   __ubuf__ {t}* ub = (__ubuf__ {t}*)1024;
   __ubuf__ {t}* uc = (__ubuf__ {t}*)2048;
   {t} s = ({t})2;
-  uint64_t ms[2] = {0xffffffffffffffffULL, 0xffffffffffffffffULL};
+  uint64_t ms[2] = {{0xffffffffffffffffULL, 0xffffffffffffffffULL}};
   set_vector_mask((uint64_t)-1, (uint64_t)-1);
   {body}
 }}
