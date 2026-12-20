@@ -1490,12 +1490,14 @@ def _i8_rung(name: str) -> int:
     "upper": (np.where(i == j - 16, 1, 0).astype(np.int8), np.where(kk == ll, 1, 0).astype(np.int8)),
     "rand": (((i * 3 + j) % 5 - 2).astype(np.int8), ((kk + ll * 2) % 7 - 3).astype(np.int8)),
   }
+  got_of = {}
   out, bad = [], 0
   for label, (a, b) in cases.items():
     want = a.astype(np.int32) @ b.astype(np.int32)
     try: got = _raw_launch(dev, CUBE_I8, [a, b], np.int32, 256).reshape(16, 16)
     except Exception as e:
       out.append(f"{label} FAIL {type(e).__name__}: {str(e).splitlines()[0][:60]}"); bad += 1; continue
+    got_of[label] = (got, want)
     if np.array_equal(got, want):
       out.append(f"{label} ok")
       continue
@@ -1520,6 +1522,22 @@ def _i8_rung(name: str) -> int:
       fits += [f"{cn} (out.T)" for cn, cv in swings.items() if np.array_equal(got.T, cv)]
       out.append(f"rand got[0,:3]={got[0, :3]}, want[0,:3]={want[0, :3]}"
                  + (f", fit: {', '.join(fits)}" if fits else ", no reading of a 32B fractal fits"))
+  # the diag probe is a permutation in disguise: row i came back with its 1 in column p[i]. Read p off, then
+  # ask whether relabelling by p (columns, then rows) turns the random case exact -- that separates "the
+  # fixpipe writes the 16 lanes in a different order" from "the mad itself is wrong".
+  if "diag" in got_of:
+    g = got_of["diag"][0]
+    p = [int(np.argmax(np.abs(g[i]))) for i in range(16)]
+    perm = sorted(p) == list(range(16))
+    fixed = []
+    if perm and "rand" in got_of:
+      rg, rw = got_of["rand"]
+      inv = [0] * 16
+      for i, v in enumerate(p): inv[v] = i
+      if np.array_equal(rg[:, inv], rw): fixed.append("columns relabelled by that permutation")
+      if np.array_equal(rg[inv, :], rw): fixed.append("rows relabelled by that permutation")
+    out.append(f"lanes p={p} ({'a permutation' if perm else 'not a permutation'})"
+               + (f"; rand exact once {', '.join(fixed)}" if fixed else ""))
   print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + "; ".join(out))
   return 0 if not bad else 1
 
