@@ -864,3 +864,23 @@ graph_fuse  OK   32x32x32 fused 2 launches, 32x32x32 ok, 64x64x64 fused 2 launch
 
 最后定位靠的是"把设备上的输入读回来"：`ta.numpy()` 与 numpy 逐位相等（拷贝最终是到了的），
 但同一个进程里第二次调用仍然错同样的数 —— 说明错在时序，不在公式，也不在数据。
+
+## 现在的全表（`dav-m300`，最后一次回归）
+
+```
+64 cube rungs, 64 ok, 0 failed
+vector: 13 cases, 10 ok, 3 skipped, 0 failed
+vecmm  : 0 of 18 variants wrong
+model16: output OK max_abs_err=0.0004（A_CUBE_MM=1 A_CUBE_GRAPH=1）
+```
+
+表里会翻的只有两条**故意不带 flag pair**的 rung（`mm_blk`、`mm_bt_race`），它们报 `RACE`。单独连跑三次
+`mm_blk` 就是掷硬币的样子：
+
+```
+RACE fail this run, max_abs_err=192
+RACE fail this run, max_abs_err=90
+RACE pass this run, max_abs_err=0
+```
+
+这正是当初加 flag pair 的理由（`mm_ok` 是带 flag 的版本，从没翻过）。所以看到 `63/64` 时先看是不是这两条。
