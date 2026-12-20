@@ -27,7 +27,7 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.uop.ops import UOp
 from tinygrad.helpers import DEBUG
 from tinygrad.renderer.cce import CCECompiler
-from tinygrad.renderer.cce_cube import FRACTAL, cube_mm_bytes, cube_mm_src
+from tinygrad.renderer.cce_cube import FRACTAL, K0_OF, cube_mm_bytes, cube_mm_src
 from tinygrad.runtime import ops_ascend as ops
 from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
 
@@ -108,11 +108,14 @@ def _unpack_c(c: Tensor, mi: int, ni: int, m: int, n: int) -> Tensor:
 
 # tensor dtypes the cube can multiply. bf16 travels as uint16 bits: numpy has no bfloat16, so the rung builds
 # the bit patterns itself and hands the buffer over as-is
-IN_OF = {dtypes.float16: "float16", dtypes.bfloat16: "bfloat16"}
+IN_OF = {dtypes.float16: "float16", dtypes.bfloat16: "bfloat16", dtypes.int8: "int8"}
+# what the fixpipe can land in GM for each accumulator; the generator's QUANT table is the authority, this is
+# the name mapping so a caller can ask for bf16 out without quoting a C type
+OUT_NAME = {dtypes.float32: "float32", dtypes.bfloat16: "bfloat16", dtypes.int32: "int32"}
 BITS_OF = {dtypes.uint16: "bfloat16"}     # a uint16 buffer read as bf16, for the rung that has no bf16 numpy
 
 
-def cube_mm(a: Tensor, b: Tensor, dtype_in: str | None = None) -> Tensor:
+def cube_mm(a: Tensor, b: Tensor, dtype_in: str | None = None, dtype_out: "dtypes.DType|None" = None) -> Tensor:
   """c[m,n] fp32 = a[m,k] fp16 @ b[k,n] fp16, computed on the cube in one launch.
 
   m, n and k must be multiples of 16 and k at most 1024 (one mad over the whole k). Everything stays row-major
@@ -124,14 +127,21 @@ def cube_mm(a: Tensor, b: Tensor, dtype_in: str | None = None) -> Tensor:
   if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
     raise NotImplementedError(f"cube_mm takes a[m,k] and b[k,n], got {a.shape} and {b.shape}")
   dtype_in = dtype_in or IN_OF.get(a.dtype)
-  if dtype_in not in ("float16", "bfloat16"):
-    raise NotImplementedError(f"cube_mm multiplies fp16 or bf16, not {a.dtype}")
+  if dtype_in not in ("float16", "bfloat16", "int8"):
+    raise NotImplementedError(f"cube_mm multiplies fp16, bf16 or int8, not {a.dtype}")
   m, k = a.shape
   n = b.shape[1]
-  if m % FRACTAL or n % FRACTAL or k % FRACTAL or k > 1024:
-    raise NotImplementedError(f"cube_mm needs m, n and k to be multiples of {FRACTAL} (k <= 1024), "
-                              f"got m={m} n={n} k={k}")
-  mi, ni, kf = m // FRACTAL, n // FRACTAL, k // FRACTAL
+  # int8 packs 32 k per 32B fractal row (GetHwK0), the other operands 16
+  k0 = K0_OF[dtype_in]
+  if m % FRACTAL or n % FRACTAL or k % k0 or k > 1024:
+    raise NotImplementedError(f"cube_mm needs m, n multiples of {FRACTAL} and k a multiple of {k0} for "
+                              f"{dtype_in} (k <= 1024), got m={m} n={n} k={k}")
+  mi, ni, kf = m // FRACTAL, n // FRACTAL, k // k0
+  # int8 accumulates in int32 and the cube reads B n-major there, so the transpose is a real device op -- one
+  # extra kernel, kept visible rather than folded into the cube kernel (the transpose *load* is not an option:
+  # it spreads its non-k axis by two, measured)
+  out_dt = dtype_out or (dtypes.int32 if dtype_in == "int8" else dtypes.float32)
+  if dtype_in == "int8": b = b.permute(1, 0).contiguous()
   acc: dict[str, float] = {}
   t = time.perf_counter()
   # casting or copying a tensor that is already fp16 and contiguous still goes through tinygrad's graph, so ask
@@ -147,21 +157,22 @@ def cube_mm(a: Tensor, b: Tensor, dtype_in: str | None = None) -> Tensor:
   # The output must not go through Tensor.empty(): its realize() walks the whole compile-and-launch stack to
   # produce a buffer nobody reads, and that phase measured 1.3-1.6ms -- six times everything else in this
   # function. Allocate the tile directly and wrap it, so the only device work left is our own launch.
-  key = (str(a.device), m, n)
+  key = (str(a.device), m, n, str(out_dt))
   ring = _OUTS.setdefault(key, [])
   if len(ring) < _OUT_RING:
-    buf = Buffer(str(a.device), m * n * dtypes.float32.itemsize, options=BufferSpec())
+    buf = Buffer(str(a.device), m * n * out_dt.itemsize, options=BufferSpec())
     buf.allocate()
-    ring.append((buf, Tensor(UOp.from_buffer(buf, dtypes.float32).reshape(m, n))))
+    ring.append((buf, Tensor(UOp.from_buffer(buf, out_dt).reshape(m, n))))
   c_buf, out = ring[_OUT_IDX.setdefault(key, 0) % _OUT_RING]
   _OUT_IDX[key] += 1
   t = _stamp(t, "pick out", acc)
   dev = Device[str(a.device)]  # a.device is the device's name, not the Device object
   # the `__s<bytes>` suffix is how a kernel asks the runtime for its scratch pointer; see AscendProgram
-  sym = f"cce_cube_mm{m}_{n}_{k}" + ("" if dtype_in == "float16" else "_bf16") + \
-        f"__s{m * n * dtypes.float32.itemsize}"
+  sym = f"cce_cube_mm{m}_{n}_{k}" + ("" if dtype_in == "float16" else "_i8" if dtype_in == "int8" else "_bf16") + \
+        f"__s{m * n * out_dt.itemsize}"
   _, _, stubbuf, _, _, nparam = _register(dev, sym, cube_mm_src(sym, m=m, n=n, k=k, dtype_in=dtype_in,
-                                                                dtype_out="float32", layout="rowmajor",
+                                                                dtype_out=OUT_NAME[out_dt],
+                                                                layout="rowmajor",
                                                                 out_layout="rowmajor"))
   t = _stamp(t, "register", acc)
   # Buffer._buf is the property that hands back the address the allocator got; BufferStorage.buf is the field
@@ -169,7 +180,7 @@ def cube_mm(a: Tensor, b: Tensor, dtype_in: str | None = None) -> Tensor:
   # the symbol said `__s<bytes>`, so the kernel's fourth parameter is a scratch pointer; this path registers and
   # launches by hand rather than through AscendProgram, so it appends that pointer here. Forgetting it is not a
   # wrong answer, it is an aicore exception: the kernel dereferences whatever followed the three buffers.
-  args += dev.scratch(m * n * dtypes.float32.itemsize).to_bytes(8, "little")
+  args += dev.scratch(m * n * out_dt.itemsize).to_bytes(8, "little")
   if len(args) // 8 != nparam:
     raise RuntimeError(f"ASCEND cube: {sym} takes {nparam} pointers, the launch passes {len(args) // 8}")
   cbuf = ctypes.create_string_buffer(args, len(args))        # a stack copy is fine: rtKernelLaunch copies it
