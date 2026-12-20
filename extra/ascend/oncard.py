@@ -1489,10 +1489,20 @@ def _i8_rung(name: str) -> int:
   got = out.reshape(16, 16)
   ok = bool(np.array_equal(got, want))
   if not ok:
-    cands = {"row-major": got, "transposed": got.T}
-    fits = [name_ for name_, c in cands.items() if np.array_equal(c, want)]
-    extra = f"; output fit: {', '.join(fits)}" if fits else "; no reading of the output equals the product"
-    print(f"CUBE {name}|WRONG|got[0,:3]={got[0, :3]}, want[0,:3]={want[0, :3]}{extra}")
+    # a wrong int8 result has one honest question behind it: which k did the hardware actually multiply?
+    # The candidates below are the readings a 32B fractal can have -- halves swapped, transposed blocks,
+    # only the first 16 of k -- and the label says which, instead of guessing from one element.
+    swings = {}
+    for aname, av in {"A": a, "A swap16": a.reshape(16, 2, 16)[:, ::-1, :].reshape(16, 32)}.items():
+      for bname, bv in {"B": b, "B swap16": b.reshape(2, 16, 16)[::-1].reshape(32, 16)}.items():
+        swings[f"{aname} x {bname}"] = av.astype(np.int32) @ bv.astype(np.int32)
+    swings["first 16 of k"] = a[:, :16].astype(np.int32) @ b[:16, :].astype(np.int32)
+    swings["k as 64 (doubled)"] = 2 * want
+    for outname, ov in {"out": got, "out.T": got.T}.items():
+      for cname, cv in swings.items():
+        if np.array_equal(ov, cv): swings["FIT"] = f"{outname} = {cname}"
+    print(f"CUBE {name}|WRONG|got[0,:3]={got[0, :3]}, want[0,:3]={want[0, :3]}"
+          f"{'; ' + swings['FIT'] if isinstance(swings.get('FIT'), str) else '; nothing fits'}")
   else:
     print(f"CUBE {name}|OK|16x16x32 int8 -> int32, bit-exact, one mad")
   return 0 if ok else 1
