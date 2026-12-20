@@ -37,7 +37,8 @@ def _cube_ready() -> bool:
 CUBE = _cube_ready()
 WHY = "needs the ASCEND device on the cube arch (A_ARCH=dav-m300)"
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# test/device/ascend/test_cube.py -> the repo root; the child processes need it as their cwd to import tinygrad
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 def _ints(m: int, k: int, n: int, sa: int = 5, sb: int = 7):
   """Small non-negative integers: exact in fp16 and bf16, so no rounding can hide a tiling mistake."""
