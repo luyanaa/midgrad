@@ -2050,24 +2050,32 @@ def vecmm() -> int:
   if getattr(dev, "mock", False):
     print("VECMM dav-m300|COMPILED|mock, nothing executed")
     return 0
+  # each shape runs A_REPS times: the failure is not deterministic (k=448 came out exact on the first call
+  # in one process and 2.8e-01 off in another), so a single run per shape would report whichever side it
+  # landed on and call it the answer
+  reps = int(os.environ.get("A_REPS", 3))
   rows, bad = [], 0
   for (m, n, k) in ((32, 32, 32), (48, 48, 48), (64, 64, 64), (80, 80, 80), (96, 96, 96),
-                    (64, 128, 64), (128, 64, 64), (32, 32, 128), (32, 32, 256), (32, 32, 512)):
+                    (64, 128, 64), (128, 64, 64), (32, 32, 128), (32, 32, 256), (32, 32, 384),
+                    (32, 32, 448), (32, 32, 512)):
     rng = np.random.default_rng(1)
     a, b = rng.random((m, k), np.float32), rng.random((k, n), np.float32)
     ta, tb = Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")
-    before = len(dev.launches)
-    try: ref = (ta @ tb).numpy()
+    want = a @ b
+    before, errs, nz = len(dev.launches), [], 0
+    try:
+      for _ in range(reps):
+        ref = (ta @ tb).numpy()
+        errs.append(float(np.abs(ref - want).max() / np.abs(want).max()))
+        nz = max(nz, int((ref != 0).sum()))
     except Exception as e:
       rows.append(f"{m}x{n}x{k}: FAIL {type(e).__name__}: {str(e).splitlines()[0][:60]}"); bad += 1; continue
-    want = a @ b
-    err = float(np.abs(ref - want).max() / np.abs(want).max())
-    nz = int((ref != 0).sum())
     kern = dev.launches[before:before+1]
-    ok = err <= 1e-4
+    ok = max(errs) <= 1e-4
     bad += 0 if ok else 1
-    rows.append(f"{m}x{n}x{k}: {'ok  ' if ok else 'WRONG'} rel err {err:.2e}, {nz}/{m*n} nonzero, "
-                f"{kern[0][0] if kern else '?'} blocks={kern[0][1] if kern else '?'}")
+    spread = "" if len(set(f"{e:.1e}" for e in errs)) == 1 else " (not reproducible)"
+    rows.append(f"{m}x{n}x{k}: {'ok  ' if ok else 'WRONG'} rel err {' '.join(f'{e:.1e}' for e in errs)}{spread}, "
+                f"{nz}/{m*n} nonzero, {kern[0][0] if kern else '?'} blocks={kern[0][1] if kern else '?'}")
   print("VECMM dav-m300: the fp32 `a @ b` tinygrad emits for this part")
   for r in rows: print("  " + r)
   print(f"VECMM dav-m300|{'OK' if not bad else 'WRONG'}|{len(rows)-bad}/{len(rows)} exact"
