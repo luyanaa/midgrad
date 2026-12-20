@@ -1396,7 +1396,7 @@ def _raw_launch(dev, src: str, ins: "list[np.ndarray]", out_dtype, out_elems: in
   """
   import ctypes, re
   import numpy as np
-  from tinygrad import BufferSpec
+  from tinygrad.device import BufferSpec
   from tinygrad.renderer.cce import CCECompiler
   from tinygrad.runtime import ops_ascend as ops
   from tinygrad.runtime.ops_ascend import RT_DEV_BINARY_MAGIC_ELF
