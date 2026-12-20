@@ -2021,7 +2021,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "model16", "mmbench", "cube", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "model16", "mmbench", "vecmm", "cube", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -2032,6 +2032,48 @@ def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   for cmd in SUBCMDS:
     if cmd in argv: return cmd, [a for a in argv[argv.index(cmd)+1:] if not a.startswith("-")]
   return "", []
+
+def vecmm() -> int:
+  """The plain vector path's own matmul, at sizes nobody was checking.
+
+  This started as mmbench's control column and turned into a bug report: on dav-m300 the fp32 matmul that
+  tinygrad emits today returns *zeros* for 96x96x96 and wrong numbers for a long k (32x32x512), with no
+  exception either time. 80x80x80, 64x64x64, 64x128x64 and 128x64x64 are exact, so it is not "big is broken".
+
+  Reported here rather than fixed, because the shape of the bug is in the vector emitter's chunk loop and
+  that is a separate piece of work: what this command is for is making the size of it visible, and keeping the
+  cube's timings honest -- a column that computes nothing is not a baseline.
+  """
+  import numpy as np
+  from tinygrad import Device, Tensor
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print("VECMM dav-m300|COMPILED|mock, nothing executed")
+    return 0
+  rows, bad = [], 0
+  for (m, n, k) in ((32, 32, 32), (48, 48, 48), (64, 64, 64), (80, 80, 80), (96, 96, 96),
+                    (64, 128, 64), (128, 64, 64), (32, 32, 128), (32, 32, 256), (32, 32, 512)):
+    rng = np.random.default_rng(1)
+    a, b = rng.random((m, k), np.float32), rng.random((k, n), np.float32)
+    ta, tb = Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")
+    before = len(dev.launches)
+    try: ref = (ta @ tb).numpy()
+    except Exception as e:
+      rows.append(f"{m}x{n}x{k}: FAIL {type(e).__name__}: {str(e).splitlines()[0][:60]}"); bad += 1; continue
+    want = a @ b
+    err = float(np.abs(ref - want).max() / np.abs(want).max())
+    nz = int((ref != 0).sum())
+    kern = dev.launches[before:before+1]
+    ok = err <= 1e-4
+    bad += 0 if ok else 1
+    rows.append(f"{m}x{n}x{k}: {'ok  ' if ok else 'WRONG'} rel err {err:.2e}, {nz}/{m*n} nonzero, "
+                f"{kern[0][0] if kern else '?'} blocks={kern[0][1] if kern else '?'}")
+  print("VECMM dav-m300: the fp32 `a @ b` tinygrad emits for this part")
+  for r in rows: print("  " + r)
+  print(f"VECMM dav-m300|{'OK' if not bad else 'WRONG'}|{len(rows)-bad}/{len(rows)} exact"
+        + ("" if not bad else "; the vector path cannot be the baseline at these sizes until this is fixed"))
+  return 0 if not bad else 1
+
 
 def mmbench() -> int:
   """What the cube is worth at the sizes where the work is bigger than the dispatch.
@@ -2131,6 +2173,7 @@ def main() -> int:
   if cmd == "model": return model()
   if cmd == "model16": return model16()
   if cmd == "mmbench": return mmbench()
+  if cmd == "vecmm": return vecmm()
   if cmd == "cube": return cube(rest or None)
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
