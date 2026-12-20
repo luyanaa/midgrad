@@ -58,8 +58,9 @@ def seed_params(model, seed: int = 0) -> None:
   """Same weights on any backend: the model's own init calls the *device* RNG, which differs per backend."""
   rng = np.random.default_rng(seed)
   for p in get_parameters(model):
-    v = ((rng.random(p.shape, dtype=np.float32) - 0.5) * 0.2).astype(np.float32).reshape(p.shape)
-    p.replace(Tensor(v, device=p.device, dtype=p.dtype))
+    v = ((rng.random(p.shape, dtype=np.float32) - 0.5) * 0.2).astype(np.float32)
+    # a 0-d parameter has to go in as a python float: numpy hands back a bare np.float32, which is not a Tensor
+    p.replace(Tensor(float(v) if p.shape == () else v.reshape(p.shape), device=p.device, dtype=p.dtype))
 
 def _kind(e: Exception) -> str:
   """Which layer said no: the emitter, the compiler, or the runtime."""
