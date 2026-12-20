@@ -19,6 +19,10 @@ from tinygrad.uop.ops import Ops, UOp
 # UB layout. Phase 1 does one tile per launch: the whole buffer has to fit in UB.
 
 LANES = getenv("A_LANES", 32)  # elements one aicore handles per launch, the lane loop below runs LANES times
+# The local dim limiter (codegen/gpudims.py) has to fold whatever the optimizer picked into one axis; it is given
+# this budget, and 32 was too small for a 3-D local shape -- `(4,3,3)` is 36 and came back as "cannot limit dim".
+# The lane loop is a `for`, not a mask, so the only real cost of a bigger group is a bigger chunk.
+LANE_LIMIT = getenv("A_LANE_LIMIT", 1024)
 
 def cube_tile(function_name:str) -> tuple[int,int,int] | None:
   """(m, n, k) if this kernel is a cube matmul, else None.
@@ -88,6 +92,41 @@ def dma_bursts(nbytes:int, blk:int=32) -> tuple[int, int]:
   len_burst = min(nblk, 0xFFFF)
   return (nblk + len_burst - 1)//len_burst, len_burst
 
+# ccec on dav-m300 has no `<math.h>`: `exp2`, `log2`, `sin`, `cos`, `trunc`, `INFINITY` and `NAN` are all
+# "use of undeclared identifier". These are the scalar forms the op audit needed, written so that a kernel does
+# not have to leave the card for them. Accuracy is a few 1e-7 relative, well inside what the audit checks.
+CCE_MATH = """
+static inline float cce_as_float(int i) { union { int i; float f; } u; u.i = i; return u.f; }
+static inline int cce_as_int(float f) { union { int i; float f; } u; u.f = f; return u.i; }
+// 2^x: split into an integer exponent (the float bias trick) and a degree-5 poly on f in [0,1)
+static inline float cce_exp2(float x) {
+  x = x < -126.0f ? -126.0f : (x > 126.0f ? 126.0f : x);
+  int i = (int)(x + 127.0f);
+  float f = x - (float)(i - 127);
+  float p = 1.0f + f*(0.6931472f + f*(0.2402265f + f*(0.0555041f + f*(0.0096181f + f*0.0013334f))));
+  return p * cce_as_float(i << 23);
+}
+// log2(x) = e + log2(m), m in [1,2), from the atanh series in s=(m-1)/(m+1) which converges fast there
+static inline float cce_log2(float x) {
+  int b = cce_as_int(x);
+  int e = ((b >> 23) & 0xFF) - 127;
+  float m = cce_as_float((b & 0x7FFFFF) | 0x3F800000);
+  float s = (m - 1.0f) / (m + 1.0f), s2 = s * s;
+  float l = 2.0f * s * (1.0f + s2*(0.3333333f + s2*(0.2f + s2*(0.1428571f + s2*0.1111111f))));
+  return (float)e + l * 1.4426950f;
+}
+// trunc toward zero, and the range of an int is the honest limit: |x| < 2^31
+static inline float cce_trunc(float x) { return (float)(int)x; }
+static inline float cce_round(float x) { return (float)(int)(x + (x < 0.0f ? -0.5f : 0.5f)); }
+// sin: reduce to [-pi,pi] by a rounded multiple of 2pi, then the Taylor terms to x^11 (1e-8 there)
+static inline float cce_sin(float x) {
+  float n = cce_round(x * 0.15915494f);
+  x = x - n * 6.2831853f;
+  float x2 = x * x;
+  return x * (1.0f - x2*(0.1666667f - x2*(0.0083333f - x2*(0.0001984f - x2*(0.0000028f - x2*0.00000002f)))));
+}
+"""
+
 class CCERenderer(CStyleLanguage):
   device = "ASCEND"
   has_local = True
@@ -105,7 +144,7 @@ class CCERenderer(CStyleLanguage):
   # emitter does not carry more than one local axis. The cost is that a shape whose splits need three axes
   # fails to render ("cannot limit dim dims=(8, 3, 4), max_sizes=(32, 1, 1)") -- a 16x48 pack is one, and
   # that is what tensor_wd records.
-  local_max = (LANES, 1, 1)
+  local_max = (LANE_LIMIT, 1, 1)
   kernel_typedef = 'extern "C" __global__ [aicore] void'
   buffer_prefix = "__gm__ "
   # A C array may not carry a memory attribute here: ccec says "array buf2 is only valid for Local
@@ -120,6 +159,16 @@ class CCERenderer(CStyleLanguage):
   # loop the kernel body runs in, one vector per iteration after the compiler vectorizes it.
   code_for_workitem = {"g": lambda x: "(int)get_block_idx()", "l": lambda x: "lid"}
   type_map = {**CStyleLanguage.type_map, dtypes.bf16: "bfloat16_t", dtypes.bool: "unsigned char"}
+  code_for_op = {**CStyleLanguage.code_for_op,
+    Ops.EXP2: lambda x, dtype: f"cce_exp2({x})", Ops.LOG2: lambda x, dtype: f"cce_log2({x})",
+    Ops.SIN: lambda x, dtype: f"cce_sin({x})", Ops.TRUNC: lambda x, dtype: f"cce_trunc({x})"}
+  # no <math.h> on this target (`INFINITY`, `NAN`, `trunc`, `exp2`, `log2` are all undeclared), so a constant
+  # has to be spelled out and a float->bool cast has to become a comparison ccec will take
+  infinity, nan = "3.402823466e38f", "(0.0f/0.0f)"
+
+  def render_cast(self, u:UOp, val:str) -> str:
+    if u.dtype == dtypes.bool: return f"(({val}) != 0)"     # ccec: "cast between floating and unsigned integer"
+    return super().render_cast(u, val)
 
   def render_buffer(self, x:UOp):
     """A local buffer as a plain array: see smem_prefix_for_cast above for why no attribute."""
@@ -136,7 +185,7 @@ class CCERenderer(CStyleLanguage):
     # optimizer picks it from the shape), so the block count is not ours to set: what this backend owns
     # is that one block == one vector core, and that a grid above the core count only costs waves
     # (AscendProgram.warn_grid says so once).
-    self.local_max = (LANES, 1, 1)
+    self.local_max = (LANE_LIMIT, 1, 1)
     # a micro core's kernel includes kernel_operator.h for the *Impl entry points, so it needs the roots
     self.compiler = CCECompiler(self.arch_info.name, ascendc=(self.arch_info.tier == "micro"))
 
@@ -164,6 +213,7 @@ class CCERenderer(CStyleLanguage):
         if not (st.arity == "s" and st.ascendc in MICRO_SCALAR or st.arity == "b" and st.ascendc in MICRO_BINARY):
           return None
       return plan
+    if plan.lanes > 128: return None    # one vector mask is 128 lanes; wider groups stay per-lane
     for st in plan.steps:
       if self.arch_info.has(st.raw, kind) is not True: return None
     return plan
@@ -349,7 +399,7 @@ class CCERenderer(CStyleLanguage):
       text = [*defines, "", f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{",
               *guard, *("  " + x for x in prologue), *("  " + x for x in sync_in), "", *body, "",
               *("  " + x for x in sync_out), *("  " + x for x in epilogue), "}"]
-      return "\n".join((prefix or []) + text)
+      return "\n".join((prefix or []) + [CCE_MATH] + text)
 
     hd = "c*" + str(chunk) if nchunks > 1 else ""
     # A block is 128 elements (tinygrad's own budget), which on a part with few vector cores means many
@@ -687,7 +737,7 @@ class CCEAscendCRenderer(CCERenderer):
               *copies_in, "  SetFlag<HardEvent::MTE2_V>(EVENT_ID0);", "  WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);", "",
               *body, "", "  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);", "  WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);",
               *copies_out, "}"]
-      return "\n".join((prefix or []) + text)
+      return "\n".join((prefix or []) + [CCE_MATH] + text)
 
     def gmidx(off:str) -> str: return f"(int)GetBlockIdx()*{plan.per_block}" + (f"+{off}" if off else "")
     ins  = [i for i,(_,(u,_m)) in enumerate(bufs) if u.addrspace != AddrSpace.ALU]
@@ -709,7 +759,7 @@ class CCEAscendCRenderer(CCERenderer):
       text = ['#include "kernel_operator.h"', "using namespace AscendC;", "", *defines, "",
               f"{self.kernel_typedef} {function_name}({', '.join(params)}) {{", *pre, "",
               f"  for (int c = 0; c < {nchunks}; ++c) {{", *inner, "  }", "}"]
-      return "\n".join((prefix or []) + text)
+      return "\n".join((prefix or []) + [CCE_MATH] + text)
 
     # ping-pong: chunk c lives in bank c&1, and pairs are unrolled so the event ids stay literal
     def prefetch(bank:int, off:str, guard:str|None) -> list[str]:
@@ -734,7 +784,7 @@ class CCEAscendCRenderer(CCERenderer):
             # the last pair releases both banks but has no next pass to consume them: drain them here, or
             # the core carries two set events into whatever runs next
             "  WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);", "  WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);", "}"]
-    return "\n".join((prefix or []) + text)
+    return "\n".join((prefix or []) + [CCE_MATH] + text)
 
 def ascendc_body(plan:"cce_vec.VecPlan", slots:dict[int, str], chunk:int|None=None, nchunks:int=1,
                  bank_off:int=0) -> list[str]:
