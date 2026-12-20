@@ -1263,6 +1263,10 @@ CUBE_RUNGS = {
   # xfail because the card says no: four layouts of the 32B row (transpose A, B, both, k=16) all miss, and the
   # diag probe shows the lanes coming back rotated (p[i] = 2i mod 16) with no relabelling making the product
   # exact -- so `Mmad` on this part is not the fp16 instruction with wider rows.
+  # int8 with the loads copied from the installed AscendC header instead of guessed: (transpose A, transpose B)
+  "i8_nd":     (None,           dict(i8v=(False, False))),
+  "i8_wt":     (None,           dict(i8v=(False, True))),
+  "i8_awt":    (None,           dict(i8v=(True, False))),
   "mm_i8":     (None,           dict(i8=True,
                                      xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
                                            "rotation later, still not the product")),
@@ -1501,6 +1505,107 @@ CUBE_I8 = CUBE_HEAD + '''extern "C" __global__ [aicore] void cube_i8(__gm__ int8
   DataCopy(gc, l0c, CO12DstBlk());
 }
 '''
+
+
+def cube_i8_v2_src(sym: str, a_wt: bool, b_wt: bool) -> str:
+  """One int8 mad of K=32, with the L1->L0 loads written the way the installed AscendC headers write them.
+
+  Everything here comes out of `highlevel_api/impl/matmul/matmul_macro_v220_impl.h`:
+
+    * `GetHwK0()` returns 32 for int8, 16 for fp16, 8 for fp32 -- so an int8 L0 fractal is 16x32 (512B), twice
+      the k of the fp16 one, and one mad covers K=32.
+    * `GetMode()` returns S82S32 for int8, and `MmadImpl` routes it through the same `MmadCal` as fp16: the mode
+      is picked by the *destination* type (int32_t), so the instruction is not a different instruction.
+    * the int8 branches do not use plain `LoadData(ifTranspose=1)`: they use `LoadDataWithTranspose` with
+      `repeatTimes = CeilDiv(n, GetHwK0())`, `srcStride = CeilDiv(k, GetHwK0())`, `dstGap = 1`,
+      `dstFracGap = 0`. That is the shape the four blind guesses never produced.
+
+  So the operands are handed over in whichever of the two figures the header's branch expects: `nd` is a 16x32
+  tile that *is* the fractal (straight 512B DMA, plain `LoadData`), `wt` is the [k][side] figure the transpose
+  load reads (`a.T` / `b` as the host writes them).
+  """
+  ld_nd = '''  LoadData2dParams ld; ld.startIndex = 0; ld.sid = 0; ld.dstGap = 0; ld.repeatTimes = 1; ld.srcStride = 0;
+  ld.ifTranspose = false;
+  LoadData(l0{t}, l1{t}, ld);'''
+
+  def load(side: str, wt: bool) -> str:
+    if not wt: return ld_nd.replace("{t}", side)
+    # dstGap differs per side exactly as the header has it: A packs fractals back to back (0), B leaves the
+    # one-fractal hole the n axis implies (1).
+    return (f'  LoadData2dTransposeParams tp{side}; tp{side}.startIndex = 0; tp{side}.repeatTimes = 1;\n'
+            f'  tp{side}.srcStride = 1; tp{side}.dstGap = {0 if side == "a" else 1}; tp{side}.dstFracGap = 0;\n'
+            f'  tp{side}.addrMode = inc;\n'
+            f'  LoadDataWithTranspose(l0{side}, l1{side}, tp{side});')
+  return CUBE_HEAD + f'''extern "C" __global__ [aicore] void {sym}(__gm__ int8_t* a, __gm__ int8_t* b, __gm__ int32_t* c) {{
+  TPipe pipe;
+  TBuf<TPosition::A1> bufA1; pipe.InitBuffer(bufA1, 512);
+  TBuf<TPosition::B1> bufB1; pipe.InitBuffer(bufB1, 512);
+  TBuf<TPosition::A2> bufA2; pipe.InitBuffer(bufA2, 512);
+  TBuf<TPosition::B2> bufB2; pipe.InitBuffer(bufB2, 512);
+  TBuf<TPosition::CO1> bufC1; pipe.InitBuffer(bufC1, 256 * 4);
+  LocalTensor<int8_t> l1a = bufA1.Get<int8_t>(), l1b = bufB1.Get<int8_t>();
+  LocalTensor<int8_t> l0a = bufA2.Get<int8_t>(), l0b = bufB2.Get<int8_t>();
+  LocalTensor<int32_t> l0c = bufC1.Get<int32_t>();
+  GlobalTensor<int8_t> ga, gb; GlobalTensor<int32_t> gc;
+  ga.SetGlobalBuffer((__gm__ int8_t*)a); gb.SetGlobalBuffer((__gm__ int8_t*)b);
+  gc.SetGlobalBuffer((__gm__ int32_t*)c);
+  DataCopy(l1a, ga, 512);
+  DataCopy(l1b, gb, 512);
+  SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+{load("a", a_wt)}
+{load("b", b_wt)}
+  SetFlag<HardEvent::MTE1_M>(EVENT_ID0); WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+  MmadParams mp(16, 16, 32, 0, false, true);
+  Mmad(l0c, l0a, l0b, mp);
+  SetFlag<HardEvent::M_FIX>(EVENT_ID0); WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+  DataCopy(gc, l0c, CO12DstBlk());
+}}
+'''
+
+
+def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
+  """The three int8 rungs this round adds: the two loads the header specifies, and the all-straight one.
+
+    nd/nd    both operands already in fractal order: isolates the mad from the transpose load
+    nd/wt    A straight, B through `LoadDataWithTranspose` -- the header's own B path for int8
+    wt/nd    A transposed, B straight: the same question on the other side
+
+  Two probes each: `diag` (A@B must be the identity, and where the ones land names the moved index) and
+  `rand` (bit-exact against an int32 numpy product, so a layout that only passes permutations fails here).
+  """
+  import numpy as np
+  from tinygrad import Device
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  i, j = np.indices((16, 32))
+  kk, ll = np.indices((32, 16))
+  probes = {
+    "diag": (np.where(i == j, 1, 0).astype(np.int8), np.where(kk == ll, 1, 0).astype(np.int8)),
+    "rand": (((i * 3 + j) % 5 - 2).astype(np.int8), ((kk + ll * 2) % 7 - 3).astype(np.int8)),
+  }
+  src = cube_i8_v2_src(f"cube_i8v2_{int(a_wt)}{int(b_wt)}", a_wt, b_wt)
+  tag = f"A:{'wt' if a_wt else 'nd'} B:{'wt' if b_wt else 'nd'}"
+  out, bad = [], 0
+  for label, (a, b) in probes.items():
+    want = a.astype(np.int32) @ b.astype(np.int32)
+    # a transpose load reads [k][side] out of L1, which is exactly `a.T` / `b` as the reference has them
+    ins = [np.ascontiguousarray(a.T if a_wt else a), np.ascontiguousarray(b if b_wt else b.T)]
+    try: got = _raw_launch(dev, src, ins, np.int32, 256).reshape(16, 16)
+    except Exception as e:
+      out.append(f"{label} FAIL {type(e).__name__}: {str(e).splitlines()[0][:70]}"); bad += 1; continue
+    if np.array_equal(got, want): out.append(f"{label} ok")
+    else:
+      bad += 1
+      ones = np.argwhere(got != 0)[:4].tolist() if label == "diag" else []
+      out.append(f"{label} wrong got[0,:3]={got[0, :3].tolist()}"
+                 + (f", ones at {ones}" if ones else f", want[0,:3]={want[0, :3].tolist()}"))
+  if not bad:
+    print(f"CUBE {name}|OK|int8 A@B bit-exact, {tag}, K0=32, S82S32 via the int32 destination; " + ", ".join(out))
+    return 1
+  print(f"CUBE {name}|WRONG|{tag}, K0=32: " + "; ".join(out))
+  return 0
 
 
 def _i8_rung(name: str) -> int:
@@ -1783,6 +1888,7 @@ def cube_rung(name:str) -> int:
   if spec.get("graph"): return _graph_rung(name, fuse=spec["graph"] == "fuse")
   if spec.get("bf16"): return _bf16_rung(name)
   if spec.get("bf16out"): return _bf16_out_rung(name)
+  if (i8v := spec.get("i8v")) is not None: return _i8_v2_rung(name, *i8v)
   if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
