@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes
+import ctypes, time
 import hashlib, functools, os, re, struct
 from tinygrad.device import Allocator, Buffer, BufferSpec, BufferStorage, Compiled, HostAllocator, Program
 from tinygrad.dtype import dtypes
@@ -197,7 +197,14 @@ class AscendProgram(Program['AscendDevice']):
     # same bookkeeping the emit-only path does, so a run on a card can report blocks per launch too
     self.dev.launches.append((self.name, blocks, len(buf)))
     del self.dev.launches[:-1024]
-    if wait: rt("rtStreamSynchronize", ctypes.c_void_p(self.dev.stream))
+    if wait:
+      # The return value is the kernel time tinygrad expects (seconds), and BEAM is the caller that needs it:
+      # `time_call` asserts on a `None` here, so every BEAM candidate used to time as `inf` and the search
+      # could never pick one (measured: `run infs` on every candidate on a dav-m300). What is measured is the
+      # drain after the launch -- host enqueue is ~66us and constant across candidates, device time is not.
+      t0 = time.perf_counter()
+      rt("rtStreamSynchronize", ctypes.c_void_p(self.dev.stream))
+      return time.perf_counter() - t0
     return None
 
 class MockAscendProgram(Program['AscendDevice']):
