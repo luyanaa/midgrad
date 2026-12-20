@@ -1534,8 +1534,11 @@ def _i8_rung(name: str) -> int:
       rg, rw = got_of["rand"]
       inv = [0] * 16
       for i, v in enumerate(p): inv[v] = i
-      if np.array_equal(rg[:, inv], rw): fixed.append("columns relabelled by that permutation")
-      if np.array_equal(rg[inv, :], rw): fixed.append("rows relabelled by that permutation")
+      # both directions, and both axes: the sign of a relabelling is exactly the thing to get wrong once
+      for name_, cand in (("cols by p", rg[:, p]), ("cols by inv p", rg[:, inv]),
+                          ("rows by p", rg[p, :]), ("rows by inv p", rg[inv, :]),
+                          ("rows+cols by p", rg[p][:, p])):
+        if np.array_equal(cand, rw): fixed.append(name_)
     out.append(f"lanes p={p} ({'a permutation' if perm else 'not a permutation'})"
                + (f"; rand exact once {', '.join(fixed)}" if fixed else ""))
   print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + "; ".join(out))
