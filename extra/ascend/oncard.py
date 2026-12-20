@@ -1259,8 +1259,13 @@ CUBE_RUNGS = {
   "mm_bf16":   (None,           dict(bf16=True)),
   # and bf16 as the *output* of the fixpipe, which was generated but never measured
   "bf16_out":  (None,           dict(bf16out=True)),
-  # int8 operands: the fractal is 16x32 here, not 16x16, so this one starts from a hand-written mad
-  "mm_i8":     (None,           dict(i8=True)),
+  # int8 operands: the fractal is 16x32 here, not 16x16, so this one starts from a hand-written mad.
+  # xfail because the card says no: four layouts of the 32B row (transpose A, B, both, k=16) all miss, and the
+  # diag probe shows the lanes coming back rotated (p[i] = 2i mod 16) with no relabelling making the product
+  # exact -- so `Mmad` on this part is not the fp16 instruction with wider rows.
+  "mm_i8":     (None,           dict(i8=True,
+                                     xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
+                                           "rotation later, still not the product")),
   # the same matmul, but as a kernel in the graph (UOp.custom_kernel) instead of an eager launch
   "graph_mm":  (None,           dict(graph=True)),
   # and what that buys: matmul -> +1 -> relu in *one* realize, which the eager launch cannot do
@@ -1540,7 +1545,6 @@ def _i8_rung(name: str) -> int:
       seen.append(f"{tag} {'ok' if np.array_equal(got_d, want_d) else 'wrong'}")
     except Exception as e:
       seen.append(f"{tag} FAIL {type(e).__name__}")
-  print(f"CUBE {name}|INFO|diag probe: " + ", ".join(seen))
 
   got_of = {}
   out, bad = [], 0
@@ -1593,7 +1597,7 @@ def _i8_rung(name: str) -> int:
         if np.array_equal(cand, rw): fixed.append(name_)
     out.append(f"lanes p={p} ({'a permutation' if perm else 'not a permutation'})"
                + (f"; rand exact once {', '.join(fixed)}" if fixed else ""))
-  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + "; ".join(out))
+  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|diag probe " + ", ".join(seen) + "; " + "; ".join(out))
   return 0 if not bad else 1
 
 
