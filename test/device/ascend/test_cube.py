@@ -46,6 +46,12 @@ def _ints(m: int, k: int, n: int, sa: int = 5, sb: int = 7):
   kk, ll = np.indices((k, n))
   return (i * 3 + j) % sa, (kk + ll * 2) % sb
 
+def from_bf16(bits) -> "np.ndarray":
+  """bf16 *bits* -> fp32. Reading a bf16 tensor as values would ask the vector path for a bf16->fp32 cast, and
+  that path's scalar bf16 math is the older limitation this part still has; the bits are a bitcast, so no
+  arithmetic is emitted."""
+  return (np.asarray(bits, np.uint32) << 16).view(np.float32)
+
 def to_bf16(x) -> "np.ndarray":
   """fp32 -> bf16 *bits*, round to nearest even: numpy has no bfloat16, and a device cast would be one more
   thing to be wrong. Nothing is cast on the device side; the kernel multiplies these exact bits."""
@@ -100,7 +106,8 @@ class TestCubeMm(unittest.TestCase):
       out = cube_mm(Tensor(to_bf16(a), device="ASCEND"), Tensor(to_bf16(b), device="ASCEND"),
                     dtype_in="bfloat16", dtype_out=dtypes.bfloat16)
       self.assertEqual(out.dtype, dtypes.bfloat16)
-      self.assertTrue(np.array_equal(out.numpy(), want), f"{m}x{n}x{k} bf16 out")
+      got = from_bf16(out.bitcast(dtypes.uint16).numpy())
+      self.assertTrue(np.array_equal(got, want), f"{m}x{n}x{k} bf16 out: max err {np.abs(got - want).max()}")
 
   def test_shapes_outside_the_tile_are_refused(self):
     from extra.ascend.cube_tensor import cube_mm
