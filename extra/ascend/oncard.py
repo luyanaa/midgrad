@@ -1466,9 +1466,16 @@ def _i8_rung(name: str) -> int:
   """int8 operands, one mad of K=32: does the cube's 16x32 int8 fractal behave as the header implies?
 
   A 32B row is 32 int8, so an int8 fractal is 16x32 -- twice the k of an fp16 fractal -- and a row-major 16x32
-  tile *is* that fractal. This rung hands both operands over in exactly that shape (512B each, straight DMA),
-  runs one mad with k=32, and compares against an int32 numpy product. If it is exact, int8 works and the
-  generator can be taught the wider tile; if not, the reading is wrong and nothing above it should be built.
+  tile *is* that fractal, so the DMA is a straight 512B copy and the only open question is what the mad does
+  with it. Three probes, in the order that costs least to read:
+
+    diag   A[i,k] = (k == i), B[k,j] = (k == j)  ->  the answer is the identity if both operands are read the
+           way they were written, and *where* it lands says which index moved
+    upper  A[i,k] = (k == 16 + i)                ->  a zero answer means the upper 16 of k really are k, an
+           identity means the second half aliases the first
+    rand   small signed integers, compared bit-exactly against an int32 numpy product
+
+  Reported as three lines, because "int8 is wrong" is not a useful thing to write down.
   """
   import numpy as np
   from tinygrad import Device
@@ -1478,34 +1485,43 @@ def _i8_rung(name: str) -> int:
     return 0
   i, j = np.indices((16, 32))
   kk, ll = np.indices((32, 16))
-  a = ((i * 3 + j) % 5 - 2).astype(np.int8)          # small signed values: exact in int8 and in int32
-  b = ((kk + ll * 2) % 7 - 3).astype(np.int8)
-  want = a.astype(np.int32) @ b.astype(np.int32)
-  try:
-    out = _raw_launch(dev, CUBE_I8, [a, b], np.int32, 256)
-  except Exception as e:
-    print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:110]}")
-    return 1
-  got = out.reshape(16, 16)
-  ok = bool(np.array_equal(got, want))
-  if not ok:
-    # a wrong int8 result has one honest question behind it: which k did the hardware actually multiply?
-    # The candidates below are the readings a 32B fractal can have -- halves swapped, transposed blocks,
-    # only the first 16 of k -- and the label says which, instead of guessing from one element.
-    swings = {}
-    for aname, av in {"A": a, "A swap16": a.reshape(16, 2, 16)[:, ::-1, :].reshape(16, 32)}.items():
-      for bname, bv in {"B": b, "B swap16": b.reshape(2, 16, 16)[::-1].reshape(32, 16)}.items():
-        swings[f"{aname} x {bname}"] = av.astype(np.int32) @ bv.astype(np.int32)
-    swings["first 16 of k"] = a[:, :16].astype(np.int32) @ b[:16, :].astype(np.int32)
-    swings["k as 64 (doubled)"] = 2 * want
-    for outname, ov in {"out": got, "out.T": got.T}.items():
-      for cname, cv in swings.items():
-        if np.array_equal(ov, cv): swings["FIT"] = f"{outname} = {cname}"
-    print(f"CUBE {name}|WRONG|got[0,:3]={got[0, :3]}, want[0,:3]={want[0, :3]}"
-          f"{'; ' + swings['FIT'] if isinstance(swings.get('FIT'), str) else '; nothing fits'}")
-  else:
-    print(f"CUBE {name}|OK|16x16x32 int8 -> int32, bit-exact, one mad")
-  return 0 if ok else 1
+  cases = {
+    "diag": (np.where(i == j, 1, 0).astype(np.int8), np.where(kk == ll, 1, 0).astype(np.int8)),
+    "upper": (np.where(i == j - 16, 1, 0).astype(np.int8), np.where(kk == ll, 1, 0).astype(np.int8)),
+    "rand": (((i * 3 + j) % 5 - 2).astype(np.int8), ((kk + ll * 2) % 7 - 3).astype(np.int8)),
+  }
+  out, bad = [], 0
+  for label, (a, b) in cases.items():
+    want = a.astype(np.int32) @ b.astype(np.int32)
+    try: got = _raw_launch(dev, CUBE_I8, [a, b], np.int32, 256).reshape(16, 16)
+    except Exception as e:
+      out.append(f"{label} FAIL {type(e).__name__}: {str(e).splitlines()[0][:60]}"); bad += 1; continue
+    if np.array_equal(got, want):
+      out.append(f"{label} ok")
+      continue
+    bad += 1
+    # name what the hardware did, not just that it differed: the identity landing off the diagonal says which
+    # index moved, and the trace says whether it is a permutation or a sum
+    ident = np.eye(16, dtype=np.int32)
+    if label == "diag" and np.array_equal(got, ident): out.append("diag landed on the identity")
+    elif label == "diag":
+      nz = np.argwhere(got != 0)[:4].tolist()
+      out.append(f"diag nonzero at {nz}, trace {int(np.trace(got))}, sum {int(got.sum())}")
+    elif label == "upper": out.append(f"upper gave {int(np.count_nonzero(got))} nonzeros (want 0)")
+    else:
+      swings = {}
+      for aname, av in {"A": a, "A swap16": a.reshape(16, 2, 16)[:, ::-1, :].reshape(16, 32),
+                        "A halves": a.reshape(16, 2, 16).transpose(0, 2, 1).reshape(16, 32)}.items():
+        for bname, bv in {"B": b, "B swap16": b.reshape(2, 16, 16)[::-1].reshape(32, 16),
+                          "B halves": b.reshape(2, 16, 16).transpose(1, 0, 2).reshape(32, 16)}.items():
+          swings[f"{aname} x {bname}"] = av.astype(np.int32) @ bv.astype(np.int32)
+      swings["first 16 of k"] = a[:, :16].astype(np.int32) @ b[:16, :].astype(np.int32)
+      fits = [cn for cn, cv in swings.items() if np.array_equal(got, cv)]
+      fits += [f"{cn} (out.T)" for cn, cv in swings.items() if np.array_equal(got.T, cv)]
+      out.append(f"rand got[0,:3]={got[0, :3]}, want[0,:3]={want[0, :3]}"
+                 + (f", fit: {', '.join(fits)}" if fits else ", no reading of a 32B fractal fits"))
+  print(f"CUBE {name}|{'OK' if not bad else 'WRONG'}|" + "; ".join(out))
+  return 0 if not bad else 1
 
 
 def _bf16_out_rung(name: str) -> int:
