@@ -807,38 +807,47 @@ graph_fuse  OK   32x32x32 fused 2 launches, 32x32x32 ok, 64x64x64 fused 2 launch
    + kernel 参数装配）的固定开销，`launches=1.0` 说明设备侧只有一个内核，钱全在 host。**所以"进图"的
    收益不是单步更快，而是能融合**（`+relu` 一次 realize 两个内核），以及能被 `TinyJit` 录下来：
    **jit 列 0.81–1.01ms，比 eager 的 0.51–1.38 还低**，那才是真实训练循环里会出现的样子。
-3. **对照列（`vector`）本身是坏的**——见下一节。所以上面 `vector` 列的 6.6–8.5ms 不能当基线。
+3. 对照列（`vector`）当时**本身是坏的**——拷贝与内核不在同一条 stream，见下一节。修好后同尺寸的
+   `vector(same inputs)` 相对误差是 `0.00e+00`（逐位相同），耗时基本没变（6.8 / 6.9 / 9.0ms），
+   所以这一列现在是可信的基线：**cube 快 5–12 倍**。
 
-### 向量路径的 fp32 matmul：同一个 realize 里吃到没写完的输入（可复现）
+### 向量路径的 fp32 matmul 静默算错：拷贝和内核不在同一条 stream（已修）
 
-`oncard.py vecmm` 跑两种变体：一种把输入的上传和 matmul 放在同一次 realize，另一种先把输入
-`realize()` 再乘。每个尺寸各跑 3 次（`A_REPS`），卡上（重启后重跑，数字一模一样，所以不是芯片状态）：
+`oncard.py vecmm` 跑两种变体：一种把输入的上传和 matmul 放同一次 realize，另一种先把输入
+`realize()`。修之前（重启后重跑，数字一模一样，所以不是芯片状态）：
 
 ```
-32x32x384   same-realize: WRONG 4.2e-01 4.2e-01 4.2e-01       realized: ok 8.9e-07 x3
-32x32x448   same-realize: WRONG 2.7e-01 2.7e-01 2.7e-01       realized: ok 1.2e-06 x3
-32x32x512   same-realize: WRONG 2.1e-01 2.1e-01 2.1e-01       realized: ok 9.6e-07 x3
-32x32x256   same-realize: WRONG 0.0e+00 1.0e+00 9.9e-01       realized: ok 0 x3
-96x96x96    same-realize: WRONG 1.0e+00 0 x3 和 realized 两边都会首跑全 0（见下）
+32x32x384   same-realize: WRONG 4.2e-01 x3      realized: ok 8.9e-07 x3
+32x32x448   same-realize: WRONG 2.7e-01 x3      realized: ok 1.2e-06 x3
+32x32x512   same-realize: WRONG 2.1e-01 x3      realized: ok 9.6e-07 x3
+96x96x96    两边都会"首跑全 0"，第二次正常
 ```
 
-两个不同的病，一个大一个小：
+**根因**：`AscendAllocator._copyin/_copyout` 用的是 `rtMemcpy`（同步形式），它同步的是**默认 stream**，
+而所有内核都跑在设备自己 `rtStreamCreate` 出来的 `self.stream` 上。两条 stream 之间没有顺序关系，
+所以内核可以在输入还在路上的时候就开跑。928 个检查里它表现为：新形状的**第一次**发射读到半份输入
+（差 0.2–0.42）或什么都没读到（全 0），而把输入先 realize 一步、让上一轮的拷贝"额外"完成之后，就全对。
 
-1. **k ≥ 384 时，同一个 realize 里第一次跑就错，而且每次都错同样的数**（4.2e-1 / 2.7e-1 / 2.1e-1），
-   把输入先 realize 就每次都对（8.9e-7）。两边的内核名、blocks 完全一样（`r_2_16_8_4_96_4`，blocks=2），
-   所以不是公式错，是**这一次发射读到的东西不对**。
-2. **新内核的第一次发射偶尔全 0**（80³ / 96³ / 64×128×64，两种变体都有），第二次就正常；误差在"1.0 和 0"
-   之间跳，不是稳定数值。
+**修法**：两个方向都改成 `rtMemcpyAsync(..., self.dev.stream)`。拷入不需要再等（同一条 stream 上内核在
+它后面）；拷出后补一次 `rtStreamSynchronize`，因为调用方立刻要读那份内存——这一次同步也顺带把排在前面
+的内核全排空。
 
-一条重要的排除：**cube 那条路没有这个病**。`graph_mm` 的输入也是从 numpy 新建、同一次 realize 里乘的，
-64³/128³ 全精确。所以不是"拷贝与内核的全局顺序"坏了，而是向量路径那条 matmul 内核在长 k/分块时特有的。
+**证据链**（同一进程、同一份代码，只改这一处）：
 
-已知的两条线索（都还是线索）：
+```
+修前  vecmm: 8 of 18 variants wrong   （k=384/448/512 每次都是 4.2e-1 / 2.7e-1 / 2.1e-1）
+修后  vecmm: 0 of 18 variants wrong   （同样的形状，8.9e-07 / 1.2e-06 / 9.6e-07，两边变体都是）
+```
 
-- 两个 bank 的乒乓体里，`nchunks` 为奇数时最后一对 `consume(1, ...)` 仍然消费一个不存在的 chunk
-  （`prefetch` 有 `c + 2 < nchunks` 守卫，`consume` 没有）；
-- k 的分块累加：一次只算部分和，落回 GM 时没有累加。
+值得记的排查路径，因为前面三条都不成立：
 
-不管哪条，**这颗芯片上"默认的" fp32 matmul 在 k 大于约 320 时不能信，而且不报错**。这跟 cube 无关
-（cube 在 16³…128³ 上都是 `max_abs_err=0` 或 6e-7），但它是任何真实模型第一步就会踩到的，所以下一轮该修
-这条，而不是继续给 cube 加形状。
+| 猜测 | 怎么被否掉的 |
+| --- | --- |
+| 分块累加没做（k 分块） | 打出来的内核里根本没有 k 的 chunk 循环，`Lidx0 < 96` 一次算完 384 |
+| 两个 bank 乒乓的奇偶守卫 | `_tiling` 只在 `n2 % 2 == 0` 时才用两 bank，奇数走不到那条路 |
+| 同一个内核名两副 body | 失败进程里 `r_2_16_8_4_96_4` 的 sha 与离线完全一致（`61c338a0b5`） |
+| 参数块被提前释放 | 把 `cbuf` 全留活，现象一模一样 |
+| 芯片 Alarm 状态 | 重启后数字逐位相同；且换 stream 后立刻全对 |
+
+最后定位靠的是"把设备上的输入读回来"：`ta.numpy()` 与 numpy 逐位相等（拷贝最终是到了的），
+但同一个进程里第二次调用仍然错同样的数 —— 说明错在时序，不在公式，也不在数据。
