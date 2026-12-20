@@ -127,12 +127,21 @@ class AscendAllocator(Allocator):
   # Buffer._buf is the address (`get_storage().buf`), so copyin/copyout/offset take plain ints -- the same
   # shape ops_cuda.py uses. Only _free sees the whole storage.
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset  # HBM is flat: views are a shift
+  # The copies go on the *same* stream as the kernels, which is the whole point: `rtMemcpy` is the
+  # synchronous form and it synchronizes the default stream, not ours, so a kernel could start while its
+  # input was still in flight. Measured on a 310B1, that is not theoretical -- the fp32 matmul came back
+  # 2e-01..1.0 wrong (or all zeros) at 96x96x96 and at k>=384, always on the first launch at a shape,
+  # and never when the inputs were realized a step earlier. With rtMemcpyAsync on our stream the same
+  # sweep is exact at every shape (see extra/ascend/ARCHS.md).
   def _copyin(self, dest:int, src:memoryview):
-    rt("rtMemcpy", ctypes.c_void_p(dest), ctypes.c_uint64(src.nbytes), ctypes.c_void_p(mv_address(src)),
-       ctypes.c_uint64(src.nbytes), ctypes.c_int(RT_MEMCPY_HOST_TO_DEVICE))
+    rt("rtMemcpyAsync", ctypes.c_void_p(dest), ctypes.c_uint64(src.nbytes), ctypes.c_void_p(mv_address(src)),
+       ctypes.c_uint64(src.nbytes), ctypes.c_int(RT_MEMCPY_HOST_TO_DEVICE), ctypes.c_void_p(self.dev.stream))
   def _copyout(self, dest:memoryview, src:int):
-    rt("rtMemcpy", ctypes.c_void_p(mv_address(dest)), ctypes.c_uint64(dest.nbytes), ctypes.c_void_p(src),
-       ctypes.c_uint64(dest.nbytes), ctypes.c_int(RT_MEMCPY_DEVICE_TO_HOST))
+    # a copy-out is read by the host as soon as this returns, so this one does have to wait -- and it waits
+    # on our stream, which also drains every kernel queued in front of it
+    rt("rtMemcpyAsync", ctypes.c_void_p(mv_address(dest)), ctypes.c_uint64(dest.nbytes), ctypes.c_void_p(src),
+       ctypes.c_uint64(dest.nbytes), ctypes.c_int(RT_MEMCPY_DEVICE_TO_HOST), ctypes.c_void_p(self.dev.stream))
+    rt("rtStreamSynchronize", ctypes.c_void_p(self.dev.stream))
 
 def pack_params(args, signature) -> bytes:
   """The launch arguments as one flat block, one slot per kernel parameter.
