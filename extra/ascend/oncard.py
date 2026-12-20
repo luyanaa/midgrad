@@ -1173,8 +1173,8 @@ CUBE_RUNGS = {
   "emit":      (None,           dict(mat="rand")),
   "emit_f16":  (None,           dict(mat="rand", gen=dict(dtype_out="float16"), tol=0.5)),
   # int8 through the generated emit path: k=32 because k0 is 32 for int8, and the reference is exact (integers)
-  "emit_int8": (None,           dict(mn=(16, 16, 32), gen=dict(dtype_in="int8", dtype_out="int32"), fracout=True,
-                                     tol=0.0)),
+  "emit_int8": (None,           dict(mn=(16, 16, 32), gen=dict(dtype_in="int8", dtype_out="int32", k=32),
+                                     fracout=True, tol=0.0)),
   # the generator's k=32 form against numpy: k32e/k32f pinned the recipe by hand, this is the same one emitted
   "emit_k32":  (None,           dict(mat="k32b", gen=dict(k=32))),
   # k64 is exact in one mad, so the ceiling is not where the hand-written form stopped: keep walking out
@@ -1890,7 +1890,7 @@ def _i8_rung(name: str) -> int:
     print(f"CUBE {name}|XPASS|int8 now multiplies correctly -- the xfail reason is stale: "
           + ", ".join(seen) + "; " + "; ".join(out))
     return 1
-  print(f"CUBE {name}|XFAIL|Mmad is not the fp16 instruction with wider rows; diag probe "
+  print(f"CUBE {name}|XFAIL|the four blind readings; the working shape is A nd + B nd, see i8_nd; diag probe "
         + ", ".join(seen) + "; " + "; ".join(out))
   return 0
 
