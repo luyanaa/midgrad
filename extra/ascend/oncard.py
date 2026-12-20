@@ -2057,6 +2057,9 @@ def mmbench() -> int:
   if getattr(dev, "mock", False):
     print("MMBENCH dav-m300|COMPILED|mock, nothing executed")
     return 0
+  # cube_matmul's own gate is off by default and reads os.environ directly (not the cached getenv), so it is
+  # enough to set it here: this function calls the two paths itself rather than going through the hook
+  os.environ["A_CUBE_GRAPH"] = "1"
   from extra.ascend.cube_tensor import cube_mm
   from extra.ascend.cube_graph import cube_matmul
 
