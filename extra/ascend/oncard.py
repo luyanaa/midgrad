@@ -2034,15 +2034,17 @@ def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   return "", []
 
 def vecmm() -> int:
-  """The plain vector path's own matmul, at sizes nobody was checking.
+  """The plain vector path's own matmul, at sizes nobody was checking, in two variants.
 
-  This started as mmbench's control column and turned into a bug report: on dav-m300 the fp32 matmul that
-  tinygrad emits today returns *zeros* for 96x96x96 and wrong numbers for a long k (32x32x512), with no
-  exception either time. 80x80x80, 64x64x64, 64x128x64 and 128x64x64 are exact, so it is not "big is broken".
+  This started as mmbench's control column and turned into a bug report. On dav-m300 the fp32 `a @ b` that
+  tinygrad emits today is wrong at some sizes with no exception at all, and *when* it is wrong points at the
+  cause: with the inputs already realized the first call is exact, and with the upload still in the same
+  realize as the matmul the first call comes back off by 2e-01..1.0 (k=384/448/512 at 32x32, and 96x96x96 once
+  as all zeros). The second call is always exact, because by then the buffer really does hold the data.
 
-  Reported here rather than fixed, because the shape of the bug is in the vector emitter's chunk loop and
-  that is a separate piece of work: what this command is for is making the size of it visible, and keeping the
-  cube's timings honest -- a column that computes nothing is not a baseline.
+  So the shape of it is an ordering bug -- a chunked kernel that reads a buffer the copy has not filled yet --
+  and this command records both variants per shape so the next round has a reproducer that fails every time
+  instead of one in three. A_REPS turns the repetitions up.
   """
   import numpy as np
   from tinygrad import Device, Tensor
@@ -2050,36 +2052,34 @@ def vecmm() -> int:
   if getattr(dev, "mock", False):
     print("VECMM dav-m300|COMPILED|mock, nothing executed")
     return 0
-  # each shape runs A_REPS times: the failure is not deterministic (k=448 came out exact on the first call
-  # in one process and 2.8e-01 off in another), so a single run per shape would report whichever side it
-  # landed on and call it the answer
   reps = int(os.environ.get("A_REPS", 3))
   rows, bad = [], 0
-  for (m, n, k) in ((32, 32, 32), (48, 48, 48), (64, 64, 64), (80, 80, 80), (96, 96, 96),
-                    (64, 128, 64), (128, 64, 64), (32, 32, 128), (32, 32, 256), (32, 32, 384),
-                    (32, 32, 448), (32, 32, 512)):
-    rng = np.random.default_rng(1)
-    a, b = rng.random((m, k), np.float32), rng.random((k, n), np.float32)
-    ta, tb = Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")
-    want = a @ b
-    before, errs, nz = len(dev.launches), [], 0
-    try:
-      for _ in range(reps):
-        ref = (ta @ tb).numpy()
-        errs.append(float(np.abs(ref - want).max() / np.abs(want).max()))
-        nz = max(nz, int((ref != 0).sum()))
-    except Exception as e:
-      rows.append(f"{m}x{n}x{k}: FAIL {type(e).__name__}: {str(e).splitlines()[0][:60]}"); bad += 1; continue
-    kern = dev.launches[before:before+1]
-    ok = max(errs) <= 1e-4
-    bad += 0 if ok else 1
-    spread = "" if len(set(f"{e:.1e}" for e in errs)) == 1 else " (not reproducible)"
-    rows.append(f"{m}x{n}x{k}: {'ok  ' if ok else 'WRONG'} rel err {' '.join(f'{e:.1e}' for e in errs)}{spread}, "
-                f"{nz}/{m*n} nonzero, {kern[0][0] if kern else '?'} blocks={kern[0][1] if kern else '?'}")
+  for (m, n, k) in ((32, 32, 32), (64, 64, 64), (80, 80, 80), (96, 96, 96), (64, 128, 64),
+                    (32, 32, 256), (32, 32, 384), (32, 32, 448), (32, 32, 512)):
+    errs = {}
+    for variant in ("upload in the same realize", "inputs realized first"):
+      rng = np.random.default_rng(1)
+      a, b = rng.random((m, k), np.float32), rng.random((k, n), np.float32)
+      ta, tb = Tensor(a, device="ASCEND"), Tensor(b, device="ASCEND")
+      if variant.startswith("inputs"): ta, tb = ta.realize(), tb.realize()
+      want, err, nz, before = a @ b, [], 0, len(dev.launches)
+      try:
+        for _ in range(reps):
+          ref = (ta @ tb).numpy()
+          err.append(float(np.abs(ref - want).max() / np.abs(want).max()))
+          nz = max(nz, int((ref != 0).sum()))
+      except Exception as e:
+        errs[variant] = f"FAIL {type(e).__name__}: {str(e).splitlines()[0][:50]}"; bad += 1; continue
+      kern = dev.launches[before:before + 1]
+      errs[variant] = (f"{'ok  ' if max(err) <= 1e-4 else 'WRONG'} {' '.join(f'{e:.1e}' for e in err)}"
+                       f"{'' if len(set(f'{e:.1e}' for e in err)) == 1 else ' (not reproducible)'}, "
+                       f"{nz}/{m*n} written, {kern[0][0] if kern else '?'} blocks={kern[0][1] if kern else '?'}")
+      if max(err) > 1e-4: bad += 1
+    rows.append(f"{m}x{n}x{k}\n    same-realize: {errs['upload in the same realize']}"
+                f"\n    realized:     {errs['inputs realized first']}")
   print("VECMM dav-m300: the fp32 `a @ b` tinygrad emits for this part")
   for r in rows: print("  " + r)
-  print(f"VECMM dav-m300|{'OK' if not bad else 'WRONG'}|{len(rows)-bad}/{len(rows)} exact"
-        + ("" if not bad else "; the vector path cannot be the baseline at these sizes until this is fixed"))
+  print(f"VECMM dav-m300|{'OK' if not bad else 'WRONG'}|{bad} of {2*len(rows)} variants wrong")
   return 0 if not bad else 1
 
 
