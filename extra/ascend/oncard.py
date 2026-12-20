@@ -1641,14 +1641,15 @@ def _i8_dump_rung(name: str, a_wt: bool, b_wt: bool) -> int:
     print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:90]}")
     return 0
   got = raw.reshape(16, 32)
-  nz = np.argwhere(got != 0)
-  slots = sorted({int(c) for _, c in nz})
-  even_only = all(c % 2 == 0 for c in slots)
+  # the buffer was pre-filled with a sentinel, so "written" is "not the sentinel" -- the ones are what the
+  # probe put there, and their positions are the layout
+  ones = np.argwhere(got == 1)
+  rows = sorted({int(r) for r, _ in ones})
+  cols = sorted({int(c) for _, c in ones})
+  written = np.argwhere(got != CUBE_SENTINEL)
   print(f"CUBE {name}|INFO|A:{'wt' if a_wt else 'nd'} B:{'wt' if b_wt else 'nd'}, 16x32 dump, "
-        f"{len(nz)} nonzeros, columns touched: {slots[:20]}, "
-        f"{'all even -> the fixpipe copy is the bug' if even_only else 'not just even slots'}")
-  print(f"  row0 {got[0].tolist()}")
-  print(f"  row1 {got[1].tolist()}")
+        f"{len(written)} slots written, {len(ones)} ones in rows {rows} cols {cols}, "
+        f"row0[0:12]={got[0][:12].tolist()}")
   return 0
 
 
