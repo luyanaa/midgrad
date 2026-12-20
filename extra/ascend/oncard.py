@@ -2021,7 +2021,7 @@ ENV_PER_CASE = {"tile": {"A_UB_SIZE": "512", "A_PINGPONG": "0"},
                 "tile_pp": {"A_UB_SIZE": "512", "A_PINGPONG": "1"},
                 "tile_nosync": {"A_UB_SIZE": "512", "A_PINGPONG": "0", "A_SYNC": "0"}}
 
-SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "model16", "cube", "whoami", "bare")
+SUBCMDS = ("case", "sweep1", "sweep", "prof", "model", "model16", "mmbench", "cube", "whoami", "bare")
 
 def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   """Find the subcommand anywhere in argv, plus its own positional arguments.
@@ -2032,6 +2032,68 @@ def subcommand(argv:list[str]) -> tuple[str, list[str]]:
   for cmd in SUBCMDS:
     if cmd in argv: return cmd, [a for a in argv[argv.index(cmd)+1:] if not a.startswith("-")]
   return "", []
+
+def mmbench() -> int:
+  """What the cube is worth at the sizes where the work is bigger than the dispatch.
+
+  16^3 was never a fair test (4096 multiply-adds against ~2.8ms of realize), so this walks up to the
+  corner of the tile envelope: L0A/L0B hold 64KB each and L0C 128KB, which puts 128x128x128 at 32KB/32KB and
+  64KB of accumulator -- the largest square that fits.
+
+  Three implementations of the same matmul, timed the same way (build the graph, realize, synchronize):
+
+    vector     fp32 `a @ b`, what the device does today. fp16 is not an option on this path: ccec rejects the
+               `half` scalar math the vector emitter writes, which is a separate (documented) limitation
+    cube eager `cube_mm`, one launch and one sync per matmul
+    cube graph `cube_matmul`, a kernel in the schedule -- and with a `+1, relu` after it, one realize
+
+  The fp16/fp32 difference is real and is not corrected for: the vector baseline moves twice the bytes. The
+  numbers are what a model would actually see on this part, not a FLOPs comparison.
+  """
+  import time as _t
+  import numpy as np
+  from tinygrad import Device, Tensor, dtypes
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print("MMBENCH dav-m300|COMPILED|mock, nothing executed")
+    return 0
+  from extra.ascend.cube_tensor import cube_mm
+  from extra.ascend.cube_graph import cube_matmul
+
+  def timeit(fn, n: int = 20, warm: int = 3):
+    for _ in range(warm): fn()
+    dev.synchronize()
+    before = len(dev.launches)
+    t0 = _t.perf_counter()
+    for _ in range(n): fn()
+    dev.synchronize()
+    ms = (_t.perf_counter() - t0) / n * 1e3
+    return ms, (len(dev.launches) - before) / n
+
+  print(f"MMBENCH dav-m300: fp32 vector vs fp16 cube, ms per matmul (20 steps after 3 warm)")
+  print(f"{'tile':>14s} {'GFLOP':>7s} {'vector':>9s} {'cube eager':>11s} {'cube graph':>11s} {'+relu':>8s} {'launches':>9s}")
+  for (m, n, k) in ((64, 64, 64), (96, 96, 96), (128, 128, 128)):
+    rng = np.random.default_rng(0)
+    a32, b32 = rng.random((m, k), np.float32), rng.random((k, n), np.float32)
+    ta32, tb32 = Tensor(a32, device="ASCEND"), Tensor(b32, device="ASCEND")
+    a16, b16 = a32.astype(np.float16), b32.astype(np.float16)
+    ta16, tb16 = Tensor(a16, device="ASCEND"), Tensor(b16, device="ASCEND")
+    gflop = 2 * m * n * k / 1e9
+    tv, _ = timeit(lambda: (ta32 @ tb32).realize())
+    te, _ = timeit(lambda: cube_mm(ta16, tb16).realize())
+    tg, nl = timeit(lambda: cube_matmul(ta16, tb16).realize())
+    tf, nlf = timeit(lambda: (cube_matmul(ta16, tb16) + 1.0).relu().realize())
+    print(f"{m}x{n}x{k:>4d} {1e3 * gflop / tg:>7.1f} {tv:>9.2f} {te:>11.2f} {tg:>11.2f} {tf:>8.2f} "
+          f"{nl:>4.1f}/{nlf:.1f}")
+    # the numbers have to agree before the timings mean anything: fp16 in, fp32 accumulate, both sides
+    want = a16.astype(np.float32) @ b16.astype(np.float32)
+    got, ref = cube_matmul(ta16, tb16).numpy(), (ta32 @ tb32).numpy()
+    err = float(np.abs(got - want).max() / (np.abs(want).max() + 1e-9))
+    errv = float(np.abs(ref - want).max() / (np.abs(want).max() + 1e-9))
+    print(f"{'':>14s} rel err: cube {err:.2e}, vector(fp32 in) {errv:.2e}")
+  print("MMBENCH dav-m300|OK|launches column is per step: cube graph / cube graph + relu")
+  return 0
+
 
 def main() -> int:
   argv = sys.argv[1:]
@@ -2052,6 +2114,7 @@ def main() -> int:
   if cmd == "prof": return prof(int(rest[0]) if rest else (1 << 16))
   if cmd == "model": return model()
   if cmd == "model16": return model16()
+  if cmd == "mmbench": return mmbench()
   if cmd == "cube": return cube(rest or None)
   if cmd == "whoami": return whoami()
   if cmd == "bare": return bare(rest or None)
