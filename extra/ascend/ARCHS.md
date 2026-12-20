@@ -605,11 +605,24 @@ cube 体换进去，其余情况一律走原有向量路径。条件是 fp16 入
 
 | 位置 | 取值 | 状态 |
 |---|---|---|
-| `dtype_in`（L0A/L0B） | fp16 | 实测精确；int8 **未打通**，见下 |
+| `dtype_in`（L0A/L0B） | fp16 / **bf16** | 两者都实测精确；int8 **未打通**，见下 |
 | `dtype_acc`（L0C） | fp32（int8 时是 int32） | fp32 实测精确 |
 | `dtype_out`（GM） | `NoQuant` fp32 / `F322F16` fp16 / `F322BF16` | fp32、fp16 实测精确（`emit`、`emit_f16` 均 `max_abs_err=0`）；bf16 已生成未实测 |
 
 `F322F16` 是**纯转换**，与 numpy 的 `round_fp16` 逐位一致（容差 0 通过）。
+
+**bf16 进料已实测**（`cube mm_bf16`，两条路都过）：
+
+```
+16x16x16 eager ok, 16x16x16 graph ok  32x32x64 eager ok, 32x32x64 graph ok
+64x48x32 eager ok, 64x48x32 graph ok
+```
+
+这条值得单独说，因为 **bf16 在这条指令里不占任何位**：`Mmad` 的操作数类型是从 `LocalTensor<bfloat16_t>`
+推出来的，没有任何参数写着 bf16。所以"这颗片子的 cube 乘不乘 bf16"只能靠卡回答——答案是乘，且 fp32 累加。
+numpy 没有 bfloat16，所以 rung 自己造比特：fp32 取高 16 位、就近舍偶（`+0x7FFF + ((u>>16)&1)`），
+以 uint16 比特送进设备，参考值用同一批比特左移 16 位还原——设备侧不做任何 cast，比的就是kernel 实际乘的
+那份数据。
 
 ### int8 为什么没打通（下一项任务）
 
