@@ -95,6 +95,10 @@ def dma_bursts(nbytes:int, blk:int=32) -> tuple[int, int]:
 # ccec on dav-m300 has no `<math.h>`: `exp2`, `log2`, `sin`, `cos`, `trunc`, `INFINITY` and `NAN` are all
 # "use of undeclared identifier". These are the scalar forms the op audit needed, written so that a kernel does
 # not have to leave the card for them. Accuracy is a few 1e-7 relative, well inside what the audit checks.
+def _mcast(dtype) -> str:
+  """The C type a math helper's result has to come back as."""
+  return "half" if dtype == dtypes.float16 else "float" if dtype == dtypes.float32 else "double"
+
 CCE_MATH = """
 static inline float cce_as_float(int i) { union { int i; float f; } u; u.i = i; return u.f; }
 static inline int cce_as_int(float f) { union { int i; float f; } u; u.f = f; return u.i; }
@@ -160,8 +164,12 @@ class CCERenderer(CStyleLanguage):
   code_for_workitem = {"g": lambda x: "(int)get_block_idx()", "l": lambda x: "lid"}
   type_map = {**CStyleLanguage.type_map, dtypes.bf16: "bfloat16_t", dtypes.bool: "unsigned char"}
   code_for_op = {**CStyleLanguage.code_for_op,
-    Ops.EXP2: lambda x, dtype: f"cce_exp2({x})", Ops.LOG2: lambda x, dtype: f"cce_log2({x})",
-    Ops.SIN: lambda x, dtype: f"cce_sin({x})", Ops.TRUNC: lambda x, dtype: f"cce_trunc({x})"}
+    # the helpers are float functions and ccec will not convert a half argument implicitly ("no matching
+    # function for call to cce_exp2"), so the value goes out and comes back with an explicit cast
+    Ops.EXP2: lambda x, dtype: f"{_mcast(dtype)}(cce_exp2((float)({x})))",
+    Ops.LOG2: lambda x, dtype: f"{_mcast(dtype)}(cce_log2((float)({x})))",
+    Ops.SIN: lambda x, dtype: f"{_mcast(dtype)}(cce_sin((float)({x})))",
+    Ops.TRUNC: lambda x, dtype: f"{_mcast(dtype)}(cce_trunc((float)({x})))"}
   # no <math.h> on this target (`INFINITY`, `NAN`, `trunc`, `exp2`, `log2` are all undeclared), so a constant
   # has to be spelled out and a float->bool cast has to become a comparison ccec will take
   infinity, nan = "3.402823466e38f", "(0.0f/0.0f)"
