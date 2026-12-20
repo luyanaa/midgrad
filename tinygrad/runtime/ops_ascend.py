@@ -164,18 +164,22 @@ class AscendProgram(Program['AscendDevice']):
     # (`<name>__b<blocks>`), which is how the launch knows to ship `blocks` rather than tinygrad's grid.
     # Read it back out of the ELF's string table: a side channel between renderer and runtime could drift,
     # the symbol cannot (rtFunctionRegister looks the kernel up by exactly this string).
-    hit = re.search(re.escape(obj.name.encode()) + rb"__b(\d+)\x00", obj.lib)
-    self.blocks, self.symbol = (int(hit.group(1)), (hit.group(0)[:-1]).decode()) if hit else (None, obj.name)
+    # The renderer also mangles a hash of the body into the symbol (see cce.kernel_symbol): tinygrad names a
+    # kernel after its shape, so two different bodies would share one name and the second registration would
+    # launch the first one's code. Read the real symbol back out of the ELF's string table -- rtFunctionRegister
+    # looks the kernel up by exactly this string, so it is the only trustworthy channel.
+    hit = re.search(re.escape(obj.name.encode()) + rb"(_[0-9a-f]{8})?(__s\d+)?(__b\d+)?\x00", obj.lib)
+    self.symbol = hit.group(0)[:-1].decode() if hit else obj.name
+    # `__b<blocks>`: an unrolled kernel covers several tinygrad blocks per block and says so in its own name,
+    # which is how the launch knows to ship `blocks` rather than tinygrad's grid.
+    self.blocks = int(m.group(1)) if (m:=re.search(r"__b(\d+)$", self.symbol)) is not None else None
     # `__s<bytes>` asks the runtime for a scratch pointer of that size, appended after the kernel's own
     # arguments. Same side channel, same reason: the renderer knows how much scratch a kernel needs and
-    # tinygrad only packs the buffers it knows about, so the number travels in the symbol.
-    # the symbol itself stays as the ELF spells it (rtFunctionRegister looks it up there); only the size is read.
-    # two spellings, because a kernel that names itself (a hand-written one, extra/ascend/cube_graph.py) puts
-    # the suffix in the name it hands tinygrad, so `name + "__s"` would ask for `...__s1024__s1024`
-    if (m := re.search(r"__s(\d+)$", obj.name)) is not None: self.scratch = int(m.group(1))
+    # tinygrad only packs the buffers it knows about, so the number travels in the symbol. A hand-written
+    # kernel (extra/ascend/cube_graph.py) names itself, so the suffix can sit anywhere in the symbol.
+    if (m:=re.search(r"__s(\d+)", self.symbol)) is not None: self.scratch = int(m.group(1))
     else:
-      hit = re.search(re.escape(obj.name.encode()) + rb"__s(\d+)\x00", obj.lib)
-      self.scratch = int(hit.group(1)) if hit else 0
+      self.scratch = 0
     self.stub = dev.register_kernel(self.symbol, obj.lib)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, timeout=None) -> float|None:

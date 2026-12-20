@@ -1,6 +1,7 @@
 from __future__ import annotations
 import os, pathlib, re, shlex, shutil, subprocess, tempfile
 from tinygrad.dtype import AddrSpace, dtypes
+import hashlib
 from tinygrad.uop.ops import GroupOp
 from tinygrad.helpers import getenv, prod, round_up, DEBUG, cpu_objdump
 from tinygrad.renderer import Compiler, CompileError
@@ -23,6 +24,17 @@ LANES = getenv("A_LANES", 32)  # elements one aicore handles per launch, the lan
 # this budget, and 32 was too small for a 3-D local shape -- `(4,3,3)` is 36 and came back as "cannot limit dim".
 # The lane loop is a `for`, not a mask, so the only real cost of a bigger group is a bigger chunk.
 LANE_LIMIT = getenv("A_LANE_LIMIT", 1024)
+
+def kernel_symbol(name: str, body: list[str]) -> str:
+  """A unique symbol per kernel body.
+
+  tinygrad names a kernel after its shape pattern (`E_16_4`), so two *different* bodies share a name, and the
+  runtime looks a kernel up by name: the second registration silently launched the first one's code. Measured on
+  the card -- `x * 2` then `x + 3` on 64 floats returned the multiply's answer for both. The ELF's own symbol is
+  the identity that matters, so the hash goes into it and `AscendProgram` reads it back out of the string table.
+  """
+  digest = hashlib.sha256(("\n".join(body)).encode()).hexdigest()[:8]
+  return f"{name}_{digest}"
 
 def cube_tile(function_name:str) -> tuple[int,int,int] | None:
   """(m, n, k) if this kernel is a cube matmul, else None.
@@ -350,6 +362,8 @@ class CCERenderer(CStyleLanguage):
     if (mm:=cube_tile(function_name)) is not None:
       m, n, k, dt_in = mm
       return cube_mm_src(function_name, m, n, k, dtype_in=dt_in, dtype_out="float32", layout="rowmajor", out_layout="rowmajor")
+    # before any emission: the symbol must be unique per body (see kernel_symbol)
+    function_name = kernel_symbol(function_name, kernel)
     plan = self._vec_plan(uops)
     if plan is None and self._uses_scalar_fp(uops):
       self.arch_info.require_scalar_fp("the kernel body computes on floats element by element")
@@ -695,6 +709,8 @@ class CCEAscendCRenderer(CCERenderer):
 
   def render_kernel(self, function_name:str, kernel:list[str], bufs:list[tuple[str,tuple[UOp,bool]]], uops:list[UOp],
                     prefix:list[str]|None=None) -> str:
+    # before any emission: the symbol must be unique per body (see kernel_symbol)
+    function_name = kernel_symbol(function_name, kernel)
     plan = self._vec_plan(uops)
     if plan is None and self._uses_scalar_fp(uops):
       self.arch_info.require_scalar_fp("the kernel body computes on floats element by element")
