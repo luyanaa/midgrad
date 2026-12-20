@@ -1271,6 +1271,7 @@ CUBE_RUNGS = {
   "i8_dump":   (None,           dict(i8d=(False, True))),
   "i8_dump_a": (None,           dict(i8d=(True, False))),
   "i8_out":    (None,           dict(i8o=True)),
+  "i8_fix":    (None,           dict(i8f=True)),
   "mm_i8":     (None,           dict(i8=True,
                                      xfail="int8 through Mmad is not the fp16 shape: 4 layouts and a lane "
                                            "rotation later, still not the product")),
@@ -1619,6 +1620,57 @@ def _i8_v2_rung(name: str, a_wt: bool, b_wt: bool) -> int:
     print(f"CUBE {name}|OK|int8 A@B bit-exact, {tag}, K0=32, S82S32 via the int32 destination; " + ", ".join(out))
     return 1
   print(f"CUBE {name}|WRONG|{tag}, K0=32: " + "; ".join(out))
+  return 0
+
+
+def _i8_fix_rung(name: str) -> int:
+  """Turn the fixpipe's 16-bit view of an int32 accumulator back into the matrix, exactly.
+
+  With the wide copy (32 columns, dstStride 4) the diag ones sit in even slots, so the copy is reading L0C as
+  16-bit lanes: slot 2k carries the low half of result k and slot 2k+1 its high half. That is lossless, so the
+  fix does not have to be a fixpipe parameter -- it can be a reassembly. `rand` decides, because a
+  low-half-only reading would pass the diag and fail every negative number.
+  """
+  import numpy as np
+  from tinygrad import Device
+  dev = Device["ASCEND"]
+  if getattr(dev, "mock", False):
+    print(f"CUBE {name}|COMPILED|mock, nothing executed")
+    return 0
+  i, j = np.indices((16, 32))
+  kk, ll = np.indices((32, 16))
+  probes = {
+    "diag": (np.where(i == j, 1, 0).astype(np.int8), np.where(kk == ll, 1, 0).astype(np.int8)),
+    "rand": (((i * 3 + j) % 11 - 5).astype(np.int8), ((kk * 2 + ll) % 9 - 4).astype(np.int8)),
+  }
+  src = cube_i8_v2_src("cube_i8fix", False, True, dump=True)
+  got = {}
+  for label, (a, b) in probes.items():
+    ins = [np.ascontiguousarray(a), np.ascontiguousarray(b.T)]
+    try: got[label] = (_raw_launch(dev, src, ins, np.int32, 512).reshape(16, 32).astype(np.int64),
+                       a.astype(np.int64) @ b.astype(np.int64))
+    except Exception as e:
+      print(f"CUBE {name}|FAIL|{type(e).__name__}: {str(e).splitlines()[0][:90]}")
+      return 0
+  def halves(raw):      # slot 2k = low 16 bits, slot 2k+1 = high 16 bits
+    lo, hi = raw[:, 0::2][:, :16], raw[:, 1::2][:, :16]
+    return ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)
+  cands = {
+    "low half only": lambda r: r[:, 0::2][:, :16],
+    "halves recombined": halves,
+    "second block": lambda r: r[:, 16:][:, 0::2][:, :16],
+    "as copied": lambda r: r[:, :16],
+  }
+  wins = [cn for cn, f in cands.items() for label, (raw, want) in got.items()
+          if np.array_equal(f(raw).astype(np.int32), want.astype(np.int32))
+          and all(np.array_equal(f(g[0]).astype(np.int32), g[1].astype(np.int32)) for g in got.values())]
+  detail = "; ".join(f"{label}: low-half match {int(np.count_nonzero(cands['low half only'](raw) == want))}/256, "
+                     f"recombined match {int(np.count_nonzero(halves(raw) == want))}/256"
+                     for label, (raw, want) in got.items())
+  if wins:
+    print(f"CUBE {name}|OK|int8 16x16 A@B recovered bit-exactly by '{wins[0]}' ({detail})")
+    return 1
+  print(f"CUBE {name}|WRONG|no reassembly of the 16-bit view gives the product ({detail})")
   return 0
 
 
@@ -1975,6 +2027,7 @@ def cube_rung(name:str) -> int:
   if (i8v := spec.get("i8v")) is not None: return _i8_v2_rung(name, *i8v)
   if (i8d := spec.get("i8d")) is not None: return _i8_dump_rung(name, *i8d)
   if spec.get("i8o"): return _i8_out_rung(name)
+  if spec.get("i8f"): return _i8_fix_rung(name)
   if spec.get("i8"): return _i8_rung(name)
   if (pk := spec.get("pack")) is not None: return _pack_rung(name, *pk, spec.get("xfail"))
   if (ten := spec.get("tensor")) is not None:
