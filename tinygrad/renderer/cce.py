@@ -145,6 +145,10 @@ CCE_MATH = """
 
 class CCERenderer(CStyleLanguage):
   device = "ASCEND"
+  # Bump the suffix when the emission changes shape. tinygrad caches both the compiled kernel and the BEAM
+  # choice per AST, and a stale choice is now *refused* rather than silently wrong (see _split_reduce), so a
+  # changed emitter has to invalidate its cache instead of tripping over it.
+  suffix = "cce-2026-12-20"
   has_local = True
   has_shared = False
   # `l` here is a serial `for (int lid ...)` loop, not a wave of threads, so a reduce may never be split
