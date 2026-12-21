@@ -304,6 +304,39 @@ class CCERenderer(CStyleLanguage):
     k_max = min(k_max, knob) if knob > 1 else k_max
     return max([d for d in range(1, k_max + 1) if nblk % d == 0] or [1])
 
+  def _split_reduce(self, uops:list[UOp]) -> bool:
+    """Does this tile hand one output element to more than one lane (or block)?
+
+    tinygrad may split a reduce *across lanes* (BEAM's `SPLIT LOCAL 32` on `(x*x).sum()` did): every lane
+    sums its own slice and stores the same single output element, so the last one to finish wins. This
+    backend has no cross-lane accumulate, so the kernel cannot be emitted -- the stores collide. Measured on
+    a dav-m300: 0.636 instead of 10.4995, and the tile *timed* faster because each lane did 1/32 of the adds.
+
+    The signature is a written address that no hardware axis with more than one value moves. A fill is not
+    this case (its store index walks the lanes), and neither is a one-writer kernel (no axis spans a range).
+    """
+    for u in uops:
+      if u.op is not Ops.STORE or u.src[0].op is not Ops.INDEX: continue
+      ptr, buf = u.src[0], u.src[0].src[0]
+      if buf.op is not Ops.PARAM or buf.addrspace != AddrSpace.GLOBAL: continue
+      ax = [x for x in ptr.src[1].toposort() if x.op is Ops.SPECIAL]
+      writers = (self._grid_count(uops) or 1) * self._lane_count(uops)
+      if not ax: return writers > 1                # a constant address: only safe while one writer exists
+      xs = {}
+      for x in ax: xs.setdefault(x.arg[0], []).append(x)
+      live = [x for x in ax if x.src[0].vmin != x.src[0].vmax]
+      if not live: continue                        # every axis is a single value: one writer
+      zero = {x: x.const_like(0) for x in ax}
+      base = ptr.src[1].substitute(zero).simplify()
+      if base.vmin != base.vmax: continue          # not provable here, leave it to the body
+      moves = 0
+      for x in live:
+        one = dict(zero); one[x] = x.const_like(1)
+        moved = ptr.src[1].substitute(one).simplify()
+        if moved.vmin != moved.vmax or int(moved.vmin) != int(base.vmin): moves += 1
+      if moves == 0: return writers > 1            # several writers, one address
+    return False
+
   def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str, rebase:str="",
                      blocks:int|None=None) -> tuple[list[str], list[str]]:
     """(guard, body) for the per-lane path, plus the serialization it needs.
@@ -402,6 +435,10 @@ class CCERenderer(CStyleLanguage):
     # before any emission: the symbol must be unique per body (see kernel_symbol)
     function_name = kernel_symbol(function_name, kernel)
     plan = self._vec_plan(uops)
+    if self._split_reduce(uops):
+      raise RuntimeError("ASCEND: this tile hands one output element to several lanes or blocks (a split "
+                         "reduce), which this backend cannot accumulate -- refusing it is the only correct "
+                         "thing to do here (see cce.py:_split_reduce)")
     if plan is None and self._uses_scalar_fp(uops):
       self.arch_info.require_scalar_fp("the kernel body computes on floats element by element")
     blk, params, defines, ubslot = self.arch_info.ub_block, [], [], {}
@@ -778,6 +815,10 @@ class CCEAscendCRenderer(CCERenderer):
     # before any emission: the symbol must be unique per body (see kernel_symbol)
     function_name = kernel_symbol(function_name, kernel)
     plan = self._vec_plan(uops)
+    if self._split_reduce(uops):
+      raise RuntimeError("ASCEND: this tile hands one output element to several lanes or blocks (a split "
+                         "reduce), which this backend cannot accumulate -- refusing it is the only correct "
+                         "thing to do here (see cce.py:_split_reduce)")
     if plan is None and self._uses_scalar_fp(uops):
       self.arch_info.require_scalar_fp("the kernel body computes on floats element by element")
     tile = plan is not None
