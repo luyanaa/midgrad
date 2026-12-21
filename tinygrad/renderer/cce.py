@@ -148,7 +148,7 @@ class CCERenderer(CStyleLanguage):
   # Bump the suffix when the emission changes shape. tinygrad caches both the compiled kernel and the BEAM
   # choice per AST, and a stale choice is now *refused* rather than silently wrong (see _split_reduce), so a
   # changed emitter has to invalidate its cache instead of tripping over it.
-  suffix = "cce-2026-12-20"
+  suffix = "cce-2026-12-20b"
   has_local = True
   has_shared = False
   # `l` here is a serial `for (int lid ...)` loop, not a wave of threads, so a reduce may never be split
@@ -333,12 +333,13 @@ class CCERenderer(CStyleLanguage):
       zero = {x: x.const_like(0) for x in ax}
       base = ptr.src[1].substitute(zero).simplify()
       if base.vmin != base.vmax: continue          # not provable here, leave it to the body
-      moves = 0
+      # any live axis that does not move the address means several writers land on it: the lanes of that
+      # axis each store their own partial (a split reduce), and the last one wins. Measured on an MLP,
+      # BEAM split the *batch* axis of the bias gradient over two blocks and both came back at half.
       for x in live:
         one = dict(zero); one[x] = x.const_like(1)
         moved = ptr.src[1].substitute(one).simplify()
-        if moved.vmin != moved.vmax or int(moved.vmin) != int(base.vmin): moves += 1
-      if moves == 0: return writers > 1            # several writers, one address
+        if moved.vmin == moved.vmax and int(moved.vmin) == int(base.vmin): return True
     return False
 
   def _per_lane_body(self, kernel:list[str], uops:list[UOp], blkidx:str, rebase:str="",
