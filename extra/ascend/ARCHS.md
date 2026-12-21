@@ -821,11 +821,26 @@ A_ARCH=dav-m300 DEV=ASCEND BEAM=2 python extra/ascend/beam.py 1024,65536,1048576
 A_ARCH=dav-m300 DEV=ASCEND BEAM=2 IGNORE_BEAM_CACHE=1 BEAM_DEBUG=1 python ...      # 强制重搜，看它选什么
 ```
 
-**端到端（MLP，`oncard.py model`，卡上实测）**：`BEAM=2` 能跑完整个搜索 + 训练步，但结果是**12 个量不对**
-（`loss` 是 `nan`），同一份代码 `BEAM=0` 是 0 wrong；`ops_audit.py` 在 `BEAM=2` 下仍是 55/55。也就是说 BEAM 选的
-tile 在 **matmul/reduce 形态的 kernel** 上还会算错，逐元素那一路是准的。这一轮已经因此修掉两类静默错（见上表），
-还有一类没抓住；在抓住之前 **`BEAM>=1` 只用于跑 benchmark，不能用来跑模型**。下一步是给 `_vec_plan`/per-lane
-切块补上"reduce 形态"的校验（现在的校验只看 buffer 与 tile 的对应关系，看不出 reduce 树在 lane 上的语义）。
+**端到端（MLP，`oncard.py model`，卡上实测，已闭合）：** `BEAM=0` 和 `BEAM=2` 现在都是 **0 wrong**。
+
+| | cold | warm/step | jit replay | 正确性 |
+|---|---|---|---|---|
+| `BEAM=0` | 1093 ms | 36 ms | 3 ms | 0 wrong |
+| `BEAM=2` | 360623 ms（搜索，落盘后免费） | 37 ms | 4 ms | **0 wrong** |
+
+model 上 warm 没有变快（模型是 launch/dispatch 受限），BEAM 的价值仍然只在"kernel 占主导"的大张量上（1M 逐元素 −38%）。
+闭合过程里修掉的是**五类静默错**，全部是启发式永远不会产生、BEAM 才会走到的 tile：
+
+| 症状（卡上实测） | 根因 | 修法 |
+|---|---|---|
+| 1024 上只写前一半 | 单 block 的 tile 宽度只按第一个 lane 轴算 | 所有非 global 轴取最大值 |
+| 65536 上"快 40% 但只对 256 个" | grid 64 / tile 256，launch 钳到 1 核 → 63 个 block 没跑 | `nblk*per_block` 必须等于写出的 buffer |
+| `sum` 得 0.0070（应 4.6517） | 展开的 reduce 被当成连续 map，向量调用把 64 个元素写进 1 元素槽 | 写出的 buffer 必须正好是 tile；只有只读的小 buffer 能算广播 |
+| `(x*x).sum()` 得 0.636（应 10.4995） | tile 把 reduce 拆到 **lane** 上，32 个 lane 写同一地址 | 任一"有多个值"的轴不动写地址 → 拒绝这个 tile（BEAM 就会丢掉该候选） |
+| `b1`/`b2` 正好是一半 | 同一条 reduce 拆在 **block** 轴上 | 同上，但要按轴逐个判断，不是"所有轴都不动"才算 |
+
+一条工程约定：`CCERenderer.suffix` 参与 tinygrad 的缓存 key（kernel 与 BEAM 选择都按 AST 缓存），**改发射器形状就 bump 它**
+—— 否则缓存里那个现在会被拒绝的 BEAM 选择会变成运行期异常，而不是重新搜。
 
 **一条纪律**：BEAM 的候选空间变了（换 opt 集合、改 `_vec_plan`、改 tile 规则）就要把 `ops_audit.py` 和
 `test/device/ascend/` 再跑一遍。上面那两个"算错"的 tile 就是这么发现的——**BEAM 是一个很好用的 fuzz 器，
